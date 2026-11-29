@@ -70,7 +70,6 @@ pub async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) {
         let options = PushOptions {
             trigger: crate::model::Trigger::Schedule,
             schedule: Some(&label),
-            confirm_channels: &[],
             max_attempts: state.config.push_max_attempts,
             retry_delay_ms: state.config.push_retry_delay_ms,
         };

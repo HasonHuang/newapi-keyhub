@@ -847,7 +847,7 @@ async fn push_preview(State(state): State<AppState>) -> ApiResult<PushPreview> {
 #[derive(Debug, Deserialize, Default)]
 struct PushRequest {
     #[serde(default)]
-    confirm_channels: Vec<i64>,
+    confirm_channels: Option<Vec<i64>>,
 }
 
 async fn trigger_push(State(state): State<AppState>, body: Bytes) -> ApiResult<PushSummary> {
@@ -856,13 +856,23 @@ async fn trigger_push(State(state): State<AppState>, body: Bytes) -> ApiResult<P
     } else {
         parse_bytes(&body)?
     };
+    if request
+        .confirm_channels
+        .as_deref()
+        .is_some_and(|channels| !channels.is_empty())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "confirm_channels_removed",
+            "confirm_channels 已移除，请先通过渠道授权接口授权。",
+        ));
+    }
     let client = state.newapi_client().map_err(newapi_error)?;
     let guard =
         state.push_lock.clone().try_lock_owned().map_err(|_| {
             ApiError::conflict("push_in_progress", "Another push is already running.")
         })?;
     let db = state.db.clone();
-    let confirm_channels = request.confirm_channels;
     let max_attempts = state.config.push_max_attempts;
     let retry_delay_ms = state.config.push_retry_delay_ms;
     let task = tokio::spawn(async move {
@@ -870,7 +880,6 @@ async fn trigger_push(State(state): State<AppState>, body: Bytes) -> ApiResult<P
         let options = push::PushOptions {
             trigger: crate::model::Trigger::Manual,
             schedule: None,
-            confirm_channels: &confirm_channels,
             max_attempts,
             retry_delay_ms,
         };
@@ -1305,7 +1314,23 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["host"], mock.base_url());
         assert_eq!(body["data"]["channels"][0]["approved"], false);
+        assert_eq!(
+            body["data"]["channels"][0]["approved_key_mode"],
+            Value::Null
+        );
+        assert_eq!(body["data"]["channels"][0]["key_mode"], "replace");
+        assert_eq!(
+            body["data"]["channels"][0]["requires_reauthorization"],
+            false
+        );
+        assert_eq!(body["data"]["channels"][0]["matching_key_count"], 1);
+        assert_eq!(body["data"]["unapproved_channel_ids"], json!([2]));
+        assert_eq!(
+            body["data"]["requires_reauthorization_channel_ids"],
+            json!([])
+        );
 
         let (status, body) = call(
             &app,
@@ -1324,7 +1349,40 @@ mod tests {
             Method::POST,
             "/api/admin/push",
             Some(ADMIN),
+            Some(json!({"confirm_channels": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["run"]["status"], "skipped");
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/push",
+            Some(ADMIN),
             Some(json!({"confirm_channels": [2]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "confirm_channels_removed");
+        assert!(mock.put_requests().is_empty());
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/2/approval",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/push",
+            Some(ADMIN),
+            Some(json!({})),
         )
         .await;
         assert_eq!(status, StatusCode::OK);

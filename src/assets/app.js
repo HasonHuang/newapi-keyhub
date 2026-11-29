@@ -1538,7 +1538,7 @@ async function startPushFlow() {
           try {
             const result = await adminApi('/push', {
               method: 'POST',
-              body: { confirm_channels: channels.map((channel) => channel.channel_id) },
+              body: {},
             });
             const run = result.run;
             const type =

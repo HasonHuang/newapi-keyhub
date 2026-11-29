@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -8,7 +8,7 @@ use tokio::time::sleep;
 use crate::matching::{ChannelGroup, GroupedKey, build_plan};
 use crate::model::{ChannelApproval, KeyMode, PushAttempt, PushRun, RunStatus, Trigger};
 use crate::newapi::{ChannelInfo, NewApiClient, NewApiError, UpdateOutcome};
-use crate::store::{Db, NewPushAttempt};
+use crate::store::{Db, NewPushAttempt, PlanSnapshot, SETTING_NEWAPI_HOST};
 
 pub const SKIPPED_RUN_MIN_INTERVAL_MS: i64 = 300_000;
 pub const MAX_RETRY_WAIT_MS: u64 = 30_000;
@@ -18,22 +18,27 @@ const ERROR_SNIPPET_CHARS: usize = 800;
 pub struct PreviewChannel {
     pub channel_id: i64,
     pub approved: bool,
+    pub approved_key_mode: Option<KeyMode>,
+    pub key_mode: KeyMode,
+    pub requires_reauthorization: bool,
     pub keys: Vec<GroupedKey>,
+    pub matching_key_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PushPreview {
+    pub host: Option<String>,
     pub channels: Vec<PreviewChannel>,
     pub unmatched: Vec<GroupedKey>,
     pub total_active_keys: i64,
     pub unapproved_channel_ids: Vec<i64>,
+    pub requires_reauthorization_channel_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PushOptions<'a> {
     pub trigger: Trigger,
     pub schedule: Option<&'a str>,
-    pub confirm_channels: &'a [i64],
     pub max_attempts: u32,
     pub retry_delay_ms: u64,
 }
@@ -43,33 +48,84 @@ pub struct PushSummary {
     pub run: PushRun,
     pub attempts: Vec<PushAttempt>,
     pub unapproved_channel_ids: Vec<i64>,
+    pub requires_reauthorization_channel_ids: Vec<i64>,
     pub deduplicated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorizationState {
+    Approved,
+    RequiresReauthorization,
+    Unapproved,
+}
+
+/// Approval `Replace` covers both modes. Approval `Append` covers only `Append`.
+fn authorization_state(
+    approved_key_mode: Option<KeyMode>,
+    plan_key_mode: KeyMode,
+) -> AuthorizationState {
+    match approved_key_mode {
+        None => AuthorizationState::Unapproved,
+        Some(KeyMode::Append) if plan_key_mode == KeyMode::Replace => {
+            AuthorizationState::RequiresReauthorization
+        }
+        Some(_) => AuthorizationState::Approved,
+    }
+}
+
+fn approval_modes(snapshot: &PlanSnapshot) -> HashMap<i64, KeyMode> {
+    snapshot
+        .approvals
+        .iter()
+        .map(|approval| (approval.channel_id, approval.approved_key_mode))
+        .collect()
+}
+
 pub fn preview(db: &Db) -> Result<PushPreview> {
-    let keys = db.active_keys()?;
-    let rules = db.list_rules(true)?;
-    let approved = db.approved_channel_ids()?;
-    let plan = build_plan(&keys, &rules);
+    let snapshot = db.plan_snapshot()?;
+    let plan = build_plan(&snapshot.keys, &snapshot.rules);
+    let approvals = approval_modes(&snapshot);
+    let host = db
+        .get_setting(SETTING_NEWAPI_HOST)?
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty());
+
+    let mut unapproved_channel_ids = Vec::new();
+    let mut requires_reauthorization_channel_ids = Vec::new();
     let channels: Vec<PreviewChannel> = plan
         .channels
         .into_iter()
-        .map(|channel| PreviewChannel {
-            approved: approved.contains(&channel.channel_id),
-            channel_id: channel.channel_id,
-            keys: channel.keys,
+        .map(|channel| {
+            let approved_key_mode = approvals.get(&channel.channel_id).copied();
+            let state = authorization_state(approved_key_mode, channel.key_mode);
+            match state {
+                AuthorizationState::Approved => {}
+                AuthorizationState::RequiresReauthorization => {
+                    requires_reauthorization_channel_ids.push(channel.channel_id);
+                }
+                AuthorizationState::Unapproved => {
+                    unapproved_channel_ids.push(channel.channel_id);
+                }
+            }
+            PreviewChannel {
+                channel_id: channel.channel_id,
+                approved: approved_key_mode.is_some(),
+                approved_key_mode,
+                key_mode: channel.key_mode,
+                requires_reauthorization: state == AuthorizationState::RequiresReauthorization,
+                matching_key_count: channel.keys.len() as i64,
+                keys: channel.keys,
+            }
         })
         .collect();
-    let unapproved_channel_ids = channels
-        .iter()
-        .filter(|channel| !channel.approved)
-        .map(|channel| channel.channel_id)
-        .collect();
+
     Ok(PushPreview {
+        host,
         channels,
         unmatched: plan.unmatched,
         total_active_keys: plan.total_active_keys,
         unapproved_channel_ids,
+        requires_reauthorization_channel_ids,
     })
 }
 
@@ -79,51 +135,48 @@ pub fn approved_channels(db: &Db) -> Result<Vec<ChannelApproval>> {
 
 pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> Result<PushSummary> {
     let now = crate::now_ms();
-    let keys = db.active_keys()?;
-    let rules = db.list_rules(true)?;
-    let plan = build_plan(&keys, &rules);
+    let snapshot = db.plan_snapshot()?;
+    let plan = build_plan(&snapshot.keys, &snapshot.rules);
+    let approvals = approval_modes(&snapshot);
 
-    let plan_channel_ids: HashSet<i64> = plan
-        .channels
-        .iter()
-        .map(|channel| channel.channel_id)
-        .collect();
-    let confirm: Vec<i64> = options
-        .confirm_channels
-        .iter()
-        .copied()
-        .filter(|channel_id| plan_channel_ids.contains(channel_id))
-        .collect();
-    if !confirm.is_empty() {
-        db.approve_channels(&confirm, KeyMode::Replace, now)?;
-    }
-
-    let approved = db.approved_channel_ids()?;
-    let unapproved_channel_ids: Vec<i64> = plan
-        .channels
-        .iter()
-        .filter(|channel| !approved.contains(&channel.channel_id))
-        .map(|channel| channel.channel_id)
-        .collect();
-    let to_push: Vec<ChannelGroup> = plan
-        .channels
-        .iter()
-        .filter(|channel| approved.contains(&channel.channel_id))
-        .cloned()
-        .collect();
-
-    if rules.is_empty() {
-        return skipped(db, options, "no enabled rules", unapproved_channel_ids);
+    if !snapshot.rules.iter().any(|rule| rule.enabled) {
+        return skipped(db, options, "no enabled rules", Vec::new(), Vec::new(), 0);
     }
     if plan.channels.is_empty() {
-        return skipped(db, options, "no matching keys", unapproved_channel_ids);
+        return skipped(db, options, "no matching keys", Vec::new(), Vec::new(), 0);
     }
-    if to_push.is_empty() {
+
+    let mut states = Vec::with_capacity(plan.channels.len());
+    let mut approved_count = 0i64;
+    let mut unapproved_channel_ids = Vec::new();
+    let mut requires_reauthorization_channel_ids = Vec::new();
+    for channel in &plan.channels {
+        let approved_key_mode = approvals.get(&channel.channel_id).copied();
+        let state = authorization_state(approved_key_mode, channel.key_mode);
+        match state {
+            AuthorizationState::Approved => approved_count += 1,
+            AuthorizationState::RequiresReauthorization => {
+                requires_reauthorization_channel_ids.push(channel.channel_id);
+            }
+            AuthorizationState::Unapproved => unapproved_channel_ids.push(channel.channel_id),
+        }
+        states.push(state);
+    }
+
+    if approved_count == 0 && requires_reauthorization_channel_ids.is_empty() {
         let reason = format!(
-            "channels are not confirmed for replace: {}",
+            "channels are not confirmed: {}",
             format_ids(&unapproved_channel_ids)
         );
-        return skipped(db, options, &reason, unapproved_channel_ids);
+        let channels_total = plan.channels.len() as i64;
+        return skipped(
+            db,
+            options,
+            &reason,
+            unapproved_channel_ids,
+            Vec::new(),
+            channels_total,
+        );
     }
 
     let run_id = db.create_push_run(options.trigger, options.schedule, now)?;
@@ -133,115 +186,137 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
         finished: false,
     };
     let mut channels_ok = 0i64;
-    let mut channels_failed = 0i64;
+    let mut failed_approved = 0i64;
     let mut keys_pushed = 0i64;
 
-    for channel in &to_push {
-        let key_values: Vec<String> = channel.keys.iter().map(|key| key.key.clone()).collect();
-        let started = Instant::now();
-        let mut attempts = 0u32;
-        let mut http_status = None;
-        let mut response = None;
-        let mut success = false;
-        let mut error = None;
+    for (channel, state) in plan.channels.iter().zip(states.iter()) {
+        match state {
+            AuthorizationState::Unapproved => {}
+            AuthorizationState::RequiresReauthorization => {
+                let error = format!(
+                    "渠道 #{} 当前计划使用覆盖，但授权是追加。请重新预览并授权覆盖。",
+                    channel.channel_id
+                );
+                db.insert_push_attempt(NewPushAttempt {
+                    run_id,
+                    channel_id: channel.channel_id,
+                    key_count: channel.keys.len() as i64,
+                    attempts: 0,
+                    http_status: None,
+                    success: false,
+                    response: None,
+                    error: Some(&error),
+                    duration_ms: 0,
+                    created_at_ms: crate::now_ms(),
+                })?;
+            }
+            AuthorizationState::Approved => {
+                let key_values: Vec<String> =
+                    channel.keys.iter().map(|key| key.key.clone()).collect();
+                let started = Instant::now();
+                let mut attempts = 0u32;
+                let mut http_status = None;
+                let mut response = None;
+                let mut success = false;
+                let mut error = None;
 
-        match fetch_channel(client, channel.channel_id, options).await {
-            Ok(channel_info) => {
-                let multi_key_state = channel_info.multi_key_state();
-                let multi_key = multi_key_state == Some(true);
-                let write_is_unsafe = match channel.key_mode {
-                    KeyMode::Append => !multi_key,
-                    KeyMode::Replace => key_values.len() > 1 && !multi_key,
-                };
-                if write_is_unsafe {
-                    let state = match multi_key_state {
-                        Some(true) => "enabled",
-                        Some(false) => "disabled",
-                        None => "unknown",
-                    };
-                    attempts = 1;
-                    error = Some(format!(
-                        "channel #{} cannot accept {} mode with {} key(s): NewAPI multi-key mode is {state}",
+                match fetch_channel(client, channel.channel_id, options).await {
+                    Ok(channel_info) => {
+                        if let Some(message) = preflight_error(channel, &channel_info) {
+                            attempts = 1;
+                            error = Some(message);
+                        }
+                    }
+                    Err((failure, get_attempts)) => {
+                        attempts = get_attempts;
+                        http_status = failure.http_status();
+                        error = Some(truncate(&failure.to_string()));
+                    }
+                }
+
+                if error.is_none() {
+                    match push_with_retry(
+                        client,
                         channel.channel_id,
+                        &key_values,
                         channel.key_mode,
-                        key_values.len()
-                    ));
+                        options,
+                        &mut attempts,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            success = true;
+                            http_status = Some(outcome.http_status);
+                            response = Some(outcome.response_snippet);
+                        }
+                        Err(failure) => {
+                            http_status = failure.http_status();
+                            error = Some(truncate(&failure.to_string()));
+                        }
+                    }
                 }
-            }
-            Err((failure, get_attempts)) => {
-                attempts = get_attempts;
-                http_status = failure.http_status();
-                error = Some(truncate(&failure.to_string()));
+
+                if success {
+                    channels_ok += 1;
+                    keys_pushed += key_values.len() as i64;
+                } else {
+                    failed_approved += 1;
+                }
+
+                db.insert_push_attempt(NewPushAttempt {
+                    run_id,
+                    channel_id: channel.channel_id,
+                    key_count: key_values.len() as i64,
+                    attempts: i64::from(attempts),
+                    http_status: http_status.map(i64::from),
+                    success,
+                    response: response.as_deref(),
+                    error: error.as_deref(),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                    created_at_ms: crate::now_ms(),
+                })?;
             }
         }
-
-        if error.is_none() {
-            match push_with_retry(
-                client,
-                channel.channel_id,
-                &key_values,
-                channel.key_mode,
-                options,
-                &mut attempts,
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    success = true;
-                    http_status = Some(outcome.http_status);
-                    response = Some(outcome.response_snippet);
-                }
-                Err(failure) => {
-                    http_status = failure.http_status();
-                    error = Some(truncate(&failure.to_string()));
-                }
-            }
-        }
-
-        if success {
-            channels_ok += 1;
-            keys_pushed += key_values.len() as i64;
-        } else {
-            channels_failed += 1;
-        }
-
-        db.insert_push_attempt(NewPushAttempt {
-            run_id,
-            channel_id: channel.channel_id,
-            key_count: key_values.len() as i64,
-            attempts: i64::from(attempts),
-            http_status: http_status.map(i64::from),
-            success,
-            response: response.as_deref(),
-            error: error.as_deref(),
-            duration_ms: started.elapsed().as_millis() as i64,
-            created_at_ms: crate::now_ms(),
-        })?;
     }
 
-    let skipped_channels = unapproved_channel_ids.len() as i64;
-    let status = if channels_failed == 0 && skipped_channels == 0 {
+    let reauth_count = requires_reauthorization_channel_ids.len() as i64;
+    let unapproved_count = unapproved_channel_ids.len() as i64;
+    let channels_total = plan.channels.len() as i64;
+    let channels_failed = failed_approved + reauth_count;
+    let status = if approved_count == 0 {
+        RunStatus::Failed
+    } else if channels_failed == 0 && unapproved_count == 0 {
         RunStatus::Success
     } else if channels_ok > 0 {
         RunStatus::Partial
     } else {
         RunStatus::Failed
     };
+
     let mut reasons = Vec::new();
-    if channels_failed > 0 {
+    if failed_approved > 0 {
         reasons.push(format!(
-            "{channels_failed} of {} attempted channel(s) failed",
-            channels_ok + channels_failed
+            "{failed_approved} of {approved_count} attempted channel(s) failed"
         ));
     }
-    if skipped_channels > 0 {
-        reasons.push(format!("{skipped_channels} channel(s) are not confirmed"));
+    if reauth_count > 0 {
+        reasons.push(format!(
+            "{reauth_count} channel(s) require reauthorization: {}",
+            format_ids(&requires_reauthorization_channel_ids)
+        ));
+    }
+    if unapproved_count > 0 {
+        reasons.push(format!(
+            "{unapproved_count} channel(s) are not confirmed: {}",
+            format_ids(&unapproved_channel_ids)
+        ));
     }
     let run_error = (!reasons.is_empty()).then(|| reasons.join("; "));
     db.finish_push_run(
         run_id,
         status,
-        channels_ok + channels_failed + skipped_channels,
+        channels_total,
         channels_ok,
         channels_failed,
         keys_pushed,
@@ -266,6 +341,7 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
         run,
         attempts,
         unapproved_channel_ids,
+        requires_reauthorization_channel_ids,
         deduplicated: false,
     })
 }
@@ -304,11 +380,47 @@ impl Drop for RunCompletion<'_> {
     }
 }
 
+fn preflight_error(channel: &ChannelGroup, channel_info: &ChannelInfo) -> Option<String> {
+    let multi_key_state = channel_info.multi_key_state();
+    match channel.key_mode {
+        KeyMode::Append => match multi_key_state {
+            Some(true) => None,
+            Some(false) => Some(format!(
+                "渠道 #{} 是单 Key 渠道，不能追加。请改用覆盖方式，或在 NewAPI 中启用多 Key 模式。",
+                channel.channel_id
+            )),
+            None => Some(format!(
+                "无法确认渠道模式，渠道 #{} 不能追加。请在 NewAPI 中确认多 Key 模式后再试。",
+                channel.channel_id
+            )),
+        },
+        KeyMode::Replace => {
+            let key_count = channel.keys.len();
+            if key_count <= 1 {
+                return None;
+            }
+            match multi_key_state {
+                Some(true) => None,
+                Some(false) => Some(format!(
+                    "渠道 #{} 是单 Key 渠道，不能写入 {} 个 Key。请只保留一个 Key，或在 NewAPI 中启用多 Key 模式。",
+                    channel.channel_id, key_count
+                )),
+                None => Some(format!(
+                    "无法确认渠道模式，渠道 #{} 不能写入 {} 个 Key。请在 NewAPI 中确认多 Key 模式后再试。",
+                    channel.channel_id, key_count
+                )),
+            }
+        }
+    }
+}
+
 fn skipped(
     db: &Db,
     options: &PushOptions<'_>,
     reason: &str,
     unapproved_channel_ids: Vec<i64>,
+    requires_reauthorization_channel_ids: Vec<i64>,
+    channels_total: i64,
 ) -> Result<PushSummary> {
     let now = crate::now_ms();
     if options.trigger == Trigger::Schedule
@@ -321,12 +433,22 @@ fn skipped(
             run: last,
             attempts: Vec::new(),
             unapproved_channel_ids,
+            requires_reauthorization_channel_ids,
             deduplicated: true,
         });
     }
 
     let run_id = db.create_push_run(options.trigger, options.schedule, now)?;
-    db.finish_push_run(run_id, RunStatus::Skipped, 0, 0, 0, 0, Some(reason), now)?;
+    db.finish_push_run(
+        run_id,
+        RunStatus::Skipped,
+        channels_total,
+        0,
+        0,
+        0,
+        Some(reason),
+        now,
+    )?;
     let run = db
         .get_push_run(run_id)?
         .ok_or_else(|| anyhow::anyhow!("skipped run disappeared"))?;
@@ -335,6 +457,7 @@ fn skipped(
         run,
         attempts: Vec::new(),
         unapproved_channel_ids,
+        requires_reauthorization_channel_ids,
         deduplicated: false,
     })
 }
@@ -474,14 +597,24 @@ mod tests {
         )
     }
 
-    fn options<'a>(trigger: Trigger, confirm: &'a [i64]) -> PushOptions<'a> {
+    fn options(trigger: Trigger) -> PushOptions<'static> {
         PushOptions {
             trigger,
             schedule: Some("test"),
-            confirm_channels: confirm,
             max_attempts: 3,
             retry_delay_ms: 1,
         }
+    }
+
+    fn approve(db: &Db, channel_id: i64, mode: KeyMode) {
+        db.approve_channels(&[channel_id], mode, 1_000).unwrap();
+    }
+
+    fn put_bodies(mock: &MockNewApi) -> Vec<serde_json::Value> {
+        mock.put_requests()
+            .into_iter()
+            .map(|request| request.body)
+            .collect()
     }
 
     #[tokio::test]
@@ -490,12 +623,11 @@ mod tests {
         ingest(&db, "sk-old", "src-a", "m1", 1_000);
         ingest(&db, "sk-new", "src-b", "m1", 2_000);
         rule(&db, "*", "m1", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Success);
         assert_eq!(summary.run.channels_total, 1);
@@ -544,9 +676,7 @@ mod tests {
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Partial);
         assert_eq!(summary.run.channels_total, 2);
@@ -554,6 +684,7 @@ mod tests {
         assert_eq!(summary.run.channels_failed, 0);
         assert_eq!(summary.run.keys_pushed, 1);
         assert_eq!(summary.unapproved_channel_ids, vec![3]);
+        assert!(summary.requires_reauthorization_channel_ids.is_empty());
         assert!(summary.run.error.unwrap().contains("not confirmed"));
     }
 
@@ -565,12 +696,14 @@ mod tests {
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Schedule, &[]))
+        let summary = run(&db, &client, &options(Trigger::Schedule))
             .await
             .unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Skipped);
+        assert_eq!(summary.run.channels_total, 1);
         assert_eq!(summary.unapproved_channel_ids, vec![2]);
+        assert!(summary.requires_reauthorization_channel_ids.is_empty());
         assert!(summary.run.error.unwrap().contains("not confirmed"));
         assert!(mock.requests().is_empty());
     }
@@ -581,9 +714,7 @@ mod tests {
         ingest(&db, "sk-a", "src", "m1", 1_000);
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
-        let summary = run(&db, &client, &options(Trigger::Manual, &[]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
         assert_eq!(summary.run.status, RunStatus::Skipped);
         assert_eq!(summary.run.error.as_deref(), Some("no enabled rules"));
         assert!(mock.requests().is_empty());
@@ -594,10 +725,10 @@ mod tests {
         let db = db();
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
-        let first = run(&db, &client, &options(Trigger::Schedule, &[]))
+        let first = run(&db, &client, &options(Trigger::Schedule))
             .await
             .unwrap();
-        let second = run(&db, &client, &options(Trigger::Schedule, &[]))
+        let second = run(&db, &client, &options(Trigger::Schedule))
             .await
             .unwrap();
         assert!(!first.deduplicated);
@@ -605,9 +736,7 @@ mod tests {
         assert_eq!(first.run.id, second.run.id);
         assert_eq!(db.list_push_runs(10, 0).unwrap().1, 1);
 
-        let manual = run(&db, &client, &options(Trigger::Manual, &[]))
-            .await
-            .unwrap();
+        let manual = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
         assert!(!manual.deduplicated);
         assert_eq!(db.list_push_runs(10, 0).unwrap().1, 2);
     }
@@ -618,19 +747,24 @@ mod tests {
         ingest(&db, "sk-a", "src-a", "m1", 1_000);
         ingest(&db, "sk-b", "src-b", "m1", 2_000);
         rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         mock.set_multi_key(false);
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Failed);
         assert!(summary.run.error.unwrap().contains("1 of 1"));
         assert!(mock.put_requests().is_empty());
         let attempts = db.list_push_attempts(summary.run.id).unwrap();
-        assert!(attempts[0].error.as_deref().unwrap().contains("multi-key"));
+        assert!(
+            attempts[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("单 Key 渠道")
+        );
     }
 
     #[tokio::test]
@@ -638,32 +772,30 @@ mod tests {
         let db = db();
         ingest(&db, "sk-a", "src-a", "m1", 1_000);
         rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         mock.set_multi_key(false);
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
         assert_eq!(summary.run.status, RunStatus::Success);
         assert_eq!(mock.put_requests().len(), 1);
     }
 
     #[tokio::test]
-    async fn append_mode_sends_append_key_mode() {
+    async fn append_channel_sends_append_key_mode() {
         let db = db();
         ingest(&db, "sk-a", "src-a", "m1", 1_000);
         rule_with_mode(&db, "*", "*", 2, KeyMode::Append);
+        approve(&db, 2, KeyMode::Append);
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Success);
-        let puts = mock.put_requests();
+        let puts = put_bodies(&mock);
         assert_eq!(puts.len(), 1);
-        assert_eq!(puts[0].body["key_mode"], "append");
+        assert_eq!(puts[0]["key_mode"], "append");
     }
 
     #[tokio::test]
@@ -671,22 +803,20 @@ mod tests {
         let db = db();
         ingest(&db, "sk-a", "src-a", "m1", 1_000);
         rule_with_mode(&db, "*", "*", 2, KeyMode::Append);
+        approve(&db, 2, KeyMode::Append);
         let mock = MockNewApi::start().await;
         mock.set_multi_key(false);
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Failed);
         assert!(mock.put_requests().is_empty());
-        assert!(
-            summary.attempts[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("multi-key")
+        assert_eq!(
+            summary.attempts[0].error.as_deref(),
+            Some(
+                "渠道 #2 是单 Key 渠道，不能追加。请改用覆盖方式，或在 NewAPI 中启用多 Key 模式。"
+            )
         );
     }
 
@@ -695,13 +825,12 @@ mod tests {
         let db = db();
         ingest(&db, "sk-a", "src-a", "m1", 1_000);
         rule_with_mode(&db, "*", "*", 2, KeyMode::Append);
+        approve(&db, 2, KeyMode::Append);
         let mock = MockNewApi::start().await;
         mock.queue_channel(channel_reply_without_info(2));
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Failed);
         assert!(mock.put_requests().is_empty());
@@ -710,7 +839,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("multi-key")
+                .contains("无法确认渠道模式")
         );
     }
 
@@ -719,16 +848,15 @@ mod tests {
         let db = db();
         ingest(&db, "sk-a", "src-a", "m1", 1_000);
         rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         mock.queue_channel(channel_reply_without_info(2));
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Success);
-        assert_eq!(mock.put_requests()[0].body["key_mode"], "replace");
+        assert_eq!(put_bodies(&mock)[0]["key_mode"], "replace");
     }
 
     #[tokio::test]
@@ -737,13 +865,12 @@ mod tests {
         ingest(&db, "sk-a", "src-a", "m1", 1_000);
         ingest(&db, "sk-b", "src-b", "m1", 2_000);
         rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         mock.queue_channel(channel_reply_without_info(2));
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
 
         assert_eq!(summary.run.status, RunStatus::Failed);
         assert!(mock.put_requests().is_empty());
@@ -752,7 +879,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("multi-key")
+                .contains("无法确认渠道模式")
         );
     }
 
@@ -761,15 +888,14 @@ mod tests {
         let db = db();
         ingest(&db, "sk-a", "src", "m1", 1_000);
         rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         mock.queue_put(MockReply::status(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         ));
         mock.queue_put(MockReply::status(axum::http::StatusCode::BAD_GATEWAY));
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
         assert_eq!(summary.run.status, RunStatus::Success);
         assert_eq!(mock.put_requests().len(), 3);
         let attempts = db.list_push_attempts(summary.run.id).unwrap();
@@ -782,14 +908,13 @@ mod tests {
         let db = db();
         ingest(&db, "sk-a", "src", "m1", 1_000);
         rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         mock.queue_put(MockReply::ok(
             r#"{"success":false,"message":"channel does not exist"}"#,
         ));
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
         assert_eq!(summary.run.status, RunStatus::Failed);
         assert_eq!(mock.put_requests().len(), 1);
         let attempts = db.list_push_attempts(summary.run.id).unwrap();
@@ -809,12 +934,12 @@ mod tests {
         ingest(&db, "sk-a", "src", "m1", 1_000);
         rule(&db, "*", "*", 2);
         rule(&db, "*", "*", 3);
+        approve(&db, 2, KeyMode::Replace);
+        approve(&db, 3, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         mock.queue_put(MockReply::ok(r#"{"success":false,"message":"denied"}"#));
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
-        let summary = run(&db, &client, &options(Trigger::Manual, &[2, 3]))
-            .await
-            .unwrap();
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
         assert_eq!(summary.run.status, RunStatus::Partial);
         assert_eq!(summary.run.channels_ok, 1);
         assert_eq!(summary.run.channels_failed, 1);
@@ -827,11 +952,10 @@ mod tests {
         ingest(&db, "sk-old", "src", "m1", 1_000);
         ingest(&db, "sk-new", "src", "m1", 2_000);
         rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Replace);
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
-        run(&db, &client, &options(Trigger::Manual, &[2]))
-            .await
-            .unwrap();
+        run(&db, &client, &options(Trigger::Manual)).await.unwrap();
         let body = &mock.put_requests()[0].body;
         assert_eq!(body["key"], "sk-new");
         let (keys, _) = db
@@ -852,10 +976,154 @@ mod tests {
         ingest(&db, "sk-b", "src-b", "m2", 2_000);
         rule(&db, "src-a", "m1", 2);
         let preview = preview(&db).unwrap();
+        assert_eq!(preview.host, None);
         assert_eq!(preview.channels.len(), 1);
-        assert!(!preview.channels[0].approved);
+        let channel = &preview.channels[0];
+        assert!(!channel.approved);
+        assert_eq!(channel.approved_key_mode, None);
+        assert_eq!(channel.key_mode, KeyMode::Replace);
+        assert!(!channel.requires_reauthorization);
+        assert_eq!(channel.matching_key_count, 1);
         assert_eq!(preview.unapproved_channel_ids, vec![2]);
+        assert!(preview.requires_reauthorization_channel_ids.is_empty());
         assert_eq!(preview.unmatched.len(), 1);
         assert_eq!(preview.total_active_keys, 2);
+    }
+
+    #[test]
+    fn preview_maps_blank_host_to_none() {
+        let db = db();
+        db.set_setting(SETTING_NEWAPI_HOST, "   ").unwrap();
+        assert_eq!(preview(&db).unwrap().host, None);
+
+        db.set_setting(SETTING_NEWAPI_HOST, "https://newapi.example")
+            .unwrap();
+        assert_eq!(
+            preview(&db).unwrap().host.as_deref(),
+            Some("https://newapi.example")
+        );
+    }
+
+    #[test]
+    fn preview_marks_replace_with_append_approval_for_reauthorization() {
+        let db = db();
+        ingest(&db, "sk-a", "src", "m1", 1_000);
+        rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Append);
+
+        let preview = preview(&db).unwrap();
+        let channel = &preview.channels[0];
+
+        assert!(channel.approved);
+        assert_eq!(channel.approved_key_mode, Some(KeyMode::Append));
+        assert_eq!(channel.key_mode, KeyMode::Replace);
+        assert!(channel.requires_reauthorization);
+        assert_eq!(channel.matching_key_count, 1);
+        assert!(preview.unapproved_channel_ids.is_empty());
+        assert_eq!(preview.requires_reauthorization_channel_ids, vec![2]);
+    }
+
+    #[test]
+    fn preview_replace_approval_covers_append_plan() {
+        let db = db();
+        ingest(&db, "sk-a", "src", "m1", 1_000);
+        rule_with_mode(&db, "*", "*", 2, KeyMode::Append);
+        approve(&db, 2, KeyMode::Replace);
+
+        let preview = preview(&db).unwrap();
+        let channel = &preview.channels[0];
+
+        assert!(channel.approved);
+        assert_eq!(channel.approved_key_mode, Some(KeyMode::Replace));
+        assert_eq!(channel.key_mode, KeyMode::Append);
+        assert!(!channel.requires_reauthorization);
+        assert!(preview.unapproved_channel_ids.is_empty());
+        assert!(preview.requires_reauthorization_channel_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn all_channels_requiring_reauth_make_run_failed() {
+        let db = db();
+        ingest(&db, "sk-a", "src", "m1", 1_000);
+        rule(&db, "*", "*", 2);
+        approve(&db, 2, KeyMode::Append);
+        let mock = MockNewApi::start().await;
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Failed);
+        assert_eq!(summary.run.channels_total, 1);
+        assert_eq!(summary.run.channels_ok, 0);
+        assert_eq!(summary.run.channels_failed, 1);
+        assert_eq!(summary.run.keys_pushed, 0);
+        assert!(summary.unapproved_channel_ids.is_empty());
+        assert_eq!(summary.requires_reauthorization_channel_ids, vec![2]);
+        assert!(mock.requests().is_empty());
+        assert_eq!(summary.attempts.len(), 1);
+        let attempt = &summary.attempts[0];
+        assert_eq!(attempt.channel_id, 2);
+        assert!(!attempt.success);
+        assert_eq!(attempt.attempts, 0);
+        assert_eq!(attempt.key_count, 1);
+        assert_eq!(attempt.http_status, None);
+        assert_eq!(attempt.duration_ms, 0);
+        assert_eq!(
+            attempt.error.as_deref(),
+            Some("渠道 #2 当前计划使用覆盖，但授权是追加。请重新预览并授权覆盖。")
+        );
+    }
+
+    #[tokio::test]
+    async fn success_plus_reauth_is_partial() {
+        let db = db();
+        ingest(&db, "sk-a", "src", "m1", 1_000);
+        rule(&db, "*", "*", 2);
+        rule(&db, "*", "*", 3);
+        approve(&db, 2, KeyMode::Replace);
+        approve(&db, 3, KeyMode::Append);
+        let mock = MockNewApi::start().await;
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Partial);
+        assert_eq!(summary.run.channels_total, 2);
+        assert_eq!(summary.run.channels_ok, 1);
+        assert_eq!(summary.run.channels_failed, 1);
+        assert_eq!(summary.run.keys_pushed, 1);
+        assert!(summary.unapproved_channel_ids.is_empty());
+        assert_eq!(summary.requires_reauthorization_channel_ids, vec![3]);
+        let puts = put_bodies(&mock);
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["id"], 2);
+        let reauth_attempt = summary
+            .attempts
+            .iter()
+            .find(|attempt| attempt.channel_id == 3)
+            .unwrap();
+        assert!(!reauth_attempt.success);
+        assert_eq!(reauth_attempt.attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn only_unapproved_channels_make_run_skipped() {
+        let db = db();
+        ingest(&db, "sk-a", "src", "m1", 1_000);
+        rule(&db, "*", "*", 2);
+        let mock = MockNewApi::start().await;
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Skipped);
+        assert_eq!(summary.run.channels_total, 1);
+        assert_eq!(summary.run.channels_ok, 0);
+        assert_eq!(summary.run.channels_failed, 0);
+        assert_eq!(summary.run.keys_pushed, 0);
+        assert_eq!(summary.unapproved_channel_ids, vec![2]);
+        assert!(summary.requires_reauthorization_channel_ids.is_empty());
+        assert!(summary.attempts.is_empty());
+        assert!(mock.requests().is_empty());
     }
 }
