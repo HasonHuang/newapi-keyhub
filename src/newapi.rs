@@ -4,6 +4,8 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::model::KeyMode;
+
 const ACCEPT_HEADER: &str = "application/json, text/plain, */*";
 const RESPONSE_SNIPPET_CHARS: usize = 800;
 
@@ -43,11 +45,9 @@ pub struct ChannelRuntimeInfo {
 }
 
 impl ChannelInfo {
-    pub fn is_multi_key(&self) -> bool {
-        self.channel_info
-            .as_ref()
-            .map(|info| info.is_multi_key)
-            .unwrap_or(false)
+    /// Returns `None` when NewAPI did not return channel runtime metadata.
+    pub fn multi_key_state(&self) -> Option<bool> {
+        self.channel_info.as_ref().map(|info| info.is_multi_key)
     }
 }
 
@@ -134,12 +134,13 @@ impl NewApiClient {
         &self,
         channel_id: i64,
         keys: &[String],
+        mode: KeyMode,
     ) -> Result<UpdateOutcome, NewApiError> {
         let keys = normalize_keys(keys)?;
         let payload = serde_json::json!({
             "id": channel_id,
             "key": keys.join("\n"),
-            "key_mode": "replace",
+            "key_mode": mode.as_str(),
         });
         let response = self
             .http
@@ -486,7 +487,7 @@ mod tests {
     async fn sends_the_documented_update_request() {
         let (host, requests) = mock_server(vec![(StatusCode::OK, r#"{"success":true}"#)]).await;
         let outcome = client(&host)
-            .update_channel_keys(7, &["key-a".into(), "key-b".into()])
+            .update_channel_keys(7, &["key-a".into(), "key-b".into()], KeyMode::Replace)
             .await
             .unwrap();
 
@@ -521,9 +522,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sends_append_key_mode() {
+        let (host, requests) = mock_server(vec![(StatusCode::OK, r#"{"success":true}"#)]).await;
+        client(&host)
+            .update_channel_keys(7, &["key-a".into()], KeyMode::Append)
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap()[0].body["key_mode"], "append");
+    }
+
+    #[test]
+    fn missing_channel_info_reports_unknown_mode() {
+        let info: ChannelInfo = serde_json::from_value(json!({"id": 9, "name": "x"})).unwrap();
+        assert_eq!(info.multi_key_state(), None);
+    }
+
+    #[tokio::test]
     async fn refuses_to_send_an_empty_key_list() {
         let (host, requests) = mock_server(vec![]).await;
-        let error = client(&host).update_channel_keys(7, &[]).await.unwrap_err();
+        let error = client(&host)
+            .update_channel_keys(7, &[], KeyMode::Replace)
+            .await
+            .unwrap_err();
         assert!(matches!(error, NewApiError::EmptyKeys));
         assert!(requests.lock().unwrap().is_empty());
     }
@@ -536,7 +556,7 @@ mod tests {
         )])
         .await;
         let error = client(&host)
-            .update_channel_keys(7, &["key-a".into()])
+            .update_channel_keys(7, &["key-a".into()], KeyMode::Replace)
             .await
             .unwrap_err();
         assert!(matches!(error, NewApiError::Rejected(_)));
@@ -557,7 +577,7 @@ mod tests {
             let (host, _) =
                 mock_server(vec![(status, r#"{"success":false,"message":"nope"}"#)]).await;
             let error = client(&host)
-                .update_channel_keys(7, &["key-a".into()])
+                .update_channel_keys(7, &["key-a".into()], KeyMode::Replace)
                 .await
                 .unwrap_err();
             assert_eq!(error.retryable(), retryable, "status {status}");
@@ -573,7 +593,7 @@ mod tests {
         )])
         .await;
         let error = client(&host)
-            .update_channel_keys(7, &["key-a".into()])
+            .update_channel_keys(7, &["key-a".into()], KeyMode::Replace)
             .await
             .unwrap_err();
         assert_eq!(error.http_status(), Some(307));
@@ -627,7 +647,7 @@ mod tests {
         let (host, requests) = mock_server(vec![]).await;
         let client = NewApiClient::new(&format!("{host}/"), "token", 5).unwrap();
         client
-            .update_channel_keys(1, &["key-a".into()])
+            .update_channel_keys(1, &["key-a".into()], KeyMode::Replace)
             .await
             .unwrap();
         assert_eq!(requests.lock().unwrap()[0].uri.path(), "/api/channel/");
@@ -638,7 +658,7 @@ mod tests {
         for body in [r#"{"message":"ok"}"#, "not json at all"] {
             let (host, _) = mock_server(vec![(StatusCode::OK, body)]).await;
             let error = client(&host)
-                .update_channel_keys(7, &["key-a".into()])
+                .update_channel_keys(7, &["key-a".into()], KeyMode::Replace)
                 .await
                 .unwrap_err();
             assert!(
@@ -655,6 +675,7 @@ mod tests {
             .update_channel_keys(
                 7,
                 &[" key-a ".into(), "".into(), "key-a".into(), "key-b".into()],
+                KeyMode::Replace,
             )
             .await
             .unwrap();
@@ -666,7 +687,7 @@ mod tests {
     async fn rejects_keys_that_contain_control_characters() {
         let (host, requests) = mock_server(vec![]).await;
         let error = client(&host)
-            .update_channel_keys(7, &["key-a\nkey-b".into()])
+            .update_channel_keys(7, &["key-a\nkey-b".into()], KeyMode::Replace)
             .await
             .unwrap_err();
         assert!(matches!(error, NewApiError::InvalidKeys(_)));
@@ -679,7 +700,7 @@ mod tests {
         let body = json!({"success": true, "data": {"id": 7, "key": leaked}}).to_string();
         let (host, _) = mock_server(vec![(StatusCode::OK, &body)]).await;
         let outcome = client(&host)
-            .update_channel_keys(7, &[leaked.to_string()])
+            .update_channel_keys(7, &[leaked.to_string()], KeyMode::Replace)
             .await
             .unwrap();
         assert!(!outcome.response_snippet.contains(leaked));
@@ -705,7 +726,7 @@ mod tests {
         .to_string();
         let (host, requests) = mock_server(vec![(StatusCode::OK, &body)]).await;
         let channel = client(&host).get_channel(7).await.unwrap();
-        assert!(channel.is_multi_key());
+        assert_eq!(channel.multi_key_state(), Some(true));
         assert_eq!(
             channel.channel_info.as_ref().unwrap().multi_key_size,
             Some(2)
@@ -747,7 +768,7 @@ mod tests {
         )])
         .await;
         let error = client(&host)
-            .update_channel_keys(7, &["key-a".into()])
+            .update_channel_keys(7, &["key-a".into()], KeyMode::Replace)
             .await
             .unwrap_err();
         assert!(error.retryable());
@@ -759,7 +780,7 @@ mod tests {
         let body = r#"{"success":true,"data":{"id":99,"name":"other"}}"#;
         let (host, _) = mock_server(vec![(StatusCode::OK, body)]).await;
         let error = client(&host)
-            .update_channel_keys(7, &["key-a".into()])
+            .update_channel_keys(7, &["key-a".into()], KeyMode::Replace)
             .await
             .unwrap_err();
         assert!(matches!(error, NewApiError::InvalidResponse(_)));

@@ -408,9 +408,43 @@ async fn list_rules(State(state): State<AppState>) -> ApiResult<serde_json::Valu
     Ok(ok(json!({"items": items})))
 }
 
+#[derive(Debug, Serialize)]
+struct ChannelView {
+    id: i64,
+    name: String,
+    is_multi_key: Option<bool>,
+    multi_key_size: Option<i64>,
+    multi_key_mode: Option<String>,
+}
+
+impl ChannelView {
+    fn from_channel(channel: ChannelInfo) -> Self {
+        let is_multi_key = channel.multi_key_state();
+        let multi_key_size = channel
+            .channel_info
+            .as_ref()
+            .and_then(|info| info.multi_key_size);
+        let multi_key_mode = channel
+            .channel_info
+            .as_ref()
+            .and_then(|info| info.multi_key_mode.clone());
+        Self {
+            id: channel.id,
+            name: channel.name,
+            is_multi_key,
+            multi_key_size,
+            multi_key_mode,
+        }
+    }
+}
+
 async fn list_channels(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
     let client = state.newapi_client().map_err(newapi_error)?;
-    let items: Vec<ChannelInfo> = client.list_channels().await.map_err(newapi_error)?;
+    let channels = client.list_channels().await.map_err(newapi_error)?;
+    let items: Vec<ChannelView> = channels
+        .into_iter()
+        .map(ChannelView::from_channel)
+        .collect();
     Ok(ok(json!({"items": items})))
 }
 
@@ -991,7 +1025,7 @@ mod tests {
     use crate::config::Config;
     use crate::credentials;
     use crate::state::AppState;
-    use crate::test_support::MockNewApi;
+    use crate::test_support::{MockNewApi, MockReply};
 
     use super::*;
 
@@ -1604,6 +1638,59 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn channel_list_exposes_multi_key_metadata() {
+        let mock = MockNewApi::start().await;
+        mock.queue_list(MockReply::ok(
+            json!({
+                "success": true,
+                "data": {
+                    "items": [
+                        {
+                            "id": 1,
+                            "name": "Multi",
+                            "type": 1,
+                            "status": 1,
+                            "channel_info": {
+                                "is_multi_key": true,
+                                "multi_key_size": 2,
+                                "multi_key_mode": "polling"
+                            }
+                        },
+                        {"id": 2, "name": "Unknown", "type": 14, "status": 1}
+                    ],
+                    "total": 2
+                }
+            })
+            .to_string(),
+        ));
+        let app = router(test_state(&mock));
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/api/admin/newapi/channels",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["data"]["items"][0],
+            json!({
+                "id": 1,
+                "name": "Multi",
+                "is_multi_key": true,
+                "multi_key_size": 2,
+                "multi_key_mode": "polling"
+            })
+        );
+        assert_eq!(body["data"]["items"][1]["id"], 2);
+        assert_eq!(body["data"]["items"][1]["name"], "Unknown");
+        assert_eq!(body["data"]["items"][1]["is_multi_key"], Value::Null);
+        assert_eq!(body["data"]["items"][1]["multi_key_size"], Value::Null);
+        assert_eq!(body["data"]["items"][1]["multi_key_mode"], Value::Null);
     }
 
     #[tokio::test]

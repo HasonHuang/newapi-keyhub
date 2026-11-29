@@ -147,11 +147,23 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
 
         match fetch_channel(client, channel.channel_id, options).await {
             Ok(channel_info) => {
-                if key_values.len() > 1 && !channel_info.is_multi_key() {
+                let multi_key_state = channel_info.multi_key_state();
+                let multi_key = multi_key_state == Some(true);
+                let write_is_unsafe = match channel.key_mode {
+                    KeyMode::Append => !multi_key,
+                    KeyMode::Replace => key_values.len() > 1 && !multi_key,
+                };
+                if write_is_unsafe {
+                    let state = match multi_key_state {
+                        Some(true) => "enabled",
+                        Some(false) => "disabled",
+                        None => "unknown",
+                    };
                     attempts = 1;
                     error = Some(format!(
-                        "channel #{} is not in NewAPI multi-key mode; enable multi-key before pushing {} keys",
+                        "channel #{} cannot accept {} mode with {} key(s): NewAPI multi-key mode is {state}",
                         channel.channel_id,
+                        channel.key_mode,
                         key_values.len()
                     ));
                 }
@@ -168,6 +180,7 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
                 client,
                 channel.channel_id,
                 &key_values,
+                channel.key_mode,
                 options,
                 &mut attempts,
             )
@@ -355,6 +368,7 @@ async fn push_with_retry(
     client: &NewApiClient,
     channel_id: i64,
     keys: &[String],
+    mode: KeyMode,
     options: &PushOptions<'_>,
     attempts: &mut u32,
 ) -> Result<UpdateOutcome, NewApiError> {
@@ -363,7 +377,7 @@ async fn push_with_retry(
     loop {
         used += 1;
         *attempts += 1;
-        match client.update_channel_keys(channel_id, keys).await {
+        match client.update_channel_keys(channel_id, keys, mode).await {
             Ok(outcome) => return Ok(outcome),
             Err(error) => {
                 if error.retryable()
@@ -407,6 +421,8 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use crate::model::KeyStatus;
     use crate::store::KeyFilter;
     use crate::test_support::{MockNewApi, MockReply};
@@ -431,17 +447,31 @@ mod tests {
     }
 
     fn rule(db: &Db, source: &str, model: &str, channel_id: i64) {
+        rule_with_mode(db, source, model, channel_id, KeyMode::Replace);
+    }
+
+    fn rule_with_mode(db: &Db, source: &str, model: &str, channel_id: i64, key_mode: KeyMode) {
         db.create_rule(
             RuleInput {
                 source: source.into(),
                 model: model.into(),
                 channel_id,
                 enabled: true,
-                key_mode: KeyMode::Replace,
+                key_mode,
             },
             1_000,
         )
         .unwrap();
+    }
+
+    fn channel_reply_without_info(id: i64) -> MockReply {
+        MockReply::ok(
+            json!({
+                "success": true,
+                "data": {"id": id, "name": format!("Channel {id}"), "type": 1, "status": 1}
+            })
+            .to_string(),
+        )
     }
 
     fn options<'a>(trigger: Trigger, confirm: &'a [i64]) -> PushOptions<'a> {
@@ -616,6 +646,114 @@ mod tests {
             .unwrap();
         assert_eq!(summary.run.status, RunStatus::Success);
         assert_eq!(mock.put_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn append_mode_sends_append_key_mode() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule_with_mode(&db, "*", "*", 2, KeyMode::Append);
+        let mock = MockNewApi::start().await;
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Success);
+        let puts = mock.put_requests();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].body["key_mode"], "append");
+    }
+
+    #[tokio::test]
+    async fn append_mode_fails_on_a_single_key_channel() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule_with_mode(&db, "*", "*", 2, KeyMode::Append);
+        let mock = MockNewApi::start().await;
+        mock.set_multi_key(false);
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Failed);
+        assert!(mock.put_requests().is_empty());
+        assert!(
+            summary.attempts[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("multi-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn append_mode_fails_when_multi_key_state_is_unknown() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule_with_mode(&db, "*", "*", 2, KeyMode::Append);
+        let mock = MockNewApi::start().await;
+        mock.queue_channel(channel_reply_without_info(2));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Failed);
+        assert!(mock.put_requests().is_empty());
+        assert!(
+            summary.attempts[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("multi-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_mode_accepts_one_key_when_multi_key_state_is_unknown() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule(&db, "*", "*", 2);
+        let mock = MockNewApi::start().await;
+        mock.queue_channel(channel_reply_without_info(2));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Success);
+        assert_eq!(mock.put_requests()[0].body["key_mode"], "replace");
+    }
+
+    #[tokio::test]
+    async fn replace_mode_rejects_multiple_keys_when_multi_key_state_is_unknown() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        ingest(&db, "sk-b", "src-b", "m1", 2_000);
+        rule(&db, "*", "*", 2);
+        let mock = MockNewApi::start().await;
+        mock.queue_channel(channel_reply_without_info(2));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual, &[2]))
+            .await
+            .unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Failed);
+        assert!(mock.put_requests().is_empty());
+        assert!(
+            summary.attempts[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("multi-key")
+        );
     }
 
     #[tokio::test]
