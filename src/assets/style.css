@@ -1556,6 +1556,13 @@ textarea:disabled {
   flex-wrap: wrap;
 }
 
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .code-block {
   position: relative;
   margin: 0 20px 14px;
@@ -1719,6 +1726,13 @@ textarea:disabled {
   justify-content: space-between;
   gap: 10px;
   padding: 0 20px 20px;
+  flex-wrap: wrap;
+}
+
+.schedule-actions-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
@@ -2670,8 +2684,13 @@ textarea:disabled {
     width: 100%;
   }
 
-  .toolbar > .btn {
+  .toolbar > .btn,
+  .toolbar-actions {
     width: 100%;
+  }
+
+  .toolbar-actions .btn {
+    flex: 1;
   }
 
   .modal-form .form-row {

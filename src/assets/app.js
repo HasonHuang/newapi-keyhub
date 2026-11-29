@@ -598,8 +598,8 @@ function updateIngestSnippet() {
 
 /* ---------- Keys ---------- */
 
-async function loadKeys(seq = state.viewSeq) {
-  setTablePlaceholder('#keys-tbody', 6);
+async function loadKeys(seq = state.viewSeq, refresh = false) {
+  if (!refresh) setTablePlaceholder('#keys-tbody', 6);
   const params = new URLSearchParams({
     status: state.keys.status,
     limit: String(state.keys.limit),
@@ -788,11 +788,16 @@ function openAddKeyModal() {
 
 /* ---------- Rules ---------- */
 
-async function loadRules(seq = state.viewSeq) {
-  setTablePlaceholder('#rules-tbody', 7);
-  const [rules] = await Promise.all([adminApi('/rules'), loadAuthorizations()]);
+async function loadRules(seq = state.viewSeq, refresh = false) {
+  if (!refresh) setTablePlaceholder('#rules-tbody', 7);
+  const [rulesResult] = await Promise.allSettled([
+    adminApi('/rules'),
+    loadAuthorizations(seq, refresh),
+  ]);
   if (seq !== state.viewSeq || state.view !== 'rules') return;
-  state.rules = rules.items;
+
+  if (rulesResult.status === 'rejected') throw rulesResult.reason;
+  state.rules = rulesResult.value.items;
   renderRules();
 }
 
@@ -1211,9 +1216,20 @@ function openRuleModal(rule = null) {
 
 /* ---------- Schedules ---------- */
 
-async function loadSchedules(seq = state.viewSeq) {
-  $('#schedules-list').innerHTML =
-    '<div class="schedule-item"><div class="schedule-main"><span class="schedule-next">加载中…</span></div></div>';
+async function loadSchedules(seq = state.viewSeq, refresh = false) {
+  if (refresh && state.schedulesDirty) {
+    const confirmed = await confirmAction({
+      title: '刷新调度？',
+      message: '刷新会丢失未保存的调度改动。是否继续？',
+      confirmLabel: '继续刷新',
+      danger: true,
+    });
+    if (!confirmed) return;
+  }
+  if (!refresh) {
+    $('#schedules-list').innerHTML =
+      '<div class="schedule-item"><div class="schedule-main"><span class="schedule-next">加载中…</span></div></div>';
+  }
   const data = await adminApi('/schedules');
   if (seq !== state.viewSeq || state.view !== 'schedules') return;
   state.schedules = data.items.map((item) => item.expression);
@@ -1320,8 +1336,8 @@ async function saveSchedules() {
 
 /* ---------- Runs ---------- */
 
-async function loadRuns(seq = state.viewSeq) {
-  setTablePlaceholder('#runs-tbody', 7);
+async function loadRuns(seq = state.viewSeq, refresh = false) {
+  if (!refresh) setTablePlaceholder('#runs-tbody', 7);
   const data = await adminApi(`/runs?limit=${state.runs.limit}&offset=${state.runs.offset}`);
   if (seq !== state.viewSeq || state.view !== 'runs') return;
   state.runs.items = data.items;
@@ -1746,22 +1762,29 @@ const AUTH_FILTERS = {
   rules_disabled: (item) => item.state === 'rules_disabled',
 };
 
-async function loadAuthorizations() {
-  const seq = ++state.channelAuthSeq;
-  if (state.view === 'channels' && !state.channelAuthLoaded && !state.channelAuthError) {
+async function loadAuthorizations(seq = state.viewSeq, refresh = false) {
+  const authSeq = ++state.channelAuthSeq;
+  if (!refresh && state.view === 'channels' && !state.channelAuthLoaded && !state.channelAuthError) {
     setTablePlaceholder('#channels-tbody', 7);
   }
   const [authResult, channelsResult] = await Promise.allSettled([
     adminApi('/channels/authorizations'),
     adminApi('/newapi/channels'),
   ]);
-  if (seq !== state.channelAuthSeq) return;
+  if (authSeq !== state.channelAuthSeq || seq !== state.viewSeq) return;
+
+  const keepOldAuth = refresh && state.channelAuthLoaded;
+  const keepOldChannels = refresh && state.channelMetaLoaded;
+  let refreshError = null;
 
   if (authResult.status === 'rejected') {
     const error = authResult.reason;
     if (error instanceof ApiError && error.status === 401) throw error;
-    state.channelAuthLoaded = false;
-    state.channelAuthError = true;
+    if (!keepOldAuth) {
+      state.channelAuthLoaded = false;
+      state.channelAuthError = true;
+    }
+    if (refresh) refreshError = refreshError || error;
   } else {
     const data = authResult.value || {};
     state.channelAuth = new Map((data.items || []).map((item) => [item.channel_id, item]));
@@ -1775,8 +1798,11 @@ async function loadAuthorizations() {
   if (channelsResult.status === 'rejected') {
     const error = channelsResult.reason;
     if (error instanceof ApiError && error.status === 401) throw error;
-    state.channelMetaLoaded = false;
-    state.channelsLoaded = false;
+    if (!keepOldChannels) {
+      state.channelMetaLoaded = false;
+      state.channelsLoaded = false;
+    }
+    if (refresh) refreshError = refreshError || error;
   } else {
     const items = (channelsResult.value && channelsResult.value.items) || [];
     state.channelMeta = new Map(items.map((item) => [item.id, item]));
@@ -1786,6 +1812,7 @@ async function loadAuthorizations() {
   }
 
   renderAuthorizations();
+  if (refreshError) throw refreshError;
 }
 
 function renderAuthorizations() {
@@ -2513,6 +2540,23 @@ function setBusy(button, busy) {
   button.disabled = busy;
 }
 
+function setRefreshBusy(button, busy) {
+  setBusy(button, busy);
+}
+
+async function runRefresh(button, loader) {
+  setRefreshBusy(button, true);
+  try {
+    await loader();
+  } catch (err) {
+    if (!(err instanceof ApiError && err.status === 401)) {
+      toast(err.message || '刷新失败。', 'error');
+    }
+  } finally {
+    setRefreshBusy(button, false);
+  }
+}
+
 function setTablePlaceholder(selector, columns) {
   const body = $(selector);
   if (!body) return;
@@ -2709,6 +2753,9 @@ function bindStaticEvents() {
   );
 
   $('#keys-add-btn').addEventListener('click', openAddKeyModal);
+  $('#keys-refresh').addEventListener('click', () =>
+    runRefresh($('#keys-refresh'), () => loadKeys(state.viewSeq, true)),
+  );
   $('#keys-status').addEventListener('change', (event) => {
     state.keys.status = event.target.value;
     state.keys.offset = 0;
@@ -2735,19 +2782,14 @@ function bindStaticEvents() {
   $('#keys-tbody').addEventListener('click', handleKeysTableClick);
 
   $('#rules-add-btn').addEventListener('click', () => openRuleModal());
+  $('#rules-refresh').addEventListener('click', () =>
+    runRefresh($('#rules-refresh'), () => loadRules(state.viewSeq, true)),
+  );
   $('#rules-tbody').addEventListener('click', handleRulesTableClick);
 
-  $('#channels-refresh').addEventListener('click', async () => {
-    const button = $('#channels-refresh');
-    setBusy(button, true);
-    try {
-      await loadAuthorizations();
-    } catch (err) {
-      if (!(err instanceof ApiError && err.status === 401)) toast(err.message, 'error');
-    } finally {
-      setBusy(button, false);
-    }
-  });
+  $('#channels-refresh').addEventListener('click', () =>
+    runRefresh($('#channels-refresh'), () => loadAuthorizations(state.viewSeq, true)),
+  );
   $('#channel-auth-tabs').addEventListener('click', (event) => {
     const tab = event.target.closest('button[data-auth-filter]');
     if (!tab || tab.disabled) return;
@@ -2758,6 +2800,9 @@ function bindStaticEvents() {
 
   $('#schedule-add').addEventListener('click', () => addSchedule(''));
   $('#schedules-save').addEventListener('click', saveSchedules);
+  $('#schedules-refresh').addEventListener('click', () =>
+    runRefresh($('#schedules-refresh'), () => loadSchedules(state.viewSeq, true)),
+  );
   $('#schedules-list').addEventListener('input', (event) => {
     if (event.target.classList.contains('schedule-input')) onScheduleInput();
   });
@@ -2781,7 +2826,7 @@ function bindStaticEvents() {
   $('#schedules-manual-push').addEventListener('click', startPushFlow);
 
   $('#runs-refresh').addEventListener('click', () =>
-    loadRuns(state.viewSeq).catch((err) => toast(err.message, 'error')),
+    runRefresh($('#runs-refresh'), () => loadRuns(state.viewSeq, true)),
   );
   $('#runs-tbody').addEventListener('click', handleRunsTableClick);
   $('#runs-prev').addEventListener('click', () => {

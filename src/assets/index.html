@@ -212,7 +212,10 @@
               </select>
             </div>
           </div>
-          <button type="button" class="btn btn-primary" id="keys-add-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加 Key</button>
+          <div class="toolbar-actions">
+            <button type="button" class="btn btn-secondary" id="keys-refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
+            <button type="button" class="btn btn-primary" id="keys-add-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加 Key</button>
+          </div>
         </div>
 
         <section class="panel" aria-labelledby="keys-table-title">
@@ -249,7 +252,10 @@
         </div>
         <div class="toolbar">
           <div class="toolbar-fields"><p class="muted" id="rules-count-label">加载中…</p></div>
-          <button type="button" class="btn btn-primary" id="rules-add-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>新增规则</button>
+          <div class="toolbar-actions">
+            <button type="button" class="btn btn-secondary" id="rules-refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
+            <button type="button" class="btn btn-primary" id="rules-add-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>新增规则</button>
+          </div>
         </div>
         <section class="panel" aria-labelledby="rules-table-title">
           <header class="panel-head"><div><h2 id="rules-table-title">渠道映射</h2><p>停用的规则不参与推送。</p></div></header>
@@ -328,7 +334,10 @@
             <div id="schedules-list" class="schedule-list"></div>
             <div class="schedule-actions">
               <button type="button" class="btn btn-secondary" id="schedule-add"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加时间</button>
-              <button type="button" class="btn btn-primary" id="schedules-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>保存调度</button>
+              <div class="schedule-actions-group">
+                <button type="button" class="btn btn-secondary" id="schedules-refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
+                <button type="button" class="btn btn-primary" id="schedules-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>保存调度</button>
+              </div>
             </div>
           </section>
           <aside class="panel" aria-labelledby="presets-title">
