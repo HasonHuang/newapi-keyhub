@@ -133,7 +133,7 @@ fn grouped(key: &ApiKey) -> GroupedKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Trigger;
+    use crate::model::{KeyMode, Trigger};
 
     fn key(id: i64, key: &str, source: &str, model: &str, reported_at_ms: i64) -> ApiKey {
         ApiKey {
@@ -156,6 +156,7 @@ mod tests {
             model: model.into(),
             channel_id,
             enabled,
+            key_mode: KeyMode::Replace,
             created_at_ms: 0,
             updated_at_ms: 0,
         }

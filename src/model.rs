@@ -83,6 +83,37 @@ pub struct IngestOutcome {
     pub models_changed: Option<Vec<String>>,
 }
 
+/// Write mode for one rule during a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyMode {
+    Replace,
+    Append,
+}
+
+impl KeyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Append => "append",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "replace" => Some(Self::Replace),
+            "append" => Some(Self::Append),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for KeyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelRule {
     pub id: i64,
@@ -90,6 +121,7 @@ pub struct ChannelRule {
     pub model: String,
     pub channel_id: i64,
     pub enabled: bool,
+    pub key_mode: KeyMode,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -155,6 +187,7 @@ impl Trigger {
 pub struct ChannelApproval {
     pub channel_id: i64,
     pub approved_at_ms: i64,
+    pub approved_key_mode: KeyMode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,4 +218,26 @@ pub struct PushAttempt {
     pub error: Option<String>,
     pub duration_ms: i64,
     pub created_at_ms: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_mode_roundtrips_lowercase_strings() {
+        assert_eq!(KeyMode::parse("replace"), Some(KeyMode::Replace));
+        assert_eq!(KeyMode::parse("append"), Some(KeyMode::Append));
+        assert_eq!(KeyMode::parse("other"), None);
+        assert_eq!(KeyMode::Replace.to_string(), "replace");
+        assert_eq!(KeyMode::Append.to_string(), "append");
+        assert_eq!(
+            serde_json::to_string(&KeyMode::Append).unwrap(),
+            "\"append\""
+        );
+        assert_eq!(
+            serde_json::from_str::<KeyMode>("\"replace\"").unwrap(),
+            KeyMode::Replace
+        );
+    }
 }

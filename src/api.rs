@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::assets;
 use crate::credentials;
-use crate::model::{ChannelApproval, IngestOutcome, PushAttempt, PushRun};
+use crate::model::{ChannelApproval, IngestOutcome, KeyMode, PushAttempt, PushRun};
 use crate::newapi::{ChannelInfo, NewApiError};
 use crate::push::{self, PushPreview, PushSummary};
 use crate::schedule::ScheduleSpec;
@@ -629,6 +629,7 @@ async fn create_rule(
         &request.model,
         request.channel_id,
         request.enabled,
+        KeyMode::Replace,
     )
     .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
     let rule = state
@@ -649,6 +650,7 @@ async fn update_rule(
         &request.model,
         request.channel_id,
         request.enabled,
+        KeyMode::Replace,
     )
     .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
     match state
@@ -877,7 +879,7 @@ async fn approve_channel(
     }
     state
         .db
-        .approve_channels(&[id], crate::now_ms())
+        .approve_channels(&[id], KeyMode::Replace, crate::now_ms())
         .map_err(ApiError::internal)?;
     tracing::info!(channel_id = id, "channel approved");
     Ok(ok(json!({"approved": true, "channel_id": id})))
@@ -1361,6 +1363,7 @@ mod tests {
                     model: "*".into(),
                     channel_id: 2,
                     enabled: true,
+                    key_mode: KeyMode::Replace,
                 },
                 1_000,
             )
@@ -1421,7 +1424,10 @@ mod tests {
     async fn newapi_settings_save_clear_and_host_change_reset_approvals() {
         let mock = MockNewApi::start().await;
         let state = test_state(&mock);
-        state.db.approve_channels(&[2], 1_000).unwrap();
+        state
+            .db
+            .approve_channels(&[2], KeyMode::Replace, 1_000)
+            .unwrap();
         let app = router(state);
 
         let (status, body) = call(
@@ -1510,7 +1516,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        db.approve_channels(&[3], 1_000).unwrap();
+        db.approve_channels(&[3], KeyMode::Replace, 1_000).unwrap();
 
         let (status, _) = call(
             &app,

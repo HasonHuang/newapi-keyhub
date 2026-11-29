@@ -7,13 +7,13 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::model::{
-    ApiKey, ChannelApproval, ChannelRule, IngestOutcome, KeyStatus, KeySummary, PushAttempt,
-    PushRun, RunStatus, Trigger,
+    ApiKey, ChannelApproval, ChannelRule, IngestOutcome, KeyMode, KeyStatus, KeySummary,
+    PushAttempt, PushRun, RunStatus, Trigger,
 };
 use crate::validation::{NormalizedIngest, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
-const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
 
@@ -91,6 +91,15 @@ CREATE TABLE channel_approvals (
 const SCHEMA_V2: &str = r#"
 ALTER TABLE api_keys ADD COLUMN models TEXT;
 UPDATE api_keys SET models = json_array(model) WHERE models IS NULL;
+"#;
+
+const SCHEMA_V3: &str = r#"
+ALTER TABLE channel_rules
+ADD COLUMN key_mode TEXT NOT NULL DEFAULT 'replace'
+CHECK (key_mode IN ('replace', 'append'));
+ALTER TABLE channel_approvals
+ADD COLUMN approved_key_mode TEXT NOT NULL DEFAULT 'replace'
+CHECK (approved_key_mode IN ('replace', 'append'));
 "#;
 
 #[derive(Debug, Clone, Default)]
@@ -391,13 +400,15 @@ impl Db {
     pub fn create_rule(&self, input: RuleInput, now_ms: i64) -> Result<ChannelRule> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO channel_rules (source, model, channel_id, enabled, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            "INSERT INTO channel_rules
+                (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
             params![
                 input.source,
                 input.model,
                 input.channel_id,
                 i64::from(input.enabled),
+                input.key_mode.as_str(),
                 now_ms
             ],
         )?;
@@ -419,13 +430,15 @@ impl Db {
         let conn = self.lock();
         let changed = conn.execute(
             "UPDATE channel_rules
-                SET source = ?1, model = ?2, channel_id = ?3, enabled = ?4, updated_at_ms = ?5
-              WHERE id = ?6",
+                SET source = ?1, model = ?2, channel_id = ?3, enabled = ?4,
+                    key_mode = ?5, updated_at_ms = ?6
+              WHERE id = ?7",
             params![
                 input.source,
                 input.model,
                 input.channel_id,
                 i64::from(input.enabled),
+                input.key_mode.as_str(),
                 now_ms,
                 id
             ],
@@ -638,9 +651,7 @@ impl Db {
 
     pub fn approved_channels(&self) -> Result<Vec<ChannelApproval>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT channel_id, approved_at_ms FROM channel_approvals ORDER BY channel_id",
-        )?;
+        let mut stmt = conn.prepare("SELECT * FROM channel_approvals ORDER BY channel_id")?;
         Ok(stmt
             .query_map([], map_approval)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -654,7 +665,7 @@ impl Db {
             .collect())
     }
 
-    pub fn approve_channels(&self, channel_ids: &[i64], now_ms: i64) -> Result<()> {
+    pub fn approve_channels(&self, channel_ids: &[i64], mode: KeyMode, now_ms: i64) -> Result<()> {
         if channel_ids.is_empty() {
             return Ok(());
         }
@@ -666,10 +677,12 @@ impl Db {
                 continue;
             }
             tx.execute(
-                "INSERT INTO channel_approvals (channel_id, approved_at_ms)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(channel_id) DO UPDATE SET approved_at_ms = excluded.approved_at_ms",
-                params![channel_id, now_ms],
+                "INSERT INTO channel_approvals (channel_id, approved_at_ms, approved_key_mode)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(channel_id) DO UPDATE SET
+                     approved_at_ms = excluded.approved_at_ms,
+                     approved_key_mode = excluded.approved_key_mode",
+                params![channel_id, now_ms, mode.as_str()],
             )?;
         }
         tx.commit()?;
@@ -748,7 +761,7 @@ impl Db {
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let version = read_user_version(conn)?;
     if version > SCHEMA_VERSION {
         anyhow::bail!(
             "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
@@ -761,11 +774,19 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let version = read_user_version(conn)?;
     if version < 2 {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA_V2)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+
+    let version = read_user_version(conn)?;
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V3)?;
+        tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
 
@@ -790,6 +811,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tracing::warn!(repaired, "repaired api_keys.models values");
     }
     Ok(())
+}
+
+fn read_user_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
 fn count_where(conn: &Connection, table: &str, clause: &str) -> Result<i64> {
@@ -871,12 +896,14 @@ fn same_model_set(left: &[String], right: &[String]) -> bool {
 
 fn map_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRule> {
     let enabled: i64 = row.get("enabled")?;
+    let key_mode: String = row.get("key_mode")?;
     Ok(ChannelRule {
         id: row.get("id")?,
         source: row.get("source")?,
         model: row.get("model")?,
         channel_id: row.get("channel_id")?,
         enabled: enabled != 0,
+        key_mode: KeyMode::parse(&key_mode).unwrap_or(KeyMode::Replace),
         created_at_ms: row.get("created_at_ms")?,
         updated_at_ms: row.get("updated_at_ms")?,
     })
@@ -918,9 +945,11 @@ fn map_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushAttempt> {
 }
 
 fn map_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelApproval> {
+    let approved_key_mode: String = row.get("approved_key_mode")?;
     Ok(ChannelApproval {
         channel_id: row.get("channel_id")?,
         approved_at_ms: row.get("approved_at_ms")?,
+        approved_key_mode: KeyMode::parse(&approved_key_mode).unwrap_or(KeyMode::Replace),
     })
 }
 
@@ -956,6 +985,7 @@ mod tests {
             model: model.to_string(),
             channel_id,
             enabled: true,
+            key_mode: KeyMode::Replace,
         }
     }
 
@@ -1088,7 +1118,137 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
+        assert_eq!(version, 3);
+    }
+
+    #[test]
+    fn migrates_v1_to_v3_and_adds_key_mode_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO channel_rules
+                    (source, model, channel_id, enabled, created_at_ms, updated_at_ms)
+                 VALUES ('legacy', 'm1', 2, 1, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channel_approvals (channel_id, approved_at_ms) VALUES (2, 1000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+
+        let rule_mode: String = db
+            .lock()
+            .query_row("SELECT key_mode FROM channel_rules", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rule_mode, "replace");
+        let approval_mode: String = db
+            .lock()
+            .query_row(
+                "SELECT approved_key_mode FROM channel_approvals",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(approval_mode, "replace");
+
+        let rule = db.list_rules(false).unwrap().remove(0);
+        assert_eq!(rule.key_mode, KeyMode::Replace);
+        let approval = db.approved_channels().unwrap().remove(0);
+        assert_eq!(approval.approved_key_mode, KeyMode::Replace);
+    }
+
+    #[test]
+    fn migrates_v2_to_v3_and_preserves_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO channel_rules
+                    (source, model, channel_id, enabled, created_at_ms, updated_at_ms)
+                 VALUES ('legacy', 'm1', 7, 1, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channel_approvals (channel_id, approved_at_ms) VALUES (7, 1500)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+
+        let approvals = db.approved_channels().unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].channel_id, 7);
+        assert_eq!(approvals[0].approved_at_ms, 1_500);
+        assert_eq!(approvals[0].approved_key_mode, KeyMode::Replace);
+
+        let rules = db.list_rules(false).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].key_mode, KeyMode::Replace);
+    }
+
+    #[test]
+    fn v3_failure_leaves_version_at_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            // The first V3 ALTER succeeds and the second conflicts, so the
+            // whole V3 transaction must roll back.
+            conn.execute(
+                "ALTER TABLE channel_approvals ADD COLUMN approved_key_mode TEXT",
+                [],
+            )
+            .unwrap();
+        }
+
+        let error = Db::open(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate column name"),
+            "{error}"
+        );
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
         assert_eq!(version, 2);
+        let key_mode_columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('channel_rules') WHERE name = 'key_mode'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(key_mode_columns, 0);
     }
 
     #[test]
@@ -1141,7 +1301,8 @@ mod tests {
     #[test]
     fn update_newapi_settings_is_atomic_and_clears_approvals() {
         let db = db();
-        db.approve_channels(&[2, 3], 1_000).unwrap();
+        db.approve_channels(&[2, 3], KeyMode::Replace, 1_000)
+            .unwrap();
         assert_eq!(
             db.update_newapi_settings(Some("https://new.example"), Some("token-new"), false, true,)
                 .unwrap(),
@@ -1250,15 +1411,18 @@ mod tests {
         assert_eq!(created.source, "repo");
         assert_eq!(created.model, "*");
         assert!(created.enabled);
+        assert_eq!(created.key_mode, KeyMode::Replace);
 
         assert_eq!(db.count_rules().unwrap(), 1);
         assert_eq!(db.count_enabled_rules().unwrap(), 1);
 
         let mut update = rule("repo", "m1", 4);
         update.enabled = false;
+        update.key_mode = KeyMode::Append;
         let updated = db.update_rule(created.id, update, 2_000).unwrap().unwrap();
         assert_eq!(updated.channel_id, 4);
         assert!(!updated.enabled);
+        assert_eq!(updated.key_mode, KeyMode::Append);
         assert_eq!(db.count_enabled_rules().unwrap(), 0);
 
         let listed = db.list_rules(false).unwrap();
@@ -1384,7 +1548,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1397,11 +1561,17 @@ mod tests {
     fn channel_approvals_roundtrip() {
         let db = db();
         assert!(db.approved_channels().unwrap().is_empty());
-        db.approve_channels(&[3, 2, 3], 1_000).unwrap();
+        db.approve_channels(&[3, 2, 3], KeyMode::Append, 1_000)
+            .unwrap();
         let approved = db.approved_channels().unwrap();
         assert_eq!(
             approved.iter().map(|a| a.channel_id).collect::<Vec<_>>(),
             vec![2, 3]
+        );
+        assert!(
+            approved
+                .iter()
+                .all(|a| a.approved_key_mode == KeyMode::Append)
         );
         assert!(db.approved_channel_ids().unwrap().contains(&2));
         assert!(db.revoke_channel_approval(2).unwrap());

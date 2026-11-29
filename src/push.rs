@@ -6,7 +6,7 @@ use serde::Serialize;
 use tokio::time::sleep;
 
 use crate::matching::{ChannelGroup, GroupedKey, build_plan};
-use crate::model::{ChannelApproval, PushAttempt, PushRun, RunStatus, Trigger};
+use crate::model::{ChannelApproval, KeyMode, PushAttempt, PushRun, RunStatus, Trigger};
 use crate::newapi::{ChannelInfo, NewApiClient, NewApiError, UpdateOutcome};
 use crate::store::{Db, NewPushAttempt};
 
@@ -95,7 +95,7 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
         .filter(|channel_id| plan_channel_ids.contains(channel_id))
         .collect();
     if !confirm.is_empty() {
-        db.approve_channels(&confirm, now)?;
+        db.approve_channels(&confirm, KeyMode::Replace, now)?;
     }
 
     let approved = db.approved_channel_ids()?;
@@ -437,6 +437,7 @@ mod tests {
                 model: model.into(),
                 channel_id,
                 enabled: true,
+                key_mode: KeyMode::Replace,
             },
             1_000,
         )
@@ -509,7 +510,7 @@ mod tests {
         ingest(&db, "sk-a", "src", "m1", 1_000);
         rule(&db, "*", "*", 2);
         rule(&db, "*", "*", 3);
-        db.approve_channels(&[2], 1_000).unwrap();
+        db.approve_channels(&[2], KeyMode::Replace, 1_000).unwrap();
         let mock = MockNewApi::start().await;
         let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
 

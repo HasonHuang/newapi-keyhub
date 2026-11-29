@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::ChannelRule;
+use crate::model::{ChannelRule, KeyMode};
 
 pub const MAX_KEY_LEN: usize = 4096;
 pub const MAX_SOURCE_LEN: usize = 256;
@@ -59,6 +59,7 @@ pub struct RuleInput {
     pub model: String,
     pub channel_id: i64,
     pub enabled: bool,
+    pub key_mode: KeyMode,
 }
 
 pub fn validate_ingest(
@@ -105,6 +106,7 @@ pub fn validate_rule(
     model: &str,
     channel_id: i64,
     enabled: bool,
+    key_mode: KeyMode,
 ) -> Result<RuleInput, ValidationError> {
     let source = clean_text("source", source, MAX_SOURCE_LEN)?;
     let model = clean_text("model", model, MAX_MODEL_LEN)?;
@@ -119,6 +121,7 @@ pub fn validate_rule(
         model,
         channel_id,
         enabled,
+        key_mode,
     })
 }
 
@@ -128,9 +131,10 @@ pub fn validate_rule_edit(
     model: &str,
     channel_id: i64,
     enabled: bool,
+    key_mode: KeyMode,
 ) -> Result<RuleInput, ValidationError> {
     let _ = rule;
-    validate_rule(source, model, channel_id, enabled)
+    validate_rule(source, model, channel_id, enabled, key_mode)
 }
 
 fn clean_text(field: &'static str, value: &str, max_len: usize) -> Result<String, ValidationError> {
@@ -231,21 +235,26 @@ mod tests {
 
     #[test]
     fn rule_accepts_wildcards_and_positive_channel() {
-        let rule = validate_rule(" * ", "*", 2, true).unwrap();
+        let rule = validate_rule(" * ", "*", 2, true, KeyMode::Replace).unwrap();
         assert_eq!(rule.source, "*");
         assert_eq!(rule.model, "*");
         assert_eq!(rule.channel_id, 2);
         assert!(rule.enabled);
+        assert_eq!(rule.key_mode, KeyMode::Replace);
     }
 
     #[test]
     fn rule_rejects_non_positive_channel() {
         assert_eq!(
-            validate_rule("src", "model", 0, true).unwrap_err().field,
+            validate_rule("src", "model", 0, true, KeyMode::Append)
+                .unwrap_err()
+                .field,
             "channel_id"
         );
         assert_eq!(
-            validate_rule("src", "model", -1, true).unwrap_err().field,
+            validate_rule("src", "model", -1, true, KeyMode::Append)
+                .unwrap_err()
+                .field,
             "channel_id"
         );
     }
