@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use crate::matching::build_plan;
 use crate::model::{
     ApiKey, ChannelApproval, ChannelRule, IngestOutcome, KeyMode, KeyStatus, KeySummary,
     PushAttempt, PushRun, RunStatus, Trigger,
@@ -130,6 +131,31 @@ pub struct PlanSnapshot {
     pub rules: Vec<ChannelRule>,
     pub approvals: Vec<ChannelApproval>,
 }
+
+/// Reasons that checked approval rejects a write.
+///
+/// The API layer downcasts this type to its own 409 responses. The store
+/// layer does not know about HTTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalConflict {
+    HostChanged,
+    ChannelNotInPlan,
+    KeyModeChanged(KeyMode),
+}
+
+impl std::fmt::Display for ApprovalConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostChanged => f.write_str("NewAPI host changed"),
+            Self::ChannelNotInPlan => {
+                f.write_str("channel has no matching keys for the current rules")
+            }
+            Self::KeyModeChanged(mode) => write!(f, "channel key mode changed to {mode}"),
+        }
+    }
+}
+
+impl std::error::Error for ApprovalConflict {}
 
 #[derive(Clone)]
 pub struct Db {
@@ -700,6 +726,90 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Approve one channel after checking the current host and plan mode.
+    ///
+    /// The host check, plan recomputation, mode check, and upsert run in one
+    /// `BEGIN IMMEDIATE` transaction. The plan reader uses this transaction's
+    /// connection directly; calling `Db::plan_snapshot` here would lock the
+    /// same mutex twice.
+    pub fn approve_channel_checked(
+        &self,
+        channel_id: i64,
+        expected_host: &str,
+        expected_mode: KeyMode,
+        now_ms: i64,
+    ) -> Result<ChannelApproval> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let stored_host: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_NEWAPI_HOST],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current_host = stored_host
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/');
+        let expected_host = expected_host.trim().trim_end_matches('/');
+        if current_host != expected_host {
+            return Err(anyhow::Error::new(ApprovalConflict::HostChanged));
+        }
+
+        let snapshot = plan_snapshot_conn(&tx)?;
+        let plan = build_plan(&snapshot.keys, &snapshot.rules);
+        let Some(channel) = plan
+            .channels
+            .iter()
+            .find(|channel| channel.channel_id == channel_id)
+        else {
+            return Err(anyhow::Error::new(ApprovalConflict::ChannelNotInPlan));
+        };
+        if channel.keys.is_empty() {
+            return Err(anyhow::Error::new(ApprovalConflict::ChannelNotInPlan));
+        }
+        if channel.key_mode != expected_mode {
+            return Err(anyhow::Error::new(ApprovalConflict::KeyModeChanged(
+                channel.key_mode,
+            )));
+        }
+
+        let existing_mode: Option<String> = tx
+            .query_row(
+                "SELECT approved_key_mode FROM channel_approvals WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let existing_mode =
+            existing_mode.map(|mode| KeyMode::parse(&mode).unwrap_or(KeyMode::Replace));
+        // Replace is stronger than append. An approval never downgrades.
+        let effective_mode = match (existing_mode, channel.key_mode) {
+            (Some(KeyMode::Replace), _) => KeyMode::Replace,
+            (Some(KeyMode::Append), KeyMode::Replace) => KeyMode::Replace,
+            (_, current) => current,
+        };
+
+        tx.execute(
+            "INSERT INTO channel_approvals (channel_id, approved_at_ms, approved_key_mode)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                 approved_at_ms = excluded.approved_at_ms,
+                 approved_key_mode = excluded.approved_key_mode",
+            params![channel_id, now_ms, effective_mode.as_str()],
+        )?;
+        let approval = tx.query_row(
+            "SELECT * FROM channel_approvals WHERE channel_id = ?1",
+            params![channel_id],
+            map_approval,
+        )?;
+        tx.commit()?;
+        Ok(approval)
     }
 
     pub fn revoke_channel_approval(&self, channel_id: i64) -> Result<bool> {
@@ -1640,6 +1750,91 @@ mod tests {
         assert_eq!(snapshot.approvals.len(), 1);
         assert_eq!(snapshot.approvals[0].channel_id, 2);
         assert_eq!(snapshot.approvals[0].approved_key_mode, KeyMode::Append);
+    }
+
+    #[test]
+    fn approve_channel_checked_is_atomic_and_monotonic() {
+        let db = db();
+        db.set_setting(SETTING_NEWAPI_HOST, "https://newapi.example/")
+            .unwrap();
+        db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        let stored_rule = db.create_rule(rule("src", "m1", 2), 1_000).unwrap();
+
+        let approval = db
+            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, 2_000)
+            .unwrap();
+        assert_eq!(approval.channel_id, 2);
+        assert_eq!(approval.approved_at_ms, 2_000);
+        assert_eq!(approval.approved_key_mode, KeyMode::Replace);
+
+        // A host mismatch returns a typed conflict and keeps the old approval.
+        let error = db
+            .approve_channel_checked(2, "https://other.example", KeyMode::Replace, 3_000)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ApprovalConflict>(),
+            Some(&ApprovalConflict::HostChanged)
+        );
+        assert_eq!(db.approved_channels().unwrap()[0].approved_at_ms, 2_000);
+
+        // A channel without matching keys is rejected and not stored.
+        let error = db
+            .approve_channel_checked(9, "https://newapi.example", KeyMode::Replace, 3_000)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ApprovalConflict>(),
+            Some(&ApprovalConflict::ChannelNotInPlan)
+        );
+        assert_eq!(db.approved_channels().unwrap().len(), 1);
+
+        let mut append_input = rule("src", "m1", 2);
+        append_input.key_mode = KeyMode::Append;
+        db.update_rule(stored_rule.id, append_input, 4_000)
+            .unwrap()
+            .unwrap();
+
+        // A mode mismatch returns the current mode and keeps the old approval.
+        let error = db
+            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, 5_000)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ApprovalConflict>(),
+            Some(&ApprovalConflict::KeyModeChanged(KeyMode::Append))
+        );
+        assert_eq!(db.approved_channels().unwrap()[0].approved_at_ms, 2_000);
+
+        // An existing replace approval does not downgrade to append.
+        let approval = db
+            .approve_channel_checked(2, "https://newapi.example/", KeyMode::Append, 6_000)
+            .unwrap();
+        assert_eq!(approval.approved_key_mode, KeyMode::Replace);
+        assert_eq!(approval.approved_at_ms, 6_000);
+
+        // An existing append approval upgrades when the plan becomes replace.
+        let other = db
+            .create_rule(
+                RuleInput {
+                    source: "src".into(),
+                    model: "m1".into(),
+                    channel_id: 3,
+                    enabled: true,
+                    key_mode: KeyMode::Append,
+                },
+                1_000,
+            )
+            .unwrap();
+        let approval = db
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Append, 7_000)
+            .unwrap();
+        assert_eq!(approval.approved_key_mode, KeyMode::Append);
+
+        let mut upgrade = rule("src", "m1", 3);
+        upgrade.key_mode = KeyMode::Replace;
+        db.update_rule(other.id, upgrade, 8_000).unwrap().unwrap();
+        let approval = db
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Replace, 9_000)
+            .unwrap();
+        assert_eq!(approval.approved_key_mode, KeyMode::Replace);
     }
 
     #[test]

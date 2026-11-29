@@ -15,12 +15,12 @@ use serde_json::json;
 
 use crate::assets;
 use crate::credentials;
-use crate::model::{ChannelApproval, IngestOutcome, KeyMode, PushAttempt, PushRun};
+use crate::model::{IngestOutcome, KeyMode, PushAttempt, PushRun};
 use crate::newapi::{ChannelInfo, NewApiError};
 use crate::push::{self, PushPreview, PushSummary};
 use crate::schedule::ScheduleSpec;
 use crate::state::AppState;
-use crate::store::{Db, KeyFilter, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
+use crate::store::{ApprovalConflict, Db, KeyFilter, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
 use crate::validation::{ModelInput, validate_ingest, validate_rule};
 
 const SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
@@ -44,7 +44,7 @@ pub fn router(state: AppState) -> Router {
         .route("/runs/{id}", get(get_run))
         .route("/push/preview", get(push_preview))
         .route("/push", post(trigger_push))
-        .route("/channels/approvals", get(list_approvals))
+        .route("/channels/authorizations", get(list_authorizations))
         .route(
             "/channels/{id}/approval",
             put(approve_channel).delete(revoke_approval),
@@ -647,6 +647,7 @@ struct RuleRequest {
     channel_id: i64,
     #[serde(default = "default_true")]
     enabled: bool,
+    key_mode: KeyMode,
 }
 
 fn default_true() -> bool {
@@ -663,7 +664,7 @@ async fn create_rule(
         &request.model,
         request.channel_id,
         request.enabled,
-        KeyMode::Replace,
+        request.key_mode,
     )
     .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
     let rule = state
@@ -684,7 +685,7 @@ async fn update_rule(
         &request.model,
         request.channel_id,
         request.enabled,
-        KeyMode::Replace,
+        request.key_mode,
     )
     .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
     match state
@@ -892,39 +893,102 @@ async fn trigger_push(State(state): State<AppState>, body: Bytes) -> ApiResult<P
     }
 }
 
-async fn list_approvals(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
-    let items: Vec<ChannelApproval> =
-        push::approved_channels(&state.db).map_err(ApiError::internal)?;
-    let preview = push::preview(&state.db).map_err(ApiError::internal)?;
-    Ok(ok(json!({
-        "items": items,
-        "unapproved_channel_ids": preview.unapproved_channel_ids,
-    })))
+async fn list_authorizations(
+    State(state): State<AppState>,
+) -> ApiResult<push::AuthorizationOverview> {
+    push::authorization_overview(&state.db)
+        .map(ok)
+        .map_err(ApiError::internal)
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalRequest {
+    #[serde(default)]
+    expected_host: Option<serde_json::Value>,
+    #[serde(default)]
+    expected_key_mode: Option<serde_json::Value>,
+}
+
+fn validate_approval_request(request: ApprovalRequest) -> Result<(String, KeyMode), ApiError> {
+    let expected_host = request
+        .expected_host
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(|host| host.trim().trim_end_matches('/'))
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("expected_host is required.").with_field("expected_host")
+        })?;
+    if expected_host
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApiError::bad_request("expected_host is invalid.").with_field("expected_host"));
+    }
+    let expected_mode = request
+        .expected_key_mode
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(KeyMode::parse)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_expected_key_mode",
+                "expected_key_mode must be replace or append.",
+            )
+            .with_field("expected_key_mode")
+        })?;
+    Ok((expected_host.to_string(), expected_mode))
+}
+
+fn approval_conflict(error: anyhow::Error, channel_id: i64) -> ApiError {
+    if let Some(conflict) = error.downcast_ref::<ApprovalConflict>() {
+        return match conflict {
+            ApprovalConflict::HostChanged => ApiError::conflict(
+                "host_changed",
+                "NewAPI host changed. Preview the channel again.",
+            ),
+            ApprovalConflict::ChannelNotInPlan => ApiError::conflict(
+                "channel_not_in_plan",
+                format!("Channel #{channel_id} has no matching keys for the current rules."),
+            ),
+            ApprovalConflict::KeyModeChanged(mode) => ApiError::conflict(
+                "key_mode_changed",
+                format!(
+                    "Channel #{channel_id} current key mode is {mode}. Preview the channel again."
+                ),
+            ),
+        };
+    }
+    ApiError::internal(error)
 }
 
 async fn approve_channel(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    body: Bytes,
 ) -> ApiResult<serde_json::Value> {
     if id <= 0 {
         return Err(ApiError::bad_request("Channel ID must be positive.").with_field("channel_id"));
     }
-    let preview = push::preview(&state.db).map_err(ApiError::internal)?;
-    if !preview
-        .channels
-        .iter()
-        .any(|channel| channel.channel_id == id)
-    {
-        return Err(ApiError::conflict(
-            "channel_not_in_plan",
-            format!("Channel #{id} has no matching keys for the current rules."),
-        ));
-    }
+    let request: ApprovalRequest = if body.is_empty() {
+        ApprovalRequest {
+            expected_host: None,
+            expected_key_mode: None,
+        }
+    } else {
+        parse_bytes(&body)?
+    };
+    let (expected_host, expected_mode) = validate_approval_request(request)?;
     state
         .db
-        .approve_channels(&[id], KeyMode::Replace, crate::now_ms())
-        .map_err(ApiError::internal)?;
-    tracing::info!(channel_id = id, "channel approved");
+        .approve_channel_checked(id, &expected_host, expected_mode, crate::now_ms())
+        .map_err(|error| approval_conflict(error, id))?;
+    tracing::info!(
+        channel_id = id,
+        mode = expected_mode.as_str(),
+        "channel approved"
+    );
     Ok(ok(json!({"approved": true, "channel_id": id})))
 }
 
@@ -960,6 +1024,7 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         .map_err(ApiError::internal)?
         .unwrap_or_default();
     let preview = push::preview(&state.db).map_err(ApiError::internal)?;
+    let authorization = push::authorization_overview(&state.db).map_err(ApiError::internal)?;
     let approved_channel_ids: Vec<i64> = state
         .db
         .approved_channel_ids()
@@ -981,13 +1046,14 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         "timezone": state.timezone(),
         "version": state.version,
         "uptime_secs": state.uptime_secs(),
-        "newapi_configured": state.newapi_configured(),
+        "newapi_configured": authorization.newapi_configured,
         "newapi_host": state.newapi_host(),
         "bind_addr": state.config.bind_addr,
         "database_path": state.config.database_path.to_string_lossy(),
         "ingest_auth_required": true,
         "approved_channel_ids": approved_channel_ids,
         "unapproved_channel_ids": preview.unapproved_channel_ids,
+        "authorization_summary": authorization.summary,
     })))
 }
 
@@ -1103,6 +1169,48 @@ mod tests {
         json!({"key": key, "source": source, "model": models})
     }
 
+    fn item_by_channel(body: &Value, channel_id: i64) -> &Value {
+        body["data"]["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("authorization items missing: {body}"))
+            .iter()
+            .find(|item| item["channel_id"].as_i64() == Some(channel_id))
+            .unwrap_or_else(|| panic!("channel #{channel_id} missing from authorizations: {body}"))
+    }
+
+    fn ingest_for_authorization(db: &Db, key: &str, source: &str, model: &str) {
+        db.ingest_key(
+            crate::validation::NormalizedIngest {
+                key: key.into(),
+                source: source.into(),
+                models: vec![model.into()],
+            },
+            1_000,
+        )
+        .unwrap();
+    }
+
+    fn create_rule_for_authorization(
+        db: &Db,
+        source: &str,
+        model: &str,
+        channel_id: i64,
+        enabled: bool,
+        key_mode: KeyMode,
+    ) -> crate::model::ChannelRule {
+        db.create_rule(
+            crate::validation::RuleInput {
+                source: source.into(),
+                model: model.into(),
+                channel_id,
+                enabled,
+                key_mode,
+            },
+            1_000,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn serves_ui_with_security_headers() {
         let mock = MockNewApi::start().await;
@@ -1216,7 +1324,7 @@ mod tests {
     async fn rules_crud_and_duplicate_conflict() {
         let mock = MockNewApi::start().await;
         let app = router(test_state(&mock));
-        let rule = json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true});
+        let rule = json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"});
         let (status, body) = call(
             &app,
             Method::POST,
@@ -1301,7 +1409,9 @@ mod tests {
             Method::POST,
             "/api/admin/rules",
             Some(ADMIN),
-            Some(json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true})),
+            Some(
+                json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"}),
+            ),
         )
         .await;
 
@@ -1372,7 +1482,10 @@ mod tests {
             Method::PUT,
             "/api/admin/channels/2/approval",
             Some(ADMIN),
-            None,
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1407,40 +1520,524 @@ mod tests {
             Method::POST,
             "/api/admin/rules",
             Some(ADMIN),
-            Some(json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true})),
+            Some(
+                json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"}),
+            ),
         )
         .await;
 
-        let (status, _) = call(
+        let (status, body) = call(
             &app,
             Method::PUT,
             "/api/admin/channels/9/approval",
             Some(ADMIN),
-            None,
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "channel_not_in_plan");
 
         let (status, body) = call(
             &app,
             Method::PUT,
             "/api/admin/channels/2/approval",
             Some(ADMIN),
-            None,
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["approved"], true);
 
-        let (_, approvals) = call(
+        let (_, authorizations) = call(
             &app,
             Method::GET,
-            "/api/admin/channels/approvals",
+            "/api/admin/channels/authorizations",
             Some(ADMIN),
             None,
         )
         .await;
-        assert_eq!(approvals["data"]["items"][0]["channel_id"], 2);
+        let item = item_by_channel(&authorizations, 2);
+        assert_eq!(item["approved"], true);
+        assert_eq!(item["state"], "approved");
+    }
+
+    #[tokio::test]
+    async fn authorization_list_reports_waiting_and_requires_reauth() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        ingest_for_authorization(&db, "sk-a", "src-a", "m1");
+
+        // Channel 2: enabled replace rule with a matching key.
+        create_rule_for_authorization(&db, "src-a", "m1", 2, true, KeyMode::Replace);
+        // Channel 3: enabled rule with no matching key.
+        create_rule_for_authorization(&db, "missing", "*", 3, true, KeyMode::Replace);
+        // Channel 4: only a disabled rule.
+        create_rule_for_authorization(&db, "src-a", "m1", 4, false, KeyMode::Append);
+        // Channel 5: approved append, but the plan uses replace.
+        create_rule_for_authorization(&db, "src-a", "m1", 5, true, KeyMode::Replace);
+        db.approve_channels(&[5], KeyMode::Append, 1_500).unwrap();
+        // Channel 6: approved replace and the plan uses replace.
+        create_rule_for_authorization(&db, "src-a", "m1", 6, true, KeyMode::Replace);
+        db.approve_channels(&[6], KeyMode::Replace, 1_600).unwrap();
+        // Channel 7: approved with an enabled rule but no matching keys.
+        create_rule_for_authorization(&db, "missing-2", "*", 7, true, KeyMode::Replace);
+        db.approve_channels(&[7], KeyMode::Replace, 1_700).unwrap();
+        // Channel 8: approved without any rules.
+        db.approve_channels(&[8], KeyMode::Append, 1_800).unwrap();
+
+        let app = router(state);
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/authorizations",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["host"], mock.base_url());
+        assert_eq!(body["data"]["newapi_configured"], true);
+
+        let ready = item_by_channel(&body, 2);
+        assert_eq!(ready["approved"], false);
+        assert_eq!(ready["approved_at_ms"], Value::Null);
+        assert_eq!(ready["approved_key_mode"], Value::Null);
+        assert_eq!(ready["key_mode"], "replace");
+        assert_eq!(ready["matching_key_count"], 1);
+        assert_eq!(ready["enabled_rule_count"], 1);
+        assert_eq!(ready["disabled_rule_count"], 0);
+        assert_eq!(ready["state"], "ready_to_authorize");
+        let rules = ready["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0]["id"].is_number());
+        assert_eq!(rules[0]["source"], "src-a");
+        assert_eq!(rules[0]["model"], "m1");
+        assert_eq!(rules[0]["enabled"], true);
+        assert_eq!(rules[0]["key_mode"], "replace");
+
+        let waiting = item_by_channel(&body, 3);
+        assert_eq!(waiting["state"], "waiting_for_keys");
+        assert_eq!(waiting["key_mode"], Value::Null);
+        assert_eq!(waiting["matching_key_count"], 0);
+        assert_eq!(waiting["enabled_rule_count"], 1);
+
+        let disabled = item_by_channel(&body, 4);
+        assert_eq!(disabled["state"], "rules_disabled");
+        assert_eq!(disabled["enabled_rule_count"], 0);
+        assert_eq!(disabled["disabled_rule_count"], 1);
+        assert_eq!(disabled["key_mode"], Value::Null);
+        assert_eq!(disabled["rules"][0]["enabled"], false);
+        assert_eq!(disabled["rules"][0]["key_mode"], "append");
+
+        let reauth = item_by_channel(&body, 5);
+        assert_eq!(reauth["approved"], true);
+        assert_eq!(reauth["approved_at_ms"], 1_500);
+        assert_eq!(reauth["approved_key_mode"], "append");
+        assert_eq!(reauth["key_mode"], "replace");
+        assert_eq!(reauth["state"], "requires_reauthorization");
+
+        let approved = item_by_channel(&body, 6);
+        assert_eq!(approved["state"], "approved");
+        assert_eq!(approved["approved_key_mode"], "replace");
+
+        let approved_waiting = item_by_channel(&body, 7);
+        assert_eq!(approved_waiting["state"], "approved_waiting_for_keys");
+        assert_eq!(approved_waiting["key_mode"], Value::Null);
+
+        let no_plan = item_by_channel(&body, 8);
+        assert_eq!(no_plan["state"], "approved_no_plan");
+        assert_eq!(no_plan["approved_key_mode"], "append");
+        assert_eq!(no_plan["key_mode"], Value::Null);
+        assert!(no_plan["rules"].as_array().unwrap().is_empty());
+
+        assert_eq!(
+            body["data"]["summary"],
+            json!({
+                "ready_to_authorize": 1,
+                "waiting_for_keys": 1,
+                "requires_reauthorization": 1,
+                "rules_disabled": 1,
+                "approved": 1,
+                "approved_waiting_for_keys": 1,
+                "approved_no_plan": 1,
+                "approved_total": 4,
+                "actionable_total": 2,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_requires_expected_host_and_mode() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        ingest_for_authorization(&db, "sk-a", "src", "m1");
+        create_rule_for_authorization(&db, "src", "m1", 2, true, KeyMode::Replace);
+        let app = router(state);
+        let path = "/api/admin/channels/2/approval";
+
+        let (status, body) = call(&app, Method::PUT, path, Some(ADMIN), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "expected_host");
+
+        let (status, body) = call(&app, Method::PUT, path, Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "expected_host");
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            Some(json!({"expected_host": "   "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "expected_host");
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            Some(json!({"expected_host": mock.base_url()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid_expected_key_mode");
+
+        for mode in [Value::Null, json!(""), json!("sideways"), json!(3)] {
+            let (status, body) = call(
+                &app,
+                Method::PUT,
+                path,
+                Some(ADMIN),
+                Some(json!({
+                    "expected_host": mock.base_url(),
+                    "expected_key_mode": mode,
+                })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "mode {mode} must be rejected"
+            );
+            assert_eq!(body["error"]["code"], "invalid_expected_key_mode");
+        }
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": "https://other.example",
+                "expected_key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "host_changed");
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "append",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "key_mode_changed");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("replace")
+        );
+
+        assert!(
+            db.approved_channels().unwrap().is_empty(),
+            "failed checks must not store an approval"
+        );
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            path,
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": format!("{}/", mock.base_url()),
+                "expected_key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["approved"], true);
+        assert_eq!(
+            db.approved_channels().unwrap()[0].approved_key_mode,
+            KeyMode::Replace
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_does_not_downgrade_replace_to_append() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        ingest_for_authorization(&db, "sk-a", "src", "m1");
+        let replace_rule =
+            create_rule_for_authorization(&db, "src", "m1", 2, true, KeyMode::Replace);
+        let append_rule = create_rule_for_authorization(&db, "src", "m1", 3, true, KeyMode::Append);
+        let app = router(state);
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/2/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The plan switches to append.
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/rules/{}", replace_rule.id),
+            Some(ADMIN),
+            Some(json!({
+                "source": "src",
+                "model": "m1",
+                "channel_id": 2,
+                "enabled": true,
+                "key_mode": "append",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["key_mode"], "append");
+
+        // Approving append must keep the existing replace approval.
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/2/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "append",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, authorizations) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/authorizations",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        let item = item_by_channel(&authorizations, 2);
+        assert_eq!(item["approved_key_mode"], "replace");
+        assert_eq!(item["key_mode"], "append");
+        assert_eq!(item["state"], "approved");
+
+        // An append approval upgrades to replace when the plan becomes replace.
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/3/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "append",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/rules/{}", append_rule.id),
+            Some(ADMIN),
+            Some(json!({
+                "source": "src",
+                "model": "m1",
+                "channel_id": 3,
+                "enabled": true,
+                "key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/3/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, authorizations) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/authorizations",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(
+            item_by_channel(&authorizations, 3)["approved_key_mode"],
+            "replace"
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_requests_require_key_mode() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let existing = create_rule_for_authorization(&db, "src", "m1", 2, true, KeyMode::Replace);
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules",
+            Some(ADMIN),
+            Some(json!({"source": "src", "model": "*", "channel_id": 3})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("key_mode")
+        );
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/rules/{}", existing.id),
+            Some(ADMIN),
+            Some(json!({
+                "source": "src",
+                "model": "m1",
+                "channel_id": 2,
+                "enabled": true,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules",
+            Some(ADMIN),
+            Some(json!({
+                "source": "src",
+                "model": "m3",
+                "channel_id": 4,
+                "enabled": true,
+                "key_mode": "sideways",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules",
+            Some(ADMIN),
+            Some(json!({
+                "source": "src",
+                "model": "m2",
+                "channel_id": 3,
+                "enabled": true,
+                "key_mode": "append",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["key_mode"], "append");
+
+        let (_, rules) = call(&app, Method::GET, "/api/admin/rules", Some(ADMIN), None).await;
+        let stored = rules["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["channel_id"] == 3)
+            .unwrap();
+        assert_eq!(stored["key_mode"], "append");
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/rules/{}", existing.id),
+            Some(ADMIN),
+            Some(json!({
+                "source": "src",
+                "model": "m1",
+                "channel_id": 2,
+                "enabled": true,
+                "key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["key_mode"], "replace");
+    }
+
+    #[tokio::test]
+    async fn stats_include_authorization_summary() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        ingest_for_authorization(&state.db, "sk-a", "src", "m1");
+        create_rule_for_authorization(&state.db, "src", "m1", 2, true, KeyMode::Replace);
+        let app = router(state);
+
+        let (status, body) = call(&app, Method::GET, "/api/admin/stats", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = &body["data"]["authorization_summary"];
+        assert_eq!(summary["ready_to_authorize"], 1);
+        assert_eq!(summary["waiting_for_keys"], 0);
+        assert_eq!(summary["requires_reauthorization"], 0);
+        assert_eq!(summary["rules_disabled"], 0);
+        assert_eq!(summary["approved"], 0);
+        assert_eq!(summary["approved_waiting_for_keys"], 0);
+        assert_eq!(summary["approved_no_plan"], 0);
+        assert_eq!(summary["approved_total"], 0);
+        assert_eq!(summary["actionable_total"], 1);
+        assert_eq!(body["data"]["unapproved_channel_ids"], json!([2]));
+        assert_eq!(body["data"]["newapi_configured"], true);
     }
 
     #[tokio::test]
@@ -1550,7 +2147,7 @@ mod tests {
         let (_, approvals) = call(
             &app,
             Method::GET,
-            "/api/admin/channels/approvals",
+            "/api/admin/channels/authorizations",
             Some(ADMIN),
             None,
         )
@@ -1628,7 +2225,7 @@ mod tests {
         let (_, approvals) = call(
             &app,
             Method::GET,
-            "/api/admin/channels/approvals",
+            "/api/admin/channels/authorizations",
             Some(ADMIN),
             None,
         )

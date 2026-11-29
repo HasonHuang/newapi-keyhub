@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -6,9 +6,11 @@ use serde::Serialize;
 use tokio::time::sleep;
 
 use crate::matching::{ChannelGroup, GroupedKey, build_plan};
-use crate::model::{ChannelApproval, KeyMode, PushAttempt, PushRun, RunStatus, Trigger};
+use crate::model::{
+    ChannelApproval, ChannelRule, KeyMode, PushAttempt, PushRun, RunStatus, Trigger,
+};
 use crate::newapi::{ChannelInfo, NewApiClient, NewApiError, UpdateOutcome};
-use crate::store::{Db, NewPushAttempt, PlanSnapshot, SETTING_NEWAPI_HOST};
+use crate::store::{Db, NewPushAttempt, PlanSnapshot, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
 
 pub const SKIPPED_RUN_MIN_INTERVAL_MS: i64 = 300_000;
 pub const MAX_RETRY_WAIT_MS: u64 = 30_000;
@@ -53,23 +55,23 @@ pub struct PushSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthorizationState {
+enum PushAuthorizationState {
     Approved,
     RequiresReauthorization,
     Unapproved,
 }
 
 /// Approval `Replace` covers both modes. Approval `Append` covers only `Append`.
-fn authorization_state(
+fn push_authorization_state(
     approved_key_mode: Option<KeyMode>,
     plan_key_mode: KeyMode,
-) -> AuthorizationState {
+) -> PushAuthorizationState {
     match approved_key_mode {
-        None => AuthorizationState::Unapproved,
+        None => PushAuthorizationState::Unapproved,
         Some(KeyMode::Append) if plan_key_mode == KeyMode::Replace => {
-            AuthorizationState::RequiresReauthorization
+            PushAuthorizationState::RequiresReauthorization
         }
-        Some(_) => AuthorizationState::Approved,
+        Some(_) => PushAuthorizationState::Approved,
     }
 }
 
@@ -97,13 +99,13 @@ pub fn preview(db: &Db) -> Result<PushPreview> {
         .into_iter()
         .map(|channel| {
             let approved_key_mode = approvals.get(&channel.channel_id).copied();
-            let state = authorization_state(approved_key_mode, channel.key_mode);
+            let state = push_authorization_state(approved_key_mode, channel.key_mode);
             match state {
-                AuthorizationState::Approved => {}
-                AuthorizationState::RequiresReauthorization => {
+                PushAuthorizationState::Approved => {}
+                PushAuthorizationState::RequiresReauthorization => {
                     requires_reauthorization_channel_ids.push(channel.channel_id);
                 }
-                AuthorizationState::Unapproved => {
+                PushAuthorizationState::Unapproved => {
                     unapproved_channel_ids.push(channel.channel_id);
                 }
             }
@@ -112,7 +114,7 @@ pub fn preview(db: &Db) -> Result<PushPreview> {
                 approved: approved_key_mode.is_some(),
                 approved_key_mode,
                 key_mode: channel.key_mode,
-                requires_reauthorization: state == AuthorizationState::RequiresReauthorization,
+                requires_reauthorization: state == PushAuthorizationState::RequiresReauthorization,
                 matching_key_count: channel.keys.len() as i64,
                 keys: channel.keys,
             }
@@ -129,8 +131,192 @@ pub fn preview(db: &Db) -> Result<PushPreview> {
     })
 }
 
-pub fn approved_channels(db: &Db) -> Result<Vec<ChannelApproval>> {
-    db.approved_channels()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizationState {
+    ReadyToAuthorize,
+    WaitingForKeys,
+    RequiresReauthorization,
+    RulesDisabled,
+    Approved,
+    ApprovedWaitingForKeys,
+    ApprovedNoPlan,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthorizationRuleView {
+    pub id: i64,
+    pub source: String,
+    pub model: String,
+    pub enabled: bool,
+    pub key_mode: KeyMode,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthorizationItem {
+    pub channel_id: i64,
+    pub approved: bool,
+    pub approved_at_ms: Option<i64>,
+    pub approved_key_mode: Option<KeyMode>,
+    pub key_mode: Option<KeyMode>,
+    pub matching_key_count: i64,
+    pub enabled_rule_count: i64,
+    pub disabled_rule_count: i64,
+    pub state: AuthorizationState,
+    pub rules: Vec<AuthorizationRuleView>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct AuthorizationSummary {
+    pub ready_to_authorize: i64,
+    pub waiting_for_keys: i64,
+    pub requires_reauthorization: i64,
+    pub rules_disabled: i64,
+    pub approved: i64,
+    pub approved_waiting_for_keys: i64,
+    pub approved_no_plan: i64,
+    pub approved_total: i64,
+    pub actionable_total: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthorizationOverview {
+    pub host: Option<String>,
+    pub newapi_configured: bool,
+    pub items: Vec<AuthorizationItem>,
+    pub summary: AuthorizationSummary,
+}
+
+fn classify_authorization(
+    approved: bool,
+    approved_key_mode: Option<KeyMode>,
+    key_mode: Option<KeyMode>,
+    enabled_rule_count: i64,
+) -> AuthorizationState {
+    if approved {
+        if enabled_rule_count == 0 {
+            return AuthorizationState::ApprovedNoPlan;
+        }
+        return match (key_mode, approved_key_mode) {
+            (Some(KeyMode::Replace), Some(KeyMode::Append)) => {
+                AuthorizationState::RequiresReauthorization
+            }
+            (Some(_), Some(_)) => AuthorizationState::Approved,
+            _ => AuthorizationState::ApprovedWaitingForKeys,
+        };
+    }
+    if enabled_rule_count == 0 {
+        AuthorizationState::RulesDisabled
+    } else if key_mode.is_some() {
+        AuthorizationState::ReadyToAuthorize
+    } else {
+        AuthorizationState::WaitingForKeys
+    }
+}
+
+/// Build the channel authorization overview from one plan snapshot.
+///
+/// The item set is all channels referenced by rules, plus all approved
+/// channels. This reader does not call NewAPI.
+pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
+    let snapshot = db.plan_snapshot()?;
+    let plan = build_plan(&snapshot.keys, &snapshot.rules);
+
+    let plan_channels: HashMap<i64, (KeyMode, i64)> = plan
+        .channels
+        .iter()
+        .map(|channel| {
+            (
+                channel.channel_id,
+                (channel.key_mode, channel.keys.len() as i64),
+            )
+        })
+        .collect();
+    let approvals: HashMap<i64, &ChannelApproval> = snapshot
+        .approvals
+        .iter()
+        .map(|approval| (approval.channel_id, approval))
+        .collect();
+    let mut rules_by_channel: BTreeMap<i64, Vec<&ChannelRule>> = BTreeMap::new();
+    for rule in &snapshot.rules {
+        rules_by_channel
+            .entry(rule.channel_id)
+            .or_default()
+            .push(rule);
+    }
+
+    let mut channel_ids: BTreeSet<i64> = rules_by_channel.keys().copied().collect();
+    channel_ids.extend(approvals.keys().copied());
+
+    let mut summary = AuthorizationSummary::default();
+    let mut items = Vec::with_capacity(channel_ids.len());
+    for channel_id in channel_ids {
+        let rules: &[&ChannelRule] = rules_by_channel
+            .get(&channel_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let enabled_rule_count = rules.iter().filter(|rule| rule.enabled).count() as i64;
+        let disabled_rule_count = rules.len() as i64 - enabled_rule_count;
+        let (key_mode, matching_key_count) = plan_channels
+            .get(&channel_id)
+            .map(|(mode, count)| (Some(*mode), *count))
+            .unwrap_or((None, 0));
+        let approval = approvals.get(&channel_id).copied();
+        let approved = approval.is_some();
+        let approved_key_mode = approval.map(|approval| approval.approved_key_mode);
+        let approved_at_ms = approval.map(|approval| approval.approved_at_ms);
+        let state =
+            classify_authorization(approved, approved_key_mode, key_mode, enabled_rule_count);
+        match state {
+            AuthorizationState::ReadyToAuthorize => summary.ready_to_authorize += 1,
+            AuthorizationState::WaitingForKeys => summary.waiting_for_keys += 1,
+            AuthorizationState::RequiresReauthorization => summary.requires_reauthorization += 1,
+            AuthorizationState::RulesDisabled => summary.rules_disabled += 1,
+            AuthorizationState::Approved => summary.approved += 1,
+            AuthorizationState::ApprovedWaitingForKeys => summary.approved_waiting_for_keys += 1,
+            AuthorizationState::ApprovedNoPlan => summary.approved_no_plan += 1,
+        }
+        items.push(AuthorizationItem {
+            channel_id,
+            approved,
+            approved_at_ms,
+            approved_key_mode,
+            key_mode,
+            matching_key_count,
+            enabled_rule_count,
+            disabled_rule_count,
+            state,
+            rules: rules
+                .iter()
+                .map(|rule| AuthorizationRuleView {
+                    id: rule.id,
+                    source: rule.source.clone(),
+                    model: rule.model.clone(),
+                    enabled: rule.enabled,
+                    key_mode: rule.key_mode,
+                })
+                .collect(),
+        });
+    }
+    summary.approved_total = summary.approved
+        + summary.approved_waiting_for_keys
+        + summary.approved_no_plan
+        + summary.requires_reauthorization;
+    summary.actionable_total = summary.ready_to_authorize + summary.requires_reauthorization;
+
+    let host = db
+        .get_setting(SETTING_NEWAPI_HOST)?
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty());
+    let token = db.get_setting(SETTING_NEWAPI_TOKEN)?.unwrap_or_default();
+    let newapi_configured = host.is_some() && !token.trim().is_empty();
+
+    Ok(AuthorizationOverview {
+        host,
+        newapi_configured,
+        items,
+        summary,
+    })
 }
 
 pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> Result<PushSummary> {
@@ -152,13 +338,13 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
     let mut requires_reauthorization_channel_ids = Vec::new();
     for channel in &plan.channels {
         let approved_key_mode = approvals.get(&channel.channel_id).copied();
-        let state = authorization_state(approved_key_mode, channel.key_mode);
+        let state = push_authorization_state(approved_key_mode, channel.key_mode);
         match state {
-            AuthorizationState::Approved => approved_count += 1,
-            AuthorizationState::RequiresReauthorization => {
+            PushAuthorizationState::Approved => approved_count += 1,
+            PushAuthorizationState::RequiresReauthorization => {
                 requires_reauthorization_channel_ids.push(channel.channel_id);
             }
-            AuthorizationState::Unapproved => unapproved_channel_ids.push(channel.channel_id),
+            PushAuthorizationState::Unapproved => unapproved_channel_ids.push(channel.channel_id),
         }
         states.push(state);
     }
@@ -191,8 +377,8 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
 
     for (channel, state) in plan.channels.iter().zip(states.iter()) {
         match state {
-            AuthorizationState::Unapproved => {}
-            AuthorizationState::RequiresReauthorization => {
+            PushAuthorizationState::Unapproved => {}
+            PushAuthorizationState::RequiresReauthorization => {
                 let error = format!(
                     "渠道 #{} 当前计划使用覆盖，但授权是追加。请重新预览并授权覆盖。",
                     channel.channel_id
@@ -210,7 +396,7 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
                     created_at_ms: crate::now_ms(),
                 })?;
             }
-            AuthorizationState::Approved => {
+            PushAuthorizationState::Approved => {
                 let key_values: Vec<String> =
                     channel.keys.iter().map(|key| key.key.clone()).collect();
                 let started = Instant::now();
