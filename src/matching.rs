@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 
-use crate::model::{ApiKey, ChannelRule, KeyStatus};
+use crate::model::{ApiKey, ChannelRule, KeyMode, KeyStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupedKey {
@@ -17,7 +17,10 @@ pub struct GroupedKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChannelGroup {
     pub channel_id: i64,
+    pub key_mode: KeyMode,
     pub keys: Vec<GroupedKey>,
+    pub replace_key_count: i64,
+    pub append_key_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -73,6 +76,19 @@ pub fn wildcard_match(pattern: &str, value: &str) -> bool {
     p == pattern.len()
 }
 
+#[derive(Default)]
+struct ChannelAggregate {
+    keys: Vec<GroupedKey>,
+    seen: HashSet<String>,
+    replace_keys: HashSet<String>,
+    append_keys: HashSet<String>,
+}
+
+/// Group active keys by channel and derive each channel's write mode.
+///
+/// A key that matches replace and append rules for the same channel appears
+/// once in `keys` and in both count sets. The channel mode is `Replace` when
+/// at least one key matches a replace rule; otherwise it is `Append`.
 pub fn build_plan(keys: &[ApiKey], rules: &[ChannelRule]) -> PushPlan {
     let enabled: Vec<&ChannelRule> = rules.iter().filter(|rule| rule.enabled).collect();
 
@@ -86,7 +102,7 @@ pub fn build_plan(keys: &[ApiKey], rules: &[ChannelRule]) -> PushPlan {
             .then_with(|| b.id.cmp(&a.id))
     });
 
-    let mut groups: BTreeMap<i64, (HashSet<String>, Vec<GroupedKey>)> = BTreeMap::new();
+    let mut groups: BTreeMap<i64, ChannelAggregate> = BTreeMap::new();
     let mut unmatched = Vec::new();
 
     for key in &active {
@@ -101,15 +117,33 @@ pub fn build_plan(keys: &[ApiKey], rules: &[ChannelRule]) -> PushPlan {
         }
         for rule in matches {
             let entry = groups.entry(rule.channel_id).or_default();
-            if entry.0.insert(key.key.clone()) {
-                entry.1.push(grouped(key));
+            match rule.key_mode {
+                KeyMode::Replace => {
+                    entry.replace_keys.insert(key.key.clone());
+                }
+                KeyMode::Append => {
+                    entry.append_keys.insert(key.key.clone());
+                }
+            }
+            if entry.seen.insert(key.key.clone()) {
+                entry.keys.push(grouped(key));
             }
         }
     }
 
     let channels = groups
         .into_iter()
-        .map(|(channel_id, (_, keys))| ChannelGroup { channel_id, keys })
+        .map(|(channel_id, aggregate)| ChannelGroup {
+            channel_id,
+            key_mode: if aggregate.replace_keys.is_empty() {
+                KeyMode::Append
+            } else {
+                KeyMode::Replace
+            },
+            replace_key_count: aggregate.replace_keys.len() as i64,
+            append_key_count: aggregate.append_keys.len() as i64,
+            keys: aggregate.keys,
+        })
         .collect();
 
     PushPlan {
@@ -149,17 +183,28 @@ mod tests {
         }
     }
 
-    fn rule(id: i64, source: &str, model: &str, channel_id: i64, enabled: bool) -> ChannelRule {
+    fn rule_with_mode(
+        id: i64,
+        source: &str,
+        model: &str,
+        channel_id: i64,
+        enabled: bool,
+        key_mode: KeyMode,
+    ) -> ChannelRule {
         ChannelRule {
             id,
             source: source.into(),
             model: model.into(),
             channel_id,
             enabled,
-            key_mode: KeyMode::Replace,
+            key_mode,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
+    }
+
+    fn rule(id: i64, source: &str, model: &str, channel_id: i64, enabled: bool) -> ChannelRule {
+        rule_with_mode(id, source, model, channel_id, enabled, KeyMode::Replace)
     }
 
     #[test]
@@ -250,6 +295,59 @@ mod tests {
         let plan = build_plan(&keys, &rules);
         assert_eq!(plan.channels.len(), 1);
         assert_eq!(plan.channels[0].keys.len(), 1);
+    }
+
+    #[test]
+    fn replace_rule_without_keys_does_not_trigger_replace() {
+        let keys = vec![key(1, "sk-a", "src-a", "m1", 1_000)];
+        let rules = vec![
+            rule(1, "src-missing", "*", 2, true),
+            rule_with_mode(2, "*", "*", 2, true, KeyMode::Append),
+        ];
+        let plan = build_plan(&keys, &rules);
+        assert_eq!(plan.channels.len(), 1);
+        let channel = &plan.channels[0];
+        assert_eq!(channel.key_mode, KeyMode::Append);
+        assert_eq!(channel.keys.len(), 1);
+        assert_eq!(channel.replace_key_count, 0);
+        assert_eq!(channel.append_key_count, 1);
+    }
+
+    #[test]
+    fn same_key_matching_replace_and_append_is_written_once() {
+        let keys = vec![key(1, "sk-a", "src-a", "m1", 1_000)];
+        let rules = vec![
+            rule(1, "src-a", "m1", 2, true),
+            rule_with_mode(2, "*", "*", 2, true, KeyMode::Append),
+        ];
+        let plan = build_plan(&keys, &rules);
+        assert_eq!(plan.channels.len(), 1);
+        let channel = &plan.channels[0];
+        assert_eq!(channel.keys.len(), 1);
+        assert_eq!(channel.key_mode, KeyMode::Replace);
+        assert_eq!(channel.replace_key_count, 1);
+        assert_eq!(channel.append_key_count, 1);
+    }
+
+    #[test]
+    fn mixed_rules_preserve_active_key_order() {
+        let keys = vec![
+            key(1, "sk-low", "src-append", "m1", 100),
+            key(2, "sk-high", "src-replace", "m1", 300),
+            key(3, "sk-mid", "src-append", "m1", 200),
+        ];
+        let rules = vec![
+            rule(1, "src-replace", "m1", 2, true),
+            rule_with_mode(2, "src-append", "m1", 2, true, KeyMode::Append),
+        ];
+        let plan = build_plan(&keys, &rules);
+        assert_eq!(plan.channels.len(), 1);
+        let channel = &plan.channels[0];
+        let ordered: Vec<&str> = channel.keys.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(ordered, vec!["sk-high", "sk-mid", "sk-low"]);
+        assert_eq!(channel.key_mode, KeyMode::Replace);
+        assert_eq!(channel.replace_key_count, 1);
+        assert_eq!(channel.append_key_count, 2);
     }
 
     #[test]

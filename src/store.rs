@@ -124,6 +124,13 @@ pub struct NewPushAttempt<'a> {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlanSnapshot {
+    pub keys: Vec<ApiKey>,
+    pub rules: Vec<ChannelRule>,
+    pub approvals: Vec<ChannelApproval>,
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -354,6 +361,12 @@ impl Db {
         Ok(stmt
             .query_map([], map_key)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Read active keys, all rules, and all approvals in one locked snapshot.
+    pub fn plan_snapshot(&self) -> Result<PlanSnapshot> {
+        let conn = self.lock();
+        plan_snapshot_conn(&conn)
     }
 
     pub fn count_active_keys(&self) -> Result<i64> {
@@ -815,6 +828,37 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 fn read_user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// Read the plan inputs on an existing connection.
+///
+/// `Db::plan_snapshot` calls this helper under one lock. A transaction can
+/// also call it through its `Connection` deref without taking the lock again.
+fn plan_snapshot_conn(conn: &Connection) -> Result<PlanSnapshot> {
+    let mut key_stmt = conn.prepare(
+        "SELECT * FROM api_keys WHERE status = 'active'
+         ORDER BY reported_at_ms DESC, id DESC",
+    )?;
+    let keys = key_stmt
+        .query_map([], map_key)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut rule_stmt =
+        conn.prepare("SELECT * FROM channel_rules ORDER BY source, model, channel_id")?;
+    let rules = rule_stmt
+        .query_map([], map_rule)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut approval_stmt = conn.prepare("SELECT * FROM channel_approvals ORDER BY channel_id")?;
+    let approvals = approval_stmt
+        .query_map([], map_approval)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(PlanSnapshot {
+        keys,
+        rules,
+        approvals,
+    })
 }
 
 fn count_where(conn: &Connection, table: &str, clause: &str) -> Result<i64> {
@@ -1579,6 +1623,23 @@ mod tests {
         assert_eq!(db.approved_channel_ids().unwrap(), HashSet::from([3]));
         assert_eq!(db.clear_channel_approvals().unwrap(), 1);
         assert!(db.approved_channel_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn plan_snapshot_reads_keys_rules_and_approvals_once() {
+        let db = db();
+        db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        db.create_rule(rule("src", "m1", 2), 1_000).unwrap();
+        db.approve_channels(&[2], KeyMode::Append, 1_500).unwrap();
+
+        let snapshot = db.plan_snapshot().unwrap();
+        assert_eq!(snapshot.keys.len(), 1);
+        assert_eq!(snapshot.keys[0].key, "sk-a");
+        assert_eq!(snapshot.rules.len(), 1);
+        assert_eq!(snapshot.rules[0].channel_id, 2);
+        assert_eq!(snapshot.approvals.len(), 1);
+        assert_eq!(snapshot.approvals[0].channel_id, 2);
+        assert_eq!(snapshot.approvals[0].approved_key_mode, KeyMode::Append);
     }
 
     #[test]
