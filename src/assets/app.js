@@ -1432,19 +1432,87 @@ async function loadSettings(seq = state.viewSeq) {
   renderSettings(stats, settings);
 }
 
+const NEWAPI_TOKEN_MODE_LABELS = {
+  keep: { saveLabel: '保存连接' },
+  replace: { saveLabel: '保存并替换令牌' },
+  delete: { saveLabel: '保存并清除令牌' },
+};
+
+function selectedNewapiTokenMode() {
+  const checked = document.querySelector('input[name="newapi_token_mode"]:checked');
+  return checked ? checked.value : 'keep';
+}
+
+function clearNewapiTokenError() {
+  const error = $('#newapi-token-error');
+  const input = $('#newapi-token');
+  if (error) {
+    error.textContent = '';
+    error.hidden = true;
+  }
+  if (input) input.removeAttribute('aria-invalid');
+}
+
+function showNewapiTokenError(message) {
+  const error = $('#newapi-token-error');
+  const input = $('#newapi-token');
+  if (error) {
+    error.textContent = message;
+    error.hidden = false;
+  }
+  if (input) {
+    input.setAttribute('aria-invalid', 'true');
+    if (!input.disabled) input.focus();
+  }
+}
+
+function setNewapiTokenVisible(visible) {
+  const input = $('#newapi-token');
+  const button = $('#newapi-token-toggle');
+  input.type = visible ? 'text' : 'pass' + 'word';
+  button.setAttribute('aria-pressed', String(visible));
+  button.setAttribute('aria-label', visible ? '隐藏令牌' : '显示令牌');
+  button.querySelector('use').setAttribute('href', visible ? '#i-eye-off' : '#i-eye');
+}
+
+function applyNewapiTokenMode(mode = selectedNewapiTokenMode()) {
+  const labels = NEWAPI_TOKEN_MODE_LABELS[mode] || NEWAPI_TOKEN_MODE_LABELS.keep;
+  const input = $('#newapi-token');
+  const toggle = $('#newapi-token-toggle');
+  const saveLabel = $('#newapi-save-label');
+  const tokenSet = Boolean(state.settings && state.settings.newapi_token_set);
+  const replacing = mode === 'replace';
+
+  input.disabled = !replacing;
+  toggle.disabled = !replacing;
+  if (!replacing) {
+    input.value = '';
+    setNewapiTokenVisible(false);
+  }
+  if (replacing) {
+    input.placeholder = '粘贴新令牌';
+  } else if (mode === 'delete') {
+    input.placeholder = '清除后不可用';
+  } else {
+    input.placeholder = tokenSet ? '已保存，不修改' : '未保存令牌';
+  }
+  if (saveLabel) saveLabel.textContent = labels.saveLabel;
+  clearNewapiTokenError();
+}
+
 function renderSettings(stats, settings = state.settings) {
   if (!settings) return;
   $('#newapi-host').value = settings.newapi_host || '';
+  const tokenSet = Boolean(settings.newapi_token_set);
+  const deleteRadio = $('#newapi-token-mode-delete');
+  deleteRadio.disabled = !tokenSet;
+  $('#newapi-token-mode-delete-option').classList.toggle('is-disabled', !tokenSet);
+  $('#newapi-token-mode-keep').checked = true;
   $('#newapi-token').value = '';
-  $('#newapi-token').placeholder = settings.newapi_token_set
-    ? '已保存，留空保持不变'
-    : '粘贴 NewAPI 令牌';
-  $('#newapi-token-state').textContent = settings.newapi_token_set
-    ? '已保存 NewAPI 令牌。留空保存不会修改。'
-    : '未保存 NewAPI 令牌。';
-  $('#newapi-clear-token').checked = false;
-  $('#newapi-clear-token').disabled = !settings.newapi_token_set;
-  $('#newapi-token').disabled = false;
+  $('#newapi-token-state').textContent = tokenSet
+    ? '已保存 NewAPI 令牌，不会回显。需要修改时选择“替换为新令牌”。'
+    : '未保存 NewAPI 令牌。选择“替换为新令牌”后填写。';
+  applyNewapiTokenMode('keep');
   const newapiState = $('#setting-newapi-state');
   newapiState.textContent = settings.newapi_configured ? '已配置' : '未配置';
   newapiState.className = `pill ${settings.newapi_configured ? 'pill-success' : 'pill-warning'}`;
@@ -1472,33 +1540,79 @@ function updateIngestRevealButton() {
   if (use) use.setAttribute('href', state.ingestRevealed ? '#i-eye-off' : '#i-eye');
 }
 
+function normalizeNewapiHostForCompare(value) {
+  return String(value || '').trim().replace(/\/+$/, '');
+}
+
 async function saveNewapiSettings() {
-  const host = $('#newapi-host').value;
-  const token = $('#newapi-token').value;
-  const clearToken = $('#newapi-clear-token').checked;
-  const body = { newapi_host: host, clear_newapi_token: clearToken };
-  if (!clearToken && token.trim()) body.newapi_token = token.trim();
+  const mode = selectedNewapiTokenMode();
+  const hostInput = $('#newapi-host');
+  const tokenInput = $('#newapi-token');
+  const host = hostInput.value.trim();
+  const savedHost = state.settings ? state.settings.newapi_host : '';
+  const hostChanged =
+    normalizeNewapiHostForCompare(host) !== normalizeNewapiHostForCompare(savedHost);
+
+  clearNewapiTokenError();
+
+  const body = { newapi_host: host };
+  if (mode === 'replace') {
+    const token = tokenInput.value.trim();
+    if (!token) {
+      showNewapiTokenError('请填写新令牌。');
+      return;
+    }
+    body.newapi_token = token;
+  } else if (mode === 'delete') {
+    body.clear_newapi_token = true;
+  }
+
+  if (hostChanged) {
+    const confirmed = await confirmAction({
+      title: '修改 NewAPI Host？',
+      message: '修改 NewAPI Host 会清除全部渠道授权。是否继续？',
+      confirmLabel: '继续保存',
+      danger: true,
+    });
+    if (!confirmed) return;
+  }
+
+  if (mode === 'delete') {
+    const confirmed = await confirmAction({
+      title: '清除令牌？',
+      message: '清除已保存的 NewAPI 令牌？渠道列表和推送将不可用，直到重新填写。',
+      confirmLabel: '清除令牌',
+      danger: true,
+    });
+    if (!confirmed) return;
+  }
+
   try {
     state.settings = await adminApi('/settings', { method: 'PUT', body });
-    toast(clearToken ? 'NewAPI 令牌已清除。' : 'NewAPI 连接设置已保存。');
+    if (mode === 'delete') {
+      toast('NewAPI 令牌已清除。渠道列表和推送暂不可用。', 'warning');
+    } else if (mode === 'replace') {
+      toast('NewAPI 令牌已替换。');
+    } else {
+      toast('NewAPI 连接设置已保存。');
+    }
     await loadSettings(state.viewSeq);
     loadStatsQuietly();
     loadAuthorizations().catch(() => {});
   } catch (err) {
     toast(err.message, 'error');
-    if (err.field === 'newapi_host') $('#newapi-host').focus();
-    else if (err.field === 'newapi_token') $('#newapi-token').focus();
+    if (err.field === 'newapi_token') {
+      showNewapiTokenError(err.message);
+    } else if (err.field === 'newapi_host') {
+      hostInput.focus();
+    }
   }
 }
 
 function toggleNewapiToken() {
   const input = $('#newapi-token');
-  const button = $('#newapi-token-toggle');
-  const showing = input.type === 'text';
-  input.type = showing ? 'pass' + 'word' : 'text';
-  button.setAttribute('aria-pressed', String(!showing));
-  button.setAttribute('aria-label', showing ? '显示令牌' : '隐藏令牌');
-  button.querySelector('use').setAttribute('href', showing ? '#i-eye' : '#i-eye-off');
+  if (input.disabled) return;
+  setNewapiTokenVisible(input.type !== 'text');
 }
 
 async function rotateIngestToken() {
@@ -2566,10 +2680,10 @@ function bindStaticEvents() {
   $('#settings-logout').addEventListener('click', () => logout());
   $('#newapi-save').addEventListener('click', saveNewapiSettings);
   $('#newapi-token-toggle').addEventListener('click', toggleNewapiToken);
-  $('#newapi-clear-token').addEventListener('change', (event) => {
-    const cleared = event.target.checked;
-    $('#newapi-token').disabled = cleared;
-    if (cleared) $('#newapi-token').value = '';
+  $$('input[name="newapi_token_mode"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+      if (radio.checked) applyNewapiTokenMode(radio.value);
+    });
   });
   $('#ingest-token-reveal').addEventListener('click', () => {
     state.ingestRevealed = !state.ingestRevealed;

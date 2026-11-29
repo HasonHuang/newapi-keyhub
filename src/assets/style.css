@@ -490,6 +490,14 @@ textarea[aria-invalid="true"] {
   border-color: var(--danger);
 }
 
+input:disabled,
+select:disabled,
+textarea:disabled {
+  background: var(--surface-2);
+  color: var(--text-subtle);
+  cursor: not-allowed;
+}
+
 .input-group {
   position: relative;
   display: flex;

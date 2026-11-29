@@ -392,20 +392,43 @@
                 <div class="field">
                   <label for="newapi-token">NewAPI 推送令牌</label>
                   <div class="input-group">
-                    <input id="newapi-token" name="newapi_token" type="&#112;assword" autocomplete="new-&#112;assword" spellcheck="false" placeholder="粘贴令牌">
-                    <button type="button" class="btn btn-icon btn-ghost" id="newapi-token-toggle" aria-label="显示令牌" aria-pressed="false">
+                    <input id="newapi-token" name="newapi_token" type="&#112;assword" autocomplete="new-&#112;assword" spellcheck="false" placeholder="未保存令牌" aria-describedby="newapi-token-state newapi-token-error" disabled>
+                    <button type="button" class="btn btn-icon btn-ghost" id="newapi-token-toggle" aria-label="显示令牌" aria-pressed="false" disabled>
                       <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
                     </button>
                   </div>
-                  <p class="field-hint" id="newapi-token-state">未保存令牌。留空保存时不会修改已保存的值。</p>
+                  <p class="field-hint" id="newapi-token-state">未保存 NewAPI 令牌。</p>
+                  <p class="field-error" id="newapi-token-error" role="alert" hidden></p>
                 </div>
               </div>
-              <label class="check-row">
-                <input type="checkbox" id="newapi-clear-token">
-                <span><strong>保存时清除已保存的 NewAPI 令牌</strong><small>勾选后保存会删除已存令牌。渠道列表和推送立即不可用，直到重新填写。</small></span>
-              </label>
+              <fieldset class="mode-fieldset" id="newapi-token-mode">
+                <legend>令牌保存方式</legend>
+                <div class="mode-options">
+                  <label class="mode-option" id="newapi-token-mode-keep-option">
+                    <input type="radio" name="newapi_token_mode" id="newapi-token-mode-keep" value="keep" checked>
+                    <span class="mode-option-copy">
+                      <span class="mode-option-title"><strong>保留已保存令牌（不修改）</strong></span>
+                      <small class="mode-option-note">保存时只更新 Host，不发送令牌。</small>
+                    </span>
+                  </label>
+                  <label class="mode-option" id="newapi-token-mode-replace-option">
+                    <input type="radio" name="newapi_token_mode" id="newapi-token-mode-replace" value="replace">
+                    <span class="mode-option-copy">
+                      <span class="mode-option-title"><strong>替换为新令牌</strong></span>
+                      <small class="mode-option-note">输入新令牌后保存，旧令牌立即失效。</small>
+                    </span>
+                  </label>
+                  <label class="mode-option is-disabled" id="newapi-token-mode-delete-option">
+                    <input type="radio" name="newapi_token_mode" id="newapi-token-mode-delete" value="delete" disabled>
+                    <span class="mode-option-copy">
+                      <span class="mode-option-title"><strong>清除已保存令牌</strong></span>
+                      <small class="mode-option-note">保存前需要确认。渠道列表和推送将不可用，直到重新填写。</small>
+                    </span>
+                  </label>
+                </div>
+              </fieldset>
               <div class="form-actions">
-                <button type="button" class="btn btn-primary" id="newapi-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>保存连接</button>
+                <button type="button" class="btn btn-primary" id="newapi-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span id="newapi-save-label">保存连接</span></button>
               </div>
               <div class="notice notice-warning">
                 <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
