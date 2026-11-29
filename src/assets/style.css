@@ -892,9 +892,8 @@ textarea:disabled {
 }
 
 .topbar {
-  position: sticky;
-  top: 0;
-  z-index: 15;
+  position: static;
+  z-index: auto;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -902,8 +901,10 @@ textarea:disabled {
   max-width: var(--content-max);
   margin: 0 auto;
   padding: 26px 0 20px;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  backdrop-filter: blur(12px);
+  background: transparent;
+  backdrop-filter: none;
+  border-bottom: 0;
+  box-shadow: none;
 }
 
 .topbar-heading h1 {
@@ -2561,8 +2562,7 @@ textarea:disabled {
     padding: 9px 16px;
     border-right: 0;
     border-bottom: 1px solid var(--border);
-    background: color-mix(in srgb, var(--surface) 94%, transparent);
-    backdrop-filter: blur(12px);
+    background: var(--surface);
   }
 
   .sidebar-brand {
