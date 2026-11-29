@@ -1567,21 +1567,18 @@ async function saveNewapiSettings() {
     body.clear_newapi_token = true;
   }
 
-  if (hostChanged) {
+  // The modal helper has one dialog. Combine the warnings so two confirms never overlap.
+  const confirmDelete = mode === 'delete';
+  if (hostChanged || confirmDelete) {
+    const both = hostChanged && confirmDelete;
     const confirmed = await confirmAction({
-      title: '修改 NewAPI Host？',
-      message: '修改 NewAPI Host 会清除全部渠道授权。是否继续？',
-      confirmLabel: '继续保存',
-      danger: true,
-    });
-    if (!confirmed) return;
-  }
-
-  if (mode === 'delete') {
-    const confirmed = await confirmAction({
-      title: '清除令牌？',
-      message: '清除已保存的 NewAPI 令牌？渠道列表和推送将不可用，直到重新填写。',
-      confirmLabel: '清除令牌',
+      title: both ? '修改 Host 并清除令牌？' : hostChanged ? '修改 NewAPI Host？' : '清除令牌？',
+      message: both
+        ? '修改 NewAPI Host 会清除全部渠道授权，并删除已保存的 NewAPI 令牌。渠道列表和推送将不可用，直到重新填写。是否继续？'
+        : hostChanged
+          ? '修改 NewAPI Host 会清除全部渠道授权。是否继续？'
+          : '清除已保存的 NewAPI 令牌？渠道列表和推送将不可用，直到重新填写。',
+      confirmLabel: confirmDelete && !hostChanged ? '清除令牌' : '继续保存',
       danger: true,
     });
     if (!confirmed) return;
