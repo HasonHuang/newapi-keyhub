@@ -435,7 +435,7 @@ final = R ∪ A
 | --- | --- |
 | `GET /api/admin/me` | 验证令牌。 |
 | `GET /api/admin/stats` | 概览、配置、渠道授权汇总、下次推送。 |
-| `GET/PUT /api/admin/settings` | 读取或保存 NewAPI Host 与令牌。GET 同时返回上报令牌。令牌支持保留、替换、删除。Host 变更清除全部渠道授权。删除令牌保留授权。 |
+| `GET/PUT /api/admin/settings` | 读取或保存 NewAPI Host 与令牌。GET 同时返回上报令牌。令牌支持保留、替换、删除。设置 `newapi_token` 和 `clear_newapi_token: true` 不能同时提交；同时提交返回 400。Host 变更清除全部渠道授权。删除令牌保留授权。 |
 | `POST /api/admin/admin-token` | 修改管理员令牌。body `{"new_token":"..."}`。 |
 | `POST /api/admin/ingest-token/rotate` | 轮换上报令牌。旧令牌立即失效。 |
 | `GET /api/admin/keys?status=active&q=&limit=50&offset=0` | Key 列表。 |
@@ -579,5 +579,4 @@ POST /api/v1/keys
 - 通配规则与具体规则叠加。配置时请检查预览。
 - 管理员令牌使用 SHA-256 存储，不是内存困难哈希。请使用随机高熵令牌。
 - 修改 NewAPI Host 后必须重新授权渠道。正在运行的推送继续使用旧配置，下一次操作使用新配置。
-- 刷新按钮加载时禁用，并显示忙碌样式。按钮的可访问名称来自可见文字“刷新”。当前不设置 `aria-busy` 属性。
 - 管理台界面用逗号分隔多个模型，模型名本身含逗号时请直接调用 API 使用字符串或单元素数组。

@@ -514,6 +514,17 @@ async fn put_settings(
     body: Result<Json<SettingsRequest>, JsonRejection>,
 ) -> ApiResult<SettingsView> {
     let request = json_body(body)?;
+    if request.clear_newapi_token
+        && request
+            .newapi_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+    {
+        return Err(
+            ApiError::bad_request("Cannot set and clear the NewAPI token in one request.")
+                .with_field("newapi_token"),
+        );
+    }
     let old_host = state
         .db
         .get_setting(SETTING_NEWAPI_HOST)
@@ -2231,6 +2242,35 @@ mod tests {
         )
         .await;
         assert_eq!(approvals["data"]["items"][0]["channel_id"], 3);
+    }
+
+    #[tokio::test]
+    async fn newapi_token_with_clear_is_rejected_and_keeps_stored_token() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let app = router(state);
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "newapi_host": "https://should-not-apply.example",
+                "newapi_token": "newapi-token-new",
+                "clear_newapi_token": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "newapi_token");
+        assert_eq!(
+            db.get_setting(SETTING_NEWAPI_TOKEN).unwrap().as_deref(),
+            Some("newapi-token")
+        );
+        let (_, settings) = call(&app, Method::GET, "/api/admin/settings", Some(ADMIN), None).await;
+        assert_eq!(settings["data"]["newapi_host"], mock.base_url());
+        assert_eq!(settings["data"]["newapi_token_set"], true);
     }
 
     #[tokio::test]

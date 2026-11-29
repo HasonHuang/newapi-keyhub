@@ -2542,6 +2542,7 @@ function setBusy(button, busy) {
 
 function setRefreshBusy(button, busy) {
   setBusy(button, busy);
+  if (button) button.setAttribute('aria-busy', String(busy));
 }
 
 async function runRefresh(button, loader) {
