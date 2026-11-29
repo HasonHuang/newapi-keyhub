@@ -20,6 +20,10 @@ const VIEWS = {
     title: '推送规则',
     subtitle: '把来源与模型映射到 NewAPI 渠道。',
   },
+  channels: {
+    title: '渠道授权',
+    subtitle: '授权本服务写入渠道 Key。授权按 Host + 渠道记录。',
+  },
   schedules: {
     title: '调度',
     subtitle: '配置每日时间或 cron。保存后 1 秒内生效。',
@@ -53,8 +57,16 @@ const state = {
   },
   rules: [],
   channels: [],
-  approvedChannelIds: new Set(),
-  unapprovedChannelIds: [],
+  channelMeta: new Map(),
+  channelMetaLoaded: false,
+  channelAuth: new Map(),
+  channelAuthSummary: null,
+  channelAuthHost: '',
+  channelAuthConfigured: false,
+  channelAuthLoaded: false,
+  channelAuthError: false,
+  channelAuthFilter: 'all',
+  channelAuthSeq: 0,
   schedules: [],
   schedulesDirty: false,
   runs: { limit: RUNS_PAGE_SIZE, offset: 0, total: 0, items: [] },
@@ -160,6 +172,9 @@ function showApp() {
     location.hash = '#/overview';
   }
   routeFromHash();
+  if (state.view !== 'channels' && state.view !== 'rules') {
+    loadAuthorizations().catch(() => {});
+  }
 }
 
 function logout(message = '') {
@@ -173,6 +188,16 @@ function logout(message = '') {
   state.rules = [];
   state.channels = [];
   state.channelsLoaded = false;
+  state.channelMeta.clear();
+  state.channelMetaLoaded = false;
+  state.channelAuth.clear();
+  state.channelAuthSummary = null;
+  state.channelAuthHost = '';
+  state.channelAuthConfigured = false;
+  state.channelAuthLoaded = false;
+  state.channelAuthError = false;
+  state.channelAuthFilter = 'all';
+  state.channelAuthSeq += 1;
   state.schedules = [];
   state.runs.items = [];
   state.settings = null;
@@ -332,6 +357,9 @@ async function loadView(view, seq) {
       break;
     case 'rules':
       await loadRules(seq);
+      break;
+    case 'channels':
+      await loadAuthorizations();
       break;
     case 'schedules':
       await loadSchedules(seq);
@@ -669,6 +697,7 @@ function handleKeysTableClick(event) {  const button = event.target.closest('but
         state.keys.revealed.delete(id);
         await loadKeys(state.viewSeq);
         if (state.stats) loadStatsQuietly();
+        loadAuthorizations().catch(() => {});
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -735,6 +764,7 @@ function openAddKeyModal() {
             toast(message, outcome.replaced || outcome.models_changed ? 'warning' : 'success');
             if (state.view === 'keys') await loadKeys(state.viewSeq);
             loadStatsQuietly();
+            loadAuthorizations().catch(() => {});
             return true;
           } catch (err) {
             error.textContent = err.message;
@@ -753,40 +783,10 @@ function openAddKeyModal() {
 
 async function loadRules(seq = state.viewSeq) {
   setTablePlaceholder('#rules-tbody', 6);
-  const [rules, approvals] = await Promise.all([adminApi('/rules'), loadApprovalsQuietly()]);
+  const [rules] = await Promise.all([adminApi('/rules'), loadAuthorizations()]);
   if (seq !== state.viewSeq || state.view !== 'rules') return;
   state.rules = rules.items;
-  state.approvedChannelIds = new Set(approvals.approved || []);
-  state.unapprovedChannelIds = approvals.unapproved || [];
   renderRules();
-  loadChannelsQuietly().then((channels) => {
-    if (seq !== state.viewSeq || state.view !== 'rules') return;
-    state.channels = channels;
-    renderRules();
-  });
-}
-
-async function loadApprovalsQuietly() {
-  try {
-    const data = await adminApi('/channels/approvals');
-    return {
-      approved: (data.items || []).map((item) => item.channel_id),
-      unapproved: data.unapproved_channel_ids || [],
-    };
-  } catch {
-    return { approved: [], unapproved: [] };
-  }
-}
-
-async function loadChannelsQuietly() {
-  try {
-    const data = await adminApi('/newapi/channels');
-    state.channelsLoaded = true;
-    return data.items || [];
-  } catch {
-    state.channelsLoaded = false;
-    return [];
-  }
 }
 
 function renderRules() {
@@ -808,11 +808,6 @@ function renderRules() {
 
   body.innerHTML = rules
     .map((rule) => {
-      const approved = state.approvedChannelIds.has(rule.channel_id);
-      const confirmAction =
-        rule.enabled && !approved
-          ? `<button type="button" class="btn btn-sm btn-secondary" data-action="confirm-channel" data-id="${rule.id}" title="预览并确认渠道">确认渠道</button>`
-          : '';
       return `<tr>
         <td>${ruleChip(rule.source)}</td>
         <td>${ruleChip(rule.model)}</td>
@@ -825,7 +820,6 @@ function renderRules() {
         <td class="nowrap">${esc(formatDateTime(rule.updated_at_ms))}</td>
         <td class="cell-actions">
           <span class="row-actions">
-            ${confirmAction}
             <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="edit" data-id="${rule.id}" aria-label="编辑规则" title="编辑规则">
               <svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg>
             </button>
@@ -848,8 +842,19 @@ function ruleChip(value) {
 function channelLabel(channelId) {
   const channel = state.channels.find((item) => item.id === channelId);
   const name = channel ? channel.name : '';
-  const approved = state.approvedChannelIds.has(channelId);
-  return `<span class="row-primary"><strong>#${channelId}${name ? ` · ${esc(name)}` : ''}</strong><small><span class="badge ${approved ? 'badge-success' : 'badge-warning'}" title="确认按渠道记录，不按规则记录">${approved ? '已确认' : '未确认'}</span></small></span>`;
+  return `<span class="row-primary"><strong>#${channelId}${name ? ` · ${esc(name)}` : ''}</strong><small>${channelAuthBadge(channelId)}</small></span>`;
+}
+
+function channelAuthBadge(channelId) {
+  if (!state.channelAuthLoaded) {
+    return '<span class="badge badge-neutral">状态未知</span>';
+  }
+  const item = state.channelAuth.get(channelId);
+  if (!item) {
+    return '<span class="badge badge-neutral">状态未知</span>';
+  }
+  const meta = AUTH_STATES[item.state] || { label: '状态未知', badge: 'badge-neutral' };
+  return `<span class="badge ${meta.badge}">${esc(meta.label)}</span>`;
 }
 
 function handleRulesTableClick(event) {
@@ -860,10 +865,6 @@ function handleRulesTableClick(event) {
   if (!rule) return;
   const action = button.dataset.action;
 
-  if (action === 'confirm-channel') {
-    confirmChannelFlow(rule.channel_id);
-    return;
-  }
   if (action === 'edit') {
     openRuleModal(rule);
     return;
@@ -897,6 +898,7 @@ function handleRulesTableClick(event) {
         model: rule.model,
         channel_id: rule.channel_id,
         enabled: next,
+        key_mode: rule.key_mode,
       },
     })
       .then(async () => {
@@ -958,7 +960,7 @@ function openRuleModal(rule = null) {
     <p id="rule-error" class="form-error" role="alert" hidden></p>
     <div class="notice notice-warning">
       <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-      <p>推送使用 <code>key_mode=replace</code>。首次推送会整体覆盖渠道的 Key 列表。渠道“未确认”是渠道级状态，与规则无关；请在推送预览中确认一次。</p>
+      <p>保存规则不会授权渠道。请到“渠道授权”页完成授权。新建规则使用覆盖；编辑规则保留原有写入方式。</p>
     </div>
   </form>`;
 
@@ -977,6 +979,7 @@ function openRuleModal(rule = null) {
             model: form.model.value,
             channel_id: Number(form.channel_id.value),
             enabled: $('#rule-enabled').checked,
+            key_mode: editing ? rule.key_mode : 'replace',
           };
           const error = $('#rule-error');
           error.hidden = true;
@@ -986,12 +989,11 @@ function openRuleModal(rule = null) {
               toast('规则已更新。');
             } else {
               await adminApi('/rules', { method: 'POST', body: payload });
-              const unapproved = (state.unapprovedChannelIds || []).includes(payload.channel_id);
+              const auth = state.channelAuth.get(payload.channel_id);
+              const needsAuth = state.channelAuthLoaded && auth && !auth.approved;
               toast(
-                unapproved
-                  ? '规则已创建。该渠道尚未确认，请在推送预览中确认。'
-                  : '规则已创建。',
-                unapproved ? 'warning' : 'success',
+                needsAuth ? '规则已创建。请到“渠道授权”页完成授权。' : '规则已创建。',
+                needsAuth ? 'warning' : 'success',
               );
             }
             await loadRules(state.viewSeq);
@@ -1271,7 +1273,6 @@ function renderSettings(stats, settings = state.settings) {
   ingestInput.value = settings.ingest_token || '';
   ingestInput.type = state.ingestRevealed ? 'text' : 'pass' + 'word';
   updateIngestRevealButton();
-  renderApprovals(stats);
   updateIngestSnippet();
   renderStats();
 }
@@ -1296,6 +1297,7 @@ async function saveNewapiSettings() {
     toast(clearToken ? 'NewAPI 令牌已清除。' : 'NewAPI 连接设置已保存。');
     await loadSettings(state.viewSeq);
     loadStatsQuietly();
+    loadAuthorizations().catch(() => {});
   } catch (err) {
     toast(err.message, 'error');
     if (err.field === 'newapi_host') $('#newapi-host').focus();
@@ -1370,38 +1372,330 @@ async function saveAdminToken() {
   }
 }
 
-function renderApprovals(stats) {
-  state.approvedChannelIds = new Set(stats.approved_channel_ids || []);
-  state.unapprovedChannelIds = stats.unapproved_channel_ids || [];
-  const list = $('#settings-approved-list');
-  const empty = $('#settings-approvals-empty');
-  const approved = [...state.approvedChannelIds].sort((a, b) => a - b);
-  const unapproved = [...state.unapprovedChannelIds].sort((a, b) => a - b);
-  if (!approved.length && !unapproved.length) {
-    list.innerHTML = '';
-    empty.hidden = false;
-    return;
+/* ---------- Channel authorization ---------- */
+
+const AUTH_STATES = {
+  ready_to_authorize: { label: '待授权', chip: 'auth-status-ready', badge: 'badge-warning' },
+  waiting_for_keys: { label: '等待匹配 Key', chip: 'auth-status-waiting', badge: 'badge-info' },
+  requires_reauthorization: {
+    label: '需要重新授权',
+    chip: 'auth-status-reauth',
+    badge: 'badge-danger',
+  },
+  rules_disabled: { label: '规则已停用', chip: 'auth-status-disabled', badge: 'badge-neutral' },
+  approved: { label: '已授权', chip: 'auth-status-approved', badge: 'badge-success' },
+  approved_waiting_for_keys: {
+    label: '已授权 · 等待 Key',
+    chip: 'auth-status-approved-waiting',
+    badge: 'badge-success',
+  },
+  approved_no_plan: {
+    label: '已授权 · 无推送计划',
+    chip: 'auth-status-approved-no-plan',
+    badge: 'badge-success',
+  },
+};
+
+const AUTH_WARNINGS = {
+  replace: '覆盖会整体替换渠道的 Key 列表。没有被本服务管理的 Key 会丢失。',
+  append: '追加只添加 Key；不会删除旧 Key。作废 Key 仍会保留在渠道中。',
+  reauthorization: '当前计划使用覆盖，但授权是追加。需要重新授权覆盖。',
+};
+
+const AUTH_FILTERS = {
+  all: () => true,
+  ready_to_authorize: (item) => item.state === 'ready_to_authorize',
+  waiting_for_keys: (item) => item.state === 'waiting_for_keys',
+  requires_reauthorization: (item) => item.state === 'requires_reauthorization',
+  approved: (item) => item.approved === true,
+  rules_disabled: (item) => item.state === 'rules_disabled',
+};
+
+async function loadAuthorizations() {
+  const seq = ++state.channelAuthSeq;
+  if (state.view === 'channels' && !state.channelAuthLoaded && !state.channelAuthError) {
+    setTablePlaceholder('#channels-tbody', 7);
   }
-  empty.hidden = true;
-  list.innerHTML = [
-    ...approved.map(
-      (id) => `<div class="approval-item">
-        <span><strong>渠道 #${id}</strong><small>已允许整体覆盖</small></span>
-        <button type="button" class="btn btn-sm btn-danger-ghost" data-revoke-approval="${id}">撤销确认</button>
-      </div>`,
-    ),
-    ...unapproved.map(
-      (id) => `<div class="approval-item">
-        <span><strong>渠道 #${id}</strong><small>未确认，自动推送会跳过</small></span>
-        <span class="badge badge-warning">未确认</span>
-      </div>`,
-    ),
-  ].join('');
+  const [authResult, channelsResult] = await Promise.allSettled([
+    adminApi('/channels/authorizations'),
+    adminApi('/newapi/channels'),
+  ]);
+  if (seq !== state.channelAuthSeq) return;
+
+  if (authResult.status === 'rejected') {
+    const error = authResult.reason;
+    if (error instanceof ApiError && error.status === 401) throw error;
+    state.channelAuthLoaded = false;
+    state.channelAuthError = true;
+  } else {
+    const data = authResult.value || {};
+    state.channelAuth = new Map((data.items || []).map((item) => [item.channel_id, item]));
+    state.channelAuthSummary = data.summary || null;
+    state.channelAuthHost = data.host || '';
+    state.channelAuthConfigured = Boolean(data.newapi_configured);
+    state.channelAuthLoaded = true;
+    state.channelAuthError = false;
+  }
+
+  if (channelsResult.status === 'rejected') {
+    const error = channelsResult.reason;
+    if (error instanceof ApiError && error.status === 401) throw error;
+    state.channelMetaLoaded = false;
+    state.channelsLoaded = false;
+  } else {
+    const items = (channelsResult.value && channelsResult.value.items) || [];
+    state.channelMeta = new Map(items.map((item) => [item.id, item]));
+    state.channelMetaLoaded = true;
+    state.channels = items;
+    state.channelsLoaded = true;
+  }
+
+  renderAuthorizations();
 }
 
-/* ---------- Push preview and trigger ---------- */
+function renderAuthorizations() {
+  const body = $('#channels-tbody');
+  if (!body) return;
+  const scroll = body.closest('.table-scroll');
+  const empty = $('#channels-empty');
+  const error = $('#channels-error');
+  const countLabel = $('#channels-count-label');
+  const host = $('#channel-auth-host');
+  const config = $('#channel-auth-config');
 
-async function confirmChannelFlow(channelId) {
+  if (host) host.textContent = state.channelAuthHost || '未配置';
+  if (config) {
+    config.textContent = state.channelAuthConfigured ? '已配置' : '未配置';
+    config.className = `pill ${state.channelAuthConfigured ? 'pill-success' : 'pill-warning'}`;
+  }
+
+  const items = [...state.channelAuth.values()].sort((a, b) => a.channel_id - b.channel_id);
+  updateAuthTabs(items);
+  updateChannelAuthBadge();
+
+  if (state.channelAuthError) {
+    error.hidden = false;
+    countLabel.textContent = '无法读取渠道授权状态。';
+    body.innerHTML = '';
+    scroll.hidden = true;
+    empty.hidden = false;
+    empty.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <h3>状态未知</h3>
+      <p>授权状态读取失败。请检查服务连接，然后点击刷新重试。</p>`;
+    return;
+  }
+  error.hidden = true;
+
+  if (!items.length) {
+    countLabel.textContent = '暂无渠道。';
+    body.innerHTML = '';
+    scroll.hidden = true;
+    empty.hidden = false;
+    empty.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+      <h3>没有渠道需要授权</h3>
+      <p>添加推送规则后，渠道会显示在这里。</p>`;
+    return;
+  }
+
+  const filter = AUTH_FILTERS[state.channelAuthFilter] ? state.channelAuthFilter : 'all';
+  const filtered = items.filter(AUTH_FILTERS[filter]);
+  const summary = state.channelAuthSummary || {};
+  countLabel.textContent = `共 ${formatNumber(items.length)} 个渠道，${formatNumber(summary.actionable_total || 0)} 个待处理${
+    filter === 'all' ? '' : `，当前筛选 ${formatNumber(filtered.length)} 个`
+  }。`;
+
+  if (!filtered.length) {
+    body.innerHTML = '';
+    scroll.hidden = true;
+    empty.hidden = false;
+    empty.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+      <h3>当前筛选下没有渠道</h3>
+      <p>切换状态筛选，查看其他渠道。</p>`;
+    return;
+  }
+
+  scroll.hidden = false;
+  empty.hidden = true;
+  body.innerHTML = filtered.map(authorizationRow).join('');
+}
+
+function authorizationRow(item) {
+  const meta = state.channelMetaLoaded ? state.channelMeta.get(item.channel_id) : null;
+  const name = meta && meta.name ? ` · ${esc(meta.name)}` : '';
+  const disabledRules =
+    Number(item.disabled_rule_count) > 0
+      ? `<small>${formatNumber(item.disabled_rule_count)} 停用</small>`
+      : '';
+  return `<tr>
+    <td><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${esc(channelCapabilityLabel(meta))}</small></div></td>
+    <td><div class="row-primary"><strong>${formatNumber(item.enabled_rule_count)} 启用</strong>${disabledRules}</div></td>
+    <td class="nowrap">${formatNumber(item.matching_key_count)}</td>
+    <td>${keyModeChip(item.key_mode)}</td>
+    <td>${keyModeChip(item.approved_key_mode)}</td>
+    <td>${authStatusChip(item.state)}</td>
+    <td class="cell-actions">${authorizationActions(item)}</td>
+  </tr>`;
+}
+
+function authorizationActions(item) {
+  if (item.state === 'ready_to_authorize' || item.state === 'requires_reauthorization') {
+    const pushability = authorizationPushability(item);
+    if (pushability.pushable) {
+      const label = item.state === 'requires_reauthorization' ? '重新授权' : '预览并授权';
+      const variant = item.state === 'requires_reauthorization' ? 'btn-secondary' : 'btn-primary';
+      return `<button type="button" class="btn btn-sm ${variant}" data-action="authorize" data-id="${escAttr(item.channel_id)}">${label}</button>`;
+    }
+    return `<div class="auth-actions">
+      <span class="auth-reason">${esc(pushability.reason || '当前不可推送')}</span>
+      <a class="btn btn-sm btn-secondary" href="#/rules">查看规则</a>
+    </div>`;
+  }
+
+  const revoke = `<button type="button" class="btn btn-sm btn-danger-ghost" data-action="revoke" data-id="${escAttr(item.channel_id)}">撤销授权</button>`;
+  if (item.approved) {
+    const pushability = authorizationPushability(item);
+    if (!pushability.pushable && item.key_mode && pushability.reason) {
+      return `<div class="auth-actions">
+        <span class="auth-reason">${esc(pushability.reason)}</span>
+        <span class="auth-action-pair"><a class="btn btn-sm btn-ghost" href="#/rules">查看规则</a>${revoke}</span>
+      </div>`;
+    }
+    return revoke;
+  }
+  return '<a class="btn btn-sm btn-ghost" href="#/rules">查看规则</a>';
+}
+
+function authorizationPushability(item) {
+  const meta = state.channelMetaLoaded ? state.channelMeta.get(item.channel_id) : null;
+  const isMultiKey = meta ? meta.is_multi_key : null;
+
+  if (item.key_mode === 'append') {
+    if (isMultiKey === true) return { pushable: true, reason: '' };
+    return {
+      pushable: false,
+      reason: isMultiKey === false ? '单 Key 渠道不支持追加' : '无法确认渠道模式',
+    };
+  }
+  if (item.key_mode === 'replace') {
+    if (isMultiKey === false && Number(item.matching_key_count) > 1) {
+      return { pushable: false, reason: '单 Key 渠道不能写入多个 Key' };
+    }
+    return { pushable: true, reason: '' };
+  }
+  return { pushable: false, reason: '' };
+}
+
+function channelCapabilityLabel(meta) {
+  if (!state.channelMetaLoaded || !meta) return '模式未知';
+  if (meta.is_multi_key === true) {
+    const size = Number(meta.multi_key_size);
+    return Number.isFinite(size) && size > 0 ? `多 Key · ${formatNumber(size)} 个 Key` : '多 Key';
+  }
+  if (meta.is_multi_key === false) return '单 Key';
+  return '模式未知';
+}
+
+function keyModeChip(mode) {
+  if (mode === 'replace') return '<span class="mode-label mode-replace">覆盖</span>';
+  if (mode === 'append') return '<span class="mode-label mode-append">追加</span>';
+  return '<span class="muted">—</span>';
+}
+
+function authStatusChip(stateName) {
+  const meta = AUTH_STATES[stateName];
+  if (!meta) return '<span class="auth-status auth-status-unknown">状态未知</span>';
+  return `<span class="auth-status ${meta.chip}">${esc(meta.label)}</span>`;
+}
+
+function authFilterCounts(items) {
+  const summary = state.channelAuthSummary || {};
+  return {
+    all: items.length,
+    ready_to_authorize: summary.ready_to_authorize || 0,
+    waiting_for_keys: summary.waiting_for_keys || 0,
+    requires_reauthorization: summary.requires_reauthorization || 0,
+    approved: summary.approved_total || 0,
+    rules_disabled: summary.rules_disabled || 0,
+  };
+}
+
+function updateAuthTabs(items) {
+  const tabs = $$('#channel-auth-tabs [data-auth-filter]');
+  if (!tabs.length) return;
+  const counts = state.channelAuthError ? null : authFilterCounts(items);
+  tabs.forEach((tab) => {
+    const filter = tab.dataset.authFilter;
+    const count = tab.querySelector('.auth-tab-count');
+    if (count) count.textContent = counts ? formatNumber(counts[filter] || 0) : '—';
+    const active = filter === state.channelAuthFilter;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+    tab.disabled = Boolean(state.channelAuthError);
+  });
+}
+
+function updateChannelAuthBadge() {
+  const badge = $('#channel-auth-badge');
+  if (!badge) return;
+  const summary = state.channelAuthSummary;
+  let count = 0;
+  if (state.channelAuthLoaded && !state.channelAuthError && summary) {
+    count = Number(summary.actionable_total) || 0;
+    if (state.channelMetaLoaded) {
+      for (const item of state.channelAuth.values()) {
+        if (
+          item.state !== 'ready_to_authorize' &&
+          item.state !== 'requires_reauthorization'
+        ) {
+          continue;
+        }
+        if (!authorizationPushability(item).pushable) count -= 1;
+      }
+    }
+    count = Math.max(0, count);
+  }
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
+  if (count > 0) {
+    badge.setAttribute('aria-label', `${count} 个渠道待处理`);
+    badge.title = `${count} 个渠道待处理`;
+  } else {
+    badge.removeAttribute('aria-label');
+    badge.removeAttribute('title');
+  }
+}
+
+function handleChannelsTableClick(event) {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const channelId = Number(button.dataset.id);
+  if (!Number.isFinite(channelId) || channelId <= 0) return;
+  if (button.dataset.action === 'authorize') {
+    openChannelAuth(channelId);
+  } else if (button.dataset.action === 'revoke') {
+    revokeChannelAuth(channelId);
+  }
+}
+
+async function revokeChannelAuth(channelId) {
+  const confirmed = await confirmAction({
+    title: `撤销渠道 #${channelId} 的授权？`,
+    message: '撤销后，定时推送会跳过这个渠道，直到你再次授权。渠道中的 Key 不会被删除。',
+    confirmLabel: '撤销授权',
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await adminApi(`/channels/${channelId}/approval`, { method: 'DELETE' });
+    toast(`渠道 #${channelId} 的授权已撤销。`, 'warning');
+    await loadAuthorizations();
+    await loadStatsQuietly();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function openChannelAuth(channelId) {
   let preview;
   try {
     preview = await adminApi('/push/preview');
@@ -1409,64 +1703,135 @@ async function confirmChannelFlow(channelId) {
     toast(err.message, 'error');
     return;
   }
-  const channel = (preview.channels || []).find((item) => item.channel_id === channelId);
-  if (!channel) {
+  const previewChannel = (preview.channels || []).find((item) => item.channel_id === channelId);
+  if (!previewChannel) {
     openModal({
-      title: `无法确认渠道 #${channelId}`,
-      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><h3>没有可推送的 Key</h3><p>已有规则指向这个渠道，但没有有效 Key 匹配。请先上报 Key，再回来确认。</p></div>`,
+      title: `渠道 #${channelId} 没有可授权的 Key`,
+      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><h3>没有可推送的 Key</h3><p>当前没有有效 Key 匹配这个渠道。请先上报 Key，或检查规则匹配。</p></div>`,
       actions: [{ label: '关闭', variant: 'secondary' }],
     });
     return;
   }
-  const channelInfo = state.channels.find((item) => item.id === channelId);
-  const keys = channel.keys || [];
+
+  const item = state.channelAuth.get(channelId) || null;
+  const meta = state.channelMetaLoaded ? state.channelMeta.get(channelId) : null;
+  const host = (preview.host || '').trim();
+  const hostMissing = !host;
+  const mode = previewChannel.key_mode;
+  const warnings = [];
+  if (mode === 'replace') warnings.push(AUTH_WARNINGS.replace);
+  if (mode === 'append') warnings.push(AUTH_WARNINGS.append);
+  if (previewChannel.requires_reauthorization) warnings.push(AUTH_WARNINGS.reauthorization);
+
+  const enabledRules = (item ? item.rules || [] : []).filter((rule) => rule.enabled);
+  const ruleItems = enabledRules
+    .map(
+      (rule) =>
+        `<li><span class="mono">${esc(rule.source)} / ${esc(rule.model)}</span>${keyModeChip(rule.key_mode)}</li>`,
+    )
+    .join('');
+  const keys = previewChannel.keys || [];
   const visible = keys.slice(0, 5);
   const more = keys.length - visible.length;
-  const body = `<div class="notice notice-warning">
-      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-      <p><strong>确认渠道 #${channelId}。</strong>确认后，这个渠道可以接收 <code>key_mode=replace</code> 推送。本次操作只记录确认，不会立即写入 NewAPI。</p>
+  const keyItems = visible
+    .map(
+      (key) =>
+        `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
+    )
+    .join('');
+
+  const body = `<div class="notice notice-info">
+      <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+      <p><strong>授权后，服务可以在推送中写入这个渠道的 Key。</strong>授权按 Host + 渠道记录，长期有效，直到撤销或 Host 变更。授权不会立即推送。</p>
     </div>
-    <div class="preview-channel">
-      <div class="preview-channel-head">
-        <strong>渠道 #${channelId}${channelInfo ? ` · ${esc(channelInfo.name)}` : ''}</strong>
-        <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
-      </div>
-      <ul class="preview-keys">
-        ${visible
-          .map(
-            (key) =>
-              `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
-          )
-          .join('')}
-        ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
-      </ul>
-    </div>
-    <p class="modal-help">确认后，请在需要时点击“立即推送”。定时推送会包含这个渠道。</p>`;
-  openModal({
-    title: `确认渠道 #${channelId}`,
-    body,
-    actions: [
-      { label: '取消', variant: 'ghost' },
-      {
-        label: '确认渠道',
-        variant: 'primary',
-        onClick: async () => {
-          try {
-            await adminApi(`/channels/${channelId}/approval`, { method: 'PUT' });
+    ${
+      hostMissing
+        ? `<div class="notice notice-warning">
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+            <p><strong>先配置 NewAPI。</strong>请到设置页填写 NewAPI Host 与推送令牌，然后重新打开授权。</p>
+          </div>`
+        : ''
+    }
+    <dl class="mini-list auth-scope-list">
+      <div><dt>当前写入方式</dt><dd>${keyModeChip(mode)}</dd></div>
+      ${item && item.approved_key_mode ? `<div><dt>已授权方式</dt><dd>${keyModeChip(item.approved_key_mode)}</dd></div>` : ''}
+      <div><dt>授权范围</dt><dd class="mono">${esc(host || '未配置')} + 渠道 #${esc(channelId)}</dd></div>
+    </dl>
+    ${warnings
+      .map(
+        (warning) => `<div class="notice notice-warning">
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <p>${esc(warning)}</p>
+        </div>`,
+      )
+      .join('')}
+    <h3 class="section-title">启用规则</h3>
+    ${
+      enabledRules.length
+        ? `<ul class="auth-rule-list">${ruleItems}</ul>`
+        : '<p class="modal-help">没有启用的规则。</p>'
+    }
+    <h3 class="section-title">匹配 Key（${formatNumber(previewChannel.matching_key_count)} 个）</h3>
+    ${
+      keys.length
+        ? `<div class="preview-channel">
+            <div class="preview-channel-head">
+              <strong>渠道 #${esc(channelId)}</strong>
+              <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
+            </div>
+            <ul class="preview-keys">
+              ${keyItems}
+              ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
+            </ul>
+          </div>`
+        : '<p class="modal-help">没有匹配 Key。</p>'
+    }`;
+
+  const actions = [{ label: '取消', variant: 'ghost' }];
+  if (!hostMissing) {
+    actions.push({
+      label: previewChannel.requires_reauthorization ? '重新授权' : '授权渠道',
+      variant: 'primary',
+      onClick: async () => {
+        try {
+          await adminApi(`/channels/${channelId}/approval`, {
+            method: 'PUT',
+            body: { expected_host: host, expected_key_mode: mode },
+          });
+          await loadAuthorizations();
+          await loadStatsQuietly();
+          toast(
+            previewChannel.requires_reauthorization
+              ? `渠道 #${channelId} 已重新授权。`
+              : `渠道 #${channelId} 已授权。`,
+          );
+          return true;
+        } catch (err) {
+          const stale =
+            err instanceof ApiError &&
+            err.status === 409 &&
+            (err.code === 'host_changed' || err.code === 'key_mode_changed');
+          const notInPlan =
+            err instanceof ApiError && err.status === 409 && err.code === 'channel_not_in_plan';
+          if (stale || notInPlan) {
+            closeModal();
+            toast('渠道状态已变化，请重新预览并授权。', 'warning');
+            await loadAuthorizations().catch(() => {});
             await loadStatsQuietly();
-            if (state.view === 'rules') await loadRules(state.viewSeq);
-            if (state.view === 'settings') await loadSettings(state.viewSeq);
-            toast(`渠道 #${channelId} 已确认。推送时将包含这个渠道。`);
-            return true;
-          } catch (err) {
-            toast(err.message, 'error');
             return false;
           }
-        },
+          toast(err.message, 'error');
+          return false;
+        }
       },
-    ],
-  });
+    });
+  }
+
+  const channelName = meta && meta.name ? ` · ${meta.name}` : '';
+  openModal({ title: `渠道 #${channelId}${channelName} 授权`, body, actions });
 }
+
+/* ---------- Push preview and trigger ---------- */
 
 async function startPushFlow() {
   let preview;
@@ -1849,7 +2214,6 @@ function bindStaticEvents() {
     }),
   );
   $('#settings-logout').addEventListener('click', () => logout());
-  $('#settings-confirm-btn').addEventListener('click', startPushFlow);
   $('#newapi-save').addEventListener('click', saveNewapiSettings);
   $('#newapi-token-toggle').addEventListener('click', toggleNewapiToken);
   $('#newapi-clear-token').addEventListener('change', (event) => {
@@ -1872,25 +2236,6 @@ function bindStaticEvents() {
   $('#admin-token-form').addEventListener('submit', (event) => {
     event.preventDefault();
     saveAdminToken();
-  });
-  $('#settings-approved-list').addEventListener('click', async (event) => {
-    const button = event.target.closest('button[data-revoke-approval]');
-    if (!button) return;
-    const channelId = Number(button.dataset.revokeApproval);
-    const confirmed = await confirmAction({
-      title: `撤销渠道 #${channelId} 的确认？`,
-      message: '撤销后，定时推送会跳过这个渠道，直到你再次预览并确认。',
-      confirmLabel: '撤销确认',
-      danger: true,
-    });
-    if (!confirmed) return;
-    try {
-      await adminApi(`/channels/${channelId}/approval`, { method: 'DELETE' });
-      toast(`渠道 #${channelId} 的确认已撤销。`, 'warning');
-      await loadSettings(state.viewSeq);
-    } catch (err) {
-      toast(err.message, 'error');
-    }
   });
 
   $('#quick-push').addEventListener('click', startPushFlow);
@@ -1930,6 +2275,25 @@ function bindStaticEvents() {
 
   $('#rules-add-btn').addEventListener('click', () => openRuleModal());
   $('#rules-tbody').addEventListener('click', handleRulesTableClick);
+
+  $('#channels-refresh').addEventListener('click', async () => {
+    const button = $('#channels-refresh');
+    setBusy(button, true);
+    try {
+      await loadAuthorizations();
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) toast(err.message, 'error');
+    } finally {
+      setBusy(button, false);
+    }
+  });
+  $('#channel-auth-tabs').addEventListener('click', (event) => {
+    const tab = event.target.closest('button[data-auth-filter]');
+    if (!tab || tab.disabled) return;
+    state.channelAuthFilter = tab.dataset.authFilter;
+    renderAuthorizations();
+  });
+  $('#channels-tbody').addEventListener('click', handleChannelsTableClick);
 
   $('#schedule-add').addEventListener('click', () => addSchedule(''));
   $('#schedules-save').addEventListener('click', saveSchedules);

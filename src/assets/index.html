@@ -92,6 +92,7 @@
         <a class="nav-link" href="#/overview" data-view="overview"><svg class="icon" aria-hidden="true"><use href="#i-dashboard"></use></svg><span>概览</span></a>
         <a class="nav-link" href="#/keys" data-view="keys"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><span>API Keys</span></a>
         <a class="nav-link" href="#/rules" data-view="rules"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><span>推送规则</span></a>
+        <a class="nav-link" href="#/channels" data-view="channels"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>渠道授权</span><span class="nav-badge" id="channel-auth-badge" hidden>0</span></a>
         <a class="nav-link" href="#/schedules" data-view="schedules"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><span>调度</span></a>
         <a class="nav-link" href="#/runs" data-view="runs"><svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg><span>推送记录</span></a>
         <a class="nav-link" href="#/settings" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>设置</span></a>
@@ -244,7 +245,7 @@
       <section id="view-rules" class="view" data-view-panel="rules" hidden aria-labelledby="page-title">
         <div class="notice notice-info">
           <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送使用 <code>key_mode=replace</code>，会整体覆盖渠道的 Key 列表。首次写入渠道前，必须预览并确认。规则行显示“未确认”表示该渠道尚未确认，不是规则本身的状态。</p>
+          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送按渠道汇总：同一渠道存在覆盖规则时覆盖优先，追加规则的 Key 并入。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。</p>
         </div>
         <div class="toolbar">
           <div class="toolbar-fields"><p class="muted" id="rules-count-label">加载中…</p></div>
@@ -263,6 +264,48 @@
             <svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg>
             <h3>还没有推送规则</h3>
             <p>添加第一条规则，把来源与模型映射到渠道。</p>
+          </div>
+        </section>
+      </section>
+
+      <section id="view-channels" class="view" data-view-panel="channels" hidden aria-labelledby="page-title">
+        <div class="notice notice-info">
+          <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+          <p><strong>授权允许本服务写入渠道 Key。</strong>授权按 Host + 渠道记录，不按规则记录。授权不会立即推送。修改 NewAPI Host 会清除全部授权，规则和写入方式保留。当前 Host：<span id="channel-auth-host" class="mono">—</span></p>
+        </div>
+        <div class="toolbar">
+          <div class="toolbar-fields">
+            <div id="channel-auth-tabs" class="auth-tabs" role="tablist" aria-label="按渠道授权状态筛选">
+              <button type="button" class="auth-tab is-active" role="tab" aria-selected="true" data-auth-filter="all">全部<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="ready_to_authorize">待授权<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="waiting_for_keys">等待匹配 Key<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="requires_reauthorization">需要重新授权<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="approved">已授权<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="rules_disabled">规则已停用<span class="auth-tab-count">0</span></button>
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary" id="channels-refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
+        </div>
+        <div id="channels-error" class="notice notice-warning" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <p><strong>无法读取渠道授权状态。</strong>状态未知。请检查服务连接，然后点击刷新。</p>
+        </div>
+        <section class="panel" aria-labelledby="channels-table-title">
+          <header class="panel-head">
+            <div><h2 id="channels-table-title">渠道状态</h2><p id="channels-count-label">加载中…</p></div>
+            <span id="channel-auth-config" class="pill pill-neutral">未配置</span>
+          </header>
+          <div class="table-scroll">
+            <table class="data-table">
+              <caption class="sr-only">渠道授权状态</caption>
+              <thead><tr><th scope="col">渠道</th><th scope="col">规则</th><th scope="col">匹配 Key</th><th scope="col">当前方式</th><th scope="col">授权方式</th><th scope="col">状态</th><th scope="col" class="cell-actions">操作</th></tr></thead>
+              <tbody id="channels-tbody"><tr><td colspan="7" class="table-placeholder"><span class="spinner"></span> 加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div id="channels-empty" class="empty-state" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+            <h3>没有渠道需要授权</h3>
+            <p>添加推送规则后，渠道会显示在这里。</p>
           </div>
         </section>
       </section>
@@ -362,7 +405,7 @@
               </div>
               <div class="notice notice-warning">
                 <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-                <p>修改 Host 会清除所有渠道确认，防止把确认状态用到另一个 NewAPI 实例。</p>
+                <p>修改 Host 会清除所有渠道授权，防止把授权状态用到另一个 NewAPI 实例。</p>
               </div>
             </div>
           </section>
@@ -427,14 +470,6 @@
             </form>
           </section>
 
-          <section class="panel panel-wide" aria-labelledby="settings-approvals-title">
-            <header class="panel-head">
-              <div><h2 id="settings-approvals-title">渠道确认</h2><p>确认按渠道记录，不按规则记录。未确认的渠道不会接收自动推送。</p></div>
-              <button type="button" class="btn btn-secondary btn-sm" id="settings-confirm-btn">预览并确认</button>
-            </header>
-            <div id="settings-approved-list" class="approval-list"></div>
-            <p id="settings-approvals-empty" class="panel-note">暂无已确认渠道。第一次推送前，请先预览并确认。</p>
-          </section>
           <section class="panel panel-wide" aria-labelledby="settings-api-title">
             <header class="panel-head"><div><h2 id="settings-api-title">上报接口</h2><p>POST JSON。成功返回记录与失效信息。</p></div></header>
             <div class="code-block">
