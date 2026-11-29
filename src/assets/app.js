@@ -542,14 +542,21 @@ function renderBanner() {
     return;
   }
 
-  if (stats.unapproved_channel_ids && stats.unapproved_channel_ids.length > 0) {
-    const channels = stats.unapproved_channel_ids.map((id) => `#${id}`).join('、');
+  const summary = stats.authorization_summary;
+  if (summary && Number(summary.actionable_total) > 0) {
+    const ready = Number(summary.ready_to_authorize) || 0;
+    const reauth = Number(summary.requires_reauthorization) || 0;
+    const parts = [];
+    if (ready > 0) parts.push(`${formatNumber(ready)} 个渠道待授权`);
+    if (reauth > 0) parts.push(`${formatNumber(reauth)} 个渠道需要重新授权`);
     showBanner(
-      '渠道尚未确认',
-      `${channels} 还没有首次写入确认。定时推送会跳过这些渠道，避免覆盖已有 Key。`,
+      '有渠道需要授权',
+      `${parts.join('，')}。定时推送和手动推送都会跳过这些渠道。`,
       'warning',
-      '预览并确认',
-      startPushFlow,
+      '去渠道授权',
+      () => {
+        location.hash = '#/channels';
+      },
     );
   }
 }
@@ -782,7 +789,7 @@ function openAddKeyModal() {
 /* ---------- Rules ---------- */
 
 async function loadRules(seq = state.viewSeq) {
-  setTablePlaceholder('#rules-tbody', 6);
+  setTablePlaceholder('#rules-tbody', 7);
   const [rules] = await Promise.all([adminApi('/rules'), loadAuthorizations()]);
   if (seq !== state.viewSeq || state.view !== 'rules') return;
   state.rules = rules.items;
@@ -809,9 +816,10 @@ function renderRules() {
   body.innerHTML = rules
     .map((rule) => {
       return `<tr>
-        <td>${ruleChip(rule.source)}</td>
-        <td>${ruleChip(rule.model)}</td>
+        <td><div class="rule-mapping">${ruleChip(rule.source)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model)}</div></td>
         <td><span class="nowrap">${channelLabel(rule.channel_id)}</span></td>
+        <td>${keyModeChip(rule.key_mode)}</td>
+        <td>${ruleAuthStatus(rule.channel_id)}</td>
         <td>
           <button type="button" class="switch ${rule.enabled ? 'is-on' : ''}" role="switch" aria-checked="${rule.enabled}" data-action="toggle" data-id="${rule.id}" aria-label="${rule.enabled ? '停用规则' : '启用规则'}">
             <span class="switch-thumb" aria-hidden="true"></span>
@@ -842,22 +850,32 @@ function ruleChip(value) {
 function channelLabel(channelId) {
   const channel = state.channels.find((item) => item.id === channelId);
   const name = channel ? channel.name : '';
-  return `<span class="row-primary"><strong>#${channelId}${name ? ` · ${esc(name)}` : ''}</strong><small>${channelAuthBadge(channelId)}</small></span>`;
+  return `<strong>#${channelId}${name ? ` · ${esc(name)}` : ''}</strong>`;
 }
 
-function channelAuthBadge(channelId) {
-  if (!state.channelAuthLoaded) {
-    return '<span class="badge badge-neutral">状态未知</span>';
+function ruleAuthStatus(channelId) {
+  let label = '状态未知';
+  let chip = 'auth-status-unknown';
+  if (state.channelAuthLoaded) {
+    const item = state.channelAuth.get(channelId);
+    if (item) {
+      const meta = AUTH_STATES[item.state];
+      if (meta) {
+        label = meta.label;
+        chip = meta.chip;
+      }
+    }
   }
-  const item = state.channelAuth.get(channelId);
-  if (!item) {
-    return '<span class="badge badge-neutral">状态未知</span>';
-  }
-  const meta = AUTH_STATES[item.state] || { label: '状态未知', badge: 'badge-neutral' };
-  return `<span class="badge ${meta.badge}">${esc(meta.label)}</span>`;
+  return `<button type="button" class="auth-status ${chip} auth-status-button" data-action="auth" data-channel-id="${channelId}" title="打开渠道授权" aria-label="渠道 #${channelId}：${escAttr(label)}，打开渠道授权">${esc(label)}</button>`;
 }
 
 function handleRulesTableClick(event) {
+  const authButton = event.target.closest('button[data-action="auth"]');
+  if (authButton) {
+    const channelId = Number(authButton.dataset.channelId);
+    if (Number.isFinite(channelId) && channelId > 0) openChannelAuth(channelId);
+    return;
+  }
   const button = event.target.closest('button[data-action]');
   if (!button) return;
   const id = Number(button.dataset.id);
@@ -913,8 +931,33 @@ function handleRulesTableClick(event) {
   }
 }
 
+const RULE_MODE_WARNING = [
+  '写入方式只影响这条规则的 Key 归类。',
+  '推送会先汇总全部启用规则，再按渠道写入一次。',
+  '同一渠道存在命中的覆盖规则时，覆盖优先；追加规则的 Key 会并入覆盖列表。',
+  '旧 Key 和未被本服务管理的 Key 会丢失。',
+  '保存规则不会授权渠道。请到“渠道授权”页完成授权。',
+];
+
+function channelById(channelId) {
+  if (!Number.isFinite(channelId) || channelId <= 0) return null;
+  return state.channels.find((channel) => channel.id === channelId) || null;
+}
+
+function appendModeAvailability(channelId) {
+  const channel = channelById(channelId);
+  if (channel && channel.is_multi_key === true) {
+    return { allowed: true, reason: '' };
+  }
+  if (channel && channel.is_multi_key === false) {
+    return { allowed: false, reason: '单 Key 渠道不支持追加' };
+  }
+  return { allowed: false, reason: '无法确认渠道模式，暂不能追加' };
+}
+
 function openRuleModal(rule = null) {
   const editing = Boolean(rule);
+  const initialMode = rule && rule.key_mode === 'append' ? 'append' : 'replace';
   const channelOptions = state.channels
     .map(
       (channel) =>
@@ -953,15 +996,53 @@ function openRuleModal(rule = null) {
         <input id="rule-channel" name="channel_id" type="number" min="1" step="1" inputmode="numeric" value="${rule ? rule.channel_id : ''}" placeholder="例如 2" required>
       </div>
     </div>
+    <fieldset class="mode-fieldset" id="rule-mode-fieldset">
+      <legend>写入方式 <span class="required">*</span></legend>
+      <div class="mode-options">
+        <label class="mode-option" id="rule-mode-replace-option">
+          <input type="radio" name="key_mode" value="replace" ${initialMode === 'replace' ? 'checked' : ''} required>
+          <span class="mode-option-copy">
+            <span class="mode-option-title"><strong>覆盖</strong>：本次用这条规则的 Key 触发渠道替换</span>
+          </span>
+        </label>
+        <label class="mode-option" id="rule-mode-append-option">
+          <input type="radio" name="key_mode" value="append" ${initialMode === 'append' ? 'checked' : ''} required>
+          <span class="mode-option-copy">
+            <span class="mode-option-title"><strong>追加</strong>：只添加 Key；没有覆盖规则匹配时保留旧 Key</span>
+            <small class="mode-option-note">单 Key 渠道不可选</small>
+            <small class="mode-option-note" id="rule-mode-append-note" hidden></small>
+          </span>
+        </label>
+      </div>
+      <div id="rule-mode-preserved" class="notice notice-warning" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+        <div class="notice-lines">
+          <p><strong>这条规则已保存为“追加”。</strong></p>
+          <p id="rule-mode-preserved-reason"></p>
+          <p>保留“追加”可以继续保存，但推送预检会拒绝这个渠道。请确认渠道模式，或改为“覆盖”。</p>
+        </div>
+      </div>
+      <div id="rule-mode-conflict" class="notice notice-info" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+        <p id="rule-mode-conflict-text"></p>
+      </div>
+      <div id="rule-mode-replace-confirm" class="notice notice-warning" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+        <div class="notice-lines">
+          <p><strong>写入方式已从“追加”改为“覆盖”。</strong>覆盖会整体替换渠道的 Key 列表。</p>
+          <label class="check-row">
+            <input type="checkbox" id="rule-mode-replace-confirmed">
+            <span><strong>我确认改为覆盖</strong><small>保存后，这条规则按覆盖方式参与推送。</small></span>
+          </label>
+        </div>
+      </div>
+    </fieldset>
     <label class="check-row">
       <input type="checkbox" id="rule-enabled" ${!rule || rule.enabled ? 'checked' : ''}>
       <span><strong>启用这条规则</strong><small>停用的规则不参与推送。</small></span>
     </label>
     <p id="rule-error" class="form-error" role="alert" hidden></p>
-    <div class="notice notice-warning">
-      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-      <p>保存规则不会授权渠道。请到“渠道授权”页完成授权。新建规则使用覆盖；编辑规则保留原有写入方式。</p>
-    </div>
+    ${warningNotice(RULE_MODE_WARNING)}
   </form>`;
 
   openModal({
@@ -974,15 +1055,30 @@ function openRuleModal(rule = null) {
         variant: 'primary',
         onClick: async () => {
           const form = $('#rule-form');
+          const modeInput = form.querySelector('input[name="key_mode"]:checked');
+          const keyMode = modeInput ? modeInput.value : 'replace';
+          const confirmInput = $('#rule-mode-replace-confirmed');
+          const error = $('#rule-error');
+          error.hidden = true;
+          if (
+            editing &&
+            initialMode === 'append' &&
+            keyMode === 'replace' &&
+            !(confirmInput && confirmInput.checked)
+          ) {
+            $('#rule-mode-replace-confirm').hidden = false;
+            error.textContent = '请先确认把写入方式从“追加”改为“覆盖”。';
+            error.hidden = false;
+            if (confirmInput) confirmInput.focus();
+            return false;
+          }
           const payload = {
             source: form.source.value,
             model: form.model.value,
             channel_id: Number(form.channel_id.value),
             enabled: $('#rule-enabled').checked,
-            key_mode: editing ? rule.key_mode : 'replace',
+            key_mode: keyMode,
           };
-          const error = $('#rule-error');
-          error.hidden = true;
           try {
             if (editing) {
               await adminApi(`/rules/${rule.id}`, { method: 'PUT', body: payload });
@@ -1004,7 +1100,10 @@ function openRuleModal(rule = null) {
             error.hidden = false;
             const field = err.field;
             if (field === 'channel_id') form.channel_id.focus();
-            else if (field && form[field]) form[field].focus();
+            else if (field === 'key_mode') {
+              const target = form.querySelector('input[name="key_mode"]:not(:disabled)');
+              if (target) target.focus();
+            } else if (field && form[field]) form[field].focus();
             return false;
           }
         },
@@ -1012,12 +1111,99 @@ function openRuleModal(rule = null) {
     ],
   });
 
+  const form = $('#rule-form');
   const select = $('#rule-channel-select');
+  const channelInput = $('#rule-channel');
+  const appendInput = form.querySelector('input[name="key_mode"][value="append"]');
+  const appendOption = $('#rule-mode-append-option');
+
+  function checkedMode() {
+    const checked = form.querySelector('input[name="key_mode"]:checked');
+    return checked ? checked.value : 'replace';
+  }
+
+  function updateRuleModeState() {
+    const channelId = Number(channelInput.value);
+    const validChannel = Number.isInteger(channelId) && channelId > 0;
+    const availability = appendModeAvailability(validChannel ? channelId : 0);
+    const sameOriginalChannel = editing && rule && channelId === rule.channel_id;
+    const preserveAppend =
+      editing && initialMode === 'append' && sameOriginalChannel;
+    const appendEnabled = availability.allowed || preserveAppend;
+    let selected = checkedMode();
+
+    if (selected === 'append' && !appendEnabled) {
+      const replaceInput = form.querySelector('input[name="key_mode"][value="replace"]');
+      if (replaceInput) replaceInput.checked = true;
+      selected = 'replace';
+    }
+
+    appendInput.disabled = !appendEnabled;
+    appendOption.classList.toggle('is-disabled', !appendEnabled);
+
+    const note = $('#rule-mode-append-note');
+    if (!availability.allowed && validChannel) {
+      note.textContent = availability.reason;
+      note.hidden = false;
+    } else {
+      note.hidden = true;
+    }
+
+    const preserved = $('#rule-mode-preserved');
+    if (
+      preserveAppend &&
+      selected === 'append' &&
+      !availability.allowed &&
+      validChannel
+    ) {
+      $('#rule-mode-preserved-reason').textContent = `${availability.reason}。`;
+      preserved.hidden = false;
+    } else {
+      preserved.hidden = true;
+    }
+
+    const conflict = $('#rule-mode-conflict');
+    if (validChannel) {
+      const others = state.rules.filter(
+        (item) =>
+          item.enabled &&
+          item.channel_id === channelId &&
+          (!editing || item.id !== rule.id) &&
+          item.key_mode !== selected,
+      );
+      if (others.length) {
+        const replaceCount = others.filter((item) => item.key_mode === 'replace').length;
+        const appendCount = others.filter((item) => item.key_mode === 'append').length;
+        const parts = [];
+        if (replaceCount) parts.push(`覆盖 ${formatNumber(replaceCount)} 条`);
+        if (appendCount) parts.push(`追加 ${formatNumber(appendCount)} 条`);
+        $('#rule-mode-conflict-text').textContent = `该渠道还有其他启用的规则使用不同写入方式（${parts.join('、')}）。推送会先汇总全部启用规则，再按渠道写入一次；同一渠道存在命中的覆盖规则时，覆盖优先。保存不会被阻止。`;
+        conflict.hidden = false;
+      } else {
+        conflict.hidden = true;
+      }
+    } else {
+      conflict.hidden = true;
+    }
+
+    const confirming = editing && initialMode === 'append' && selected === 'replace';
+    const confirmBlock = $('#rule-mode-replace-confirm');
+    confirmBlock.hidden = !confirming;
+    if (!confirming) $('#rule-mode-replace-confirmed').checked = false;
+  }
+
   if (select) {
     select.addEventListener('change', () => {
-      if (select.value) $('#rule-channel').value = select.value;
+      if (select.value) channelInput.value = select.value;
+      updateRuleModeState();
     });
   }
+  channelInput.addEventListener('input', updateRuleModeState);
+  channelInput.addEventListener('change', updateRuleModeState);
+  form.querySelectorAll('input[name="key_mode"]').forEach((input) => {
+    input.addEventListener('change', updateRuleModeState);
+  });
+  updateRuleModeState();
   if (!editing) {
     window.setTimeout(() => $('#rule-source').focus(), 40);
   }
@@ -1883,6 +2069,118 @@ async function openChannelAuth(channelId) {
 
 /* ---------- Push preview and trigger ---------- */
 
+function keyModeText(mode) {
+  if (mode === 'replace') return '覆盖';
+  if (mode === 'append') return '追加';
+  return '未知';
+}
+
+const PUSH_APPEND_WARNING = [
+  '当前写入方式：追加',
+  '没有覆盖规则匹配到 Key，本次只追加。',
+  '追加只添加 Key，不删除旧 Key。',
+  '已经作废的 Key 仍会保留在渠道中。',
+  '需要清理时，请切换到覆盖方式，或在 NewAPI 中手动处理。',
+];
+
+function previewKeyCount(channels) {
+  return channels.reduce((sum, channel) => sum + ((channel.keys || []).length), 0);
+}
+
+function previewChannelCard(channel, authLabel = '') {
+  const keys = channel.keys || [];
+  const visible = keys.slice(0, 5);
+  const more = keys.length - visible.length;
+  const meta = channelById(channel.channel_id);
+  const name = meta && meta.name ? ` · ${esc(meta.name)}` : '';
+  const reauthNote = channel.requires_reauthorization
+    ? `<span class="preview-mode-note">当前${keyModeText(channel.key_mode)}，已授权${keyModeText(channel.approved_key_mode)}</span>`
+    : '';
+  const authAction = authLabel
+    ? `<button type="button" class="btn btn-sm btn-secondary" data-preview-auth="${channel.channel_id}">${authLabel}</button>`
+    : '';
+  return `<div class="preview-channel">
+    <div class="preview-channel-head">
+      <div class="preview-channel-title">
+        <strong>#${channel.channel_id}${name}</strong>
+        ${keyModeChip(channel.key_mode)}
+        ${reauthNote}
+      </div>
+      <div class="preview-channel-actions">
+        <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
+        ${authAction}
+      </div>
+    </div>
+    ${
+      keys.length
+        ? `<ul class="preview-keys">
+            ${visible
+              .map(
+                (key) =>
+                  `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
+              )
+              .join('')}
+            ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
+          </ul>`
+        : '<p class="preview-group-empty">没有匹配 Key。</p>'
+    }
+  </div>`;
+}
+
+function previewGroup(title, hint, channels, authLabel = '') {
+  return `<section class="preview-group" aria-label="${escAttr(title)}">
+    <div class="preview-group-head">
+      <strong>${title}</strong>
+      <span>${hint}</span>
+    </div>
+    ${
+      channels.length
+        ? `<div class="preview-group-list">${channels
+            .map((channel) => previewChannelCard(channel, authLabel))
+            .join('')}</div>`
+        : '<p class="preview-group-empty">没有渠道。</p>'
+    }
+  </section>`;
+}
+
+async function refreshAfterPush() {
+  await loadStatsQuietly();
+  try {
+    if (state.view === 'runs') await loadRuns(state.viewSeq);
+    else if (state.view === 'overview') await loadOverview(state.viewSeq);
+    else if (state.view === 'rules') await loadRules(state.viewSeq);
+    else if (state.view === 'channels') await loadAuthorizations();
+    else if (state.view === 'settings') await loadSettings(state.viewSeq);
+  } catch {
+    /* The push already completed. A refresh failure must not change its result. */
+  }
+  if (state.view !== 'rules' && state.view !== 'channels') {
+    loadAuthorizations().catch(() => {});
+  }
+}
+
+function pushResultToast(run, unapprovedCount) {
+  if (run.status === 'skipped') {
+    toast('推送已跳过：没有写入任何渠道。', 'warning');
+    return;
+  }
+  const parts = [
+    `${formatNumber(run.channels_ok)} 个渠道成功`,
+    `${formatNumber(run.channels_failed)} 个失败`,
+  ];
+  if (unapprovedCount > 0) {
+    parts.push(`${formatNumber(unapprovedCount)} 个未授权渠道已跳过`);
+  }
+  const detail = parts.join('，');
+  if (run.status === 'success') {
+    toast(`推送完成：${detail}。`, 'success');
+  } else if (run.status === 'partial') {
+    toast(`部分完成：${detail}。`, 'warning');
+  } else {
+    toast(`推送失败：${detail}。`, 'error');
+  }
+}
+
 async function startPushFlow() {
   let preview;
   try {
@@ -1892,11 +2190,10 @@ async function startPushFlow() {
     return;
   }
   const channels = preview.channels || [];
-  const totalAssignments = channels.reduce((sum, channel) => sum + channel.keys.length, 0);
-  if (!channels.length || totalAssignments === 0) {
+  if (!channels.length) {
     openModal({
       title: '没有可推送的 Key',
-      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><h3>本次推送为空</h3><p>没有有效 Key 匹配已启用的规则。服务不会向任何渠道发送空列表。</p><p>确认渠道需要至少一个匹配的 Key。请先上报 Key，再通过预览确认。</p></div>
+      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><h3>本次没有可推送的 Key</h3><p>没有有效 Key 匹配已启用的规则。服务不会向任何渠道发送空列表。</p><p>请先上报 Key，或检查规则匹配。</p></div>
         <dl class="mini-list">
           <div><dt>有效 Key</dt><dd>${formatNumber(preview.total_active_keys)}</dd></div>
           <div><dt>未匹配</dt><dd>${formatNumber((preview.unmatched || []).length)}</dd></div>
@@ -1906,40 +2203,52 @@ async function startPushFlow() {
     return;
   }
 
-  const channelHtml = channels
-    .map((channel) => {
-      const keys = channel.keys || [];
-      const visible = keys.slice(0, 5);
-      const more = keys.length - visible.length;
-      return `<div class="preview-channel">
-        <div class="preview-channel-head">
-          <strong>渠道 #${channel.channel_id}</strong>
-          <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
-        </div>
-        <ul class="preview-keys">
-          ${visible
-            .map(
-              (key) =>
-                `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
-            )
-            .join('')}
-          ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
-        </ul>
-      </div>`;
-    })
-    .join('');
+  const pushChannels = channels.filter(
+    (channel) => channel.approved && !channel.requires_reauthorization,
+  );
+  const skipChannels = channels.filter(
+    (channel) => !channel.approved && !channel.requires_reauthorization,
+  );
+  const reauthChannels = channels.filter((channel) => channel.requires_reauthorization);
 
-  const body = `<div class="notice notice-warning">
-      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-      <p><strong>确认推送范围。</strong>服务将用 <code>key_mode=replace</code> 整体覆盖下列渠道的 Key 列表。未被本服务管理的 Key 会丢失。</p>
-    </div>
-    <div class="preview-summary">
+  const pushReplace = pushChannels.some((channel) => channel.key_mode === 'replace');
+  const pushAppend = pushChannels.some((channel) => channel.key_mode === 'append');
+  const warningBlocks = [];
+  if (pushReplace) warningBlocks.push(AUTH_WARNINGS.coverPriority);
+  if (pushAppend) {
+    warningBlocks.push(pushReplace ? AUTH_WARNINGS.appendCleanup : PUSH_APPEND_WARNING);
+  }
+
+  const body = `<div class="preview-summary">
       <span>有效 Key：<strong>${formatNumber(preview.total_active_keys)}</strong></span>
-      <span>渠道：<strong>${formatNumber(channels.length)}</strong></span>
-      <span>Key 推送次数：<strong>${formatNumber(totalAssignments)}</strong></span>
+      <span>预览渠道：<strong>${formatNumber(channels.length)}</strong></span>
       <span>未匹配：<strong>${formatNumber((preview.unmatched || []).length)}</strong></span>
     </div>
-    <div class="preview-list">${channelHtml}</div>`;
+    ${
+      pushChannels.length
+        ? ''
+        : '<div class="notice notice-info"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><p>没有已授权渠道可推送。请先处理“将跳过”或“需要重新授权”中的渠道。</p></div>'
+    }
+    ${warningBlocks.map(warningNotice).join('')}
+    <div class="preview-groups">
+      ${previewGroup(
+        '将推送',
+        `${formatNumber(pushChannels.length)} 个渠道，${formatNumber(previewKeyCount(pushChannels))} 个 Key`,
+        pushChannels,
+      )}
+      ${previewGroup(
+        '将跳过',
+        `${formatNumber(skipChannels.length)} 个未授权渠道，${formatNumber(previewKeyCount(skipChannels))} 个 Key`,
+        skipChannels,
+        '去授权',
+      )}
+      ${previewGroup(
+        '需要重新授权',
+        `${formatNumber(reauthChannels.length)} 个渠道，${formatNumber(previewKeyCount(reauthChannels))} 个 Key`,
+        reauthChannels,
+        '重新授权',
+      )}
+    </div>`;
 
   openModal({
     title: '推送预览',
@@ -1947,27 +2256,17 @@ async function startPushFlow() {
     actions: [
       { label: '取消', variant: 'ghost' },
       {
-        label: '确认推送',
+        label: '推送已授权渠道',
         variant: 'primary',
+        disabled: pushChannels.length === 0,
         onClick: async () => {
           try {
-            const result = await adminApi('/push', {
-              method: 'POST',
-              body: {},
-            });
-            const run = result.run;
-            const type =
-              run.status === 'failed' ? 'error' : run.status === 'partial' ? 'warning' : 'success';
-            toast(
-              `推送完成：${run.channels_ok} 个渠道成功，${run.channels_failed} 个失败。`,
-              type,
-            );
-            loadStatsQuietly();
-            if (state.view === 'runs') await loadRuns(state.viewSeq);
-            if (state.view === 'overview') await loadOverview(state.viewSeq);
-            if (state.view === 'rules') await loadRules(state.viewSeq);
-            if (state.view === 'settings') await loadSettings(state.viewSeq);
-            if (run.channels_failed > 0 || run.status === 'failed') {
+            const result = await adminApi('/push', { method: 'POST' });
+            const run = result.run || {};
+            const unapprovedCount = (result.unapproved_channel_ids || []).length;
+            pushResultToast(run, unapprovedCount);
+            await refreshAfterPush();
+            if (run.status === 'partial' || run.status === 'failed') {
               window.setTimeout(() => openRunDetail(run.id), 250);
             }
             return true;
@@ -2000,6 +2299,7 @@ function openModal({ title, body, actions = [], onClose = null }) {
     button.type = 'button';
     button.className = `btn ${action.variant || 'secondary'}`;
     button.textContent = action.label;
+    if (action.disabled) button.disabled = true;
     button.addEventListener('click', async () => {
       if (action.onClick) {
         setBusy(button, true);
@@ -2382,6 +2682,15 @@ function bindStaticEvents() {
     loadRuns(state.viewSeq).catch((err) => toast(err.message, 'error'));
   });
 
+  $('#modal-body').addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-preview-auth]');
+    if (!button) return;
+    const channelId = Number(button.dataset.previewAuth);
+    closeModal();
+    if (Number.isFinite(channelId) && channelId > 0) {
+      window.setTimeout(() => openChannelAuth(channelId), 0);
+    }
+  });
   $('#modal').addEventListener('close', onModalClosed);
   $('#modal').addEventListener('click', (event) => {
     if (event.target === $('#modal')) closeModal();
