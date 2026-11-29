@@ -381,8 +381,13 @@ function renderTopbarActions(view) {
   const actions = [];
 
   if (view === 'overview') {
+    const refreshButton = actionButton('刷新', 'i-refresh', 'btn-secondary', () => {
+      runRefresh(refreshButton, () => loadOverview(state.viewSeq));
+    });
+    refreshButton.setAttribute('aria-label', '刷新列表');
+    refreshButton.setAttribute('aria-busy', 'false');
     actions.push(
-      actionButton('刷新', 'i-refresh', 'btn-secondary', () => loadOverview(state.viewSeq)),
+      refreshButton,
       actionButton('立即推送', 'i-play', 'btn-primary', startPushFlow),
     );
   }
