@@ -273,6 +273,10 @@
           <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
           <p><strong>授权允许本服务写入渠道 Key。</strong>授权按 Host + 渠道记录，不按规则记录。授权不会立即推送。修改 NewAPI Host 会清除全部授权，规则和写入方式保留。当前 Host：<span id="channel-auth-host" class="mono">—</span></p>
         </div>
+        <div id="channel-append-warning" class="notice notice-warning" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <div id="channel-append-warning-lines" class="notice-lines"></div>
+        </div>
         <div class="toolbar">
           <div class="toolbar-fields">
             <div id="channel-auth-tabs" class="auth-tabs" role="tablist" aria-label="按渠道授权状态筛选">

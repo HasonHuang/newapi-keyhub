@@ -1397,10 +1397,48 @@ const AUTH_STATES = {
 };
 
 const AUTH_WARNINGS = {
-  replace: '覆盖会整体替换渠道的 Key 列表。没有被本服务管理的 Key 会丢失。',
-  append: '追加只添加 Key；不会删除旧 Key。作废 Key 仍会保留在渠道中。',
-  reauthorization: '当前计划使用覆盖，但授权是追加。需要重新授权覆盖。',
+  replace: ['覆盖会整体替换渠道的 Key 列表。没有被本服务管理的 Key 会丢失。'],
+  coverPriority: [
+    '当前写入方式：覆盖',
+    '有覆盖规则匹配到 Key，本次会替换整个渠道。',
+    '追加规则的 Key 会并入替换列表。',
+    '旧 Key 和未被本服务管理的 Key 会丢失。',
+  ],
+  append: [
+    '当前写入方式：追加',
+    '没有覆盖规则匹配到 Key，本次只追加。',
+    '追加只添加 Key，不删除旧 Key。已经作废的 Key 仍会保留。',
+    '追加只添加 Key，不删除旧 Key。',
+    '已经作废的 Key 仍会保留在渠道中。',
+    '需要清理时，请切换到覆盖方式，或在 NewAPI 中手动处理。',
+  ],
+  appendCleanup: [
+    '追加只添加 Key，不删除旧 Key。',
+    '已经作废的 Key 仍会保留在渠道中。',
+    '需要清理时，请切换到覆盖方式，或在 NewAPI 中手动处理。',
+  ],
+  reauthorization: [
+    '当前计划使用覆盖，但原授权是追加。',
+    '为避免未经确认的覆盖，推送会跳过这个渠道。',
+    '请重新预览并授权覆盖。',
+  ],
 };
+
+function noticeLines(lines) {
+  return lines.map((line) => `<p>${esc(line)}</p>`).join('');
+}
+
+function warningNotice(lines) {
+  return `<div class="notice notice-warning">
+    <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+    <div class="notice-lines">${noticeLines(lines)}</div>
+  </div>`;
+}
+
+function hasAppendPlanOrRule(item) {
+  if (item.key_mode === 'append') return true;
+  return (item.rules || []).some((rule) => rule.enabled && rule.key_mode === 'append');
+}
 
 const AUTH_FILTERS = {
   all: () => true,
@@ -1462,6 +1500,8 @@ function renderAuthorizations() {
   const countLabel = $('#channels-count-label');
   const host = $('#channel-auth-host');
   const config = $('#channel-auth-config');
+  const appendWarning = $('#channel-append-warning');
+  const appendWarningLines = $('#channel-append-warning-lines');
 
   if (host) host.textContent = state.channelAuthHost || '未配置';
   if (config) {
@@ -1474,6 +1514,7 @@ function renderAuthorizations() {
   updateChannelAuthBadge();
 
   if (state.channelAuthError) {
+    if (appendWarning) appendWarning.hidden = true;
     error.hidden = false;
     countLabel.textContent = '无法读取渠道授权状态。';
     body.innerHTML = '';
@@ -1487,6 +1528,7 @@ function renderAuthorizations() {
   error.hidden = true;
 
   if (!items.length) {
+    if (appendWarning) appendWarning.hidden = true;
     countLabel.textContent = '暂无渠道。';
     body.innerHTML = '';
     scroll.hidden = true;
@@ -1495,6 +1537,14 @@ function renderAuthorizations() {
       <h3>没有渠道需要授权</h3>
       <p>添加推送规则后，渠道会显示在这里。</p>`;
     return;
+  }
+
+  const showAppendWarning = items.some(hasAppendPlanOrRule);
+  if (appendWarning) {
+    appendWarning.hidden = !showAppendWarning;
+    if (showAppendWarning && appendWarningLines) {
+      appendWarningLines.innerHTML = noticeLines(AUTH_WARNINGS.appendCleanup);
+    }
   }
 
   const filter = AUTH_FILTERS[state.channelAuthFilter] ? state.channelAuthFilter : 'all';
@@ -1718,12 +1768,19 @@ async function openChannelAuth(channelId) {
   const host = (preview.host || '').trim();
   const hostMissing = !host;
   const mode = previewChannel.key_mode;
-  const warnings = [];
-  if (mode === 'replace') warnings.push(AUTH_WARNINGS.replace);
-  if (mode === 'append') warnings.push(AUTH_WARNINGS.append);
-  if (previewChannel.requires_reauthorization) warnings.push(AUTH_WARNINGS.reauthorization);
-
   const enabledRules = (item ? item.rules || [] : []).filter((rule) => rule.enabled);
+  const warningBlocks = [];
+  if (mode === 'replace') {
+    warningBlocks.push(AUTH_WARNINGS.replace);
+    if (enabledRules.some((rule) => rule.key_mode === 'append')) {
+      warningBlocks.push(AUTH_WARNINGS.coverPriority);
+    }
+  }
+  if (mode === 'append') warningBlocks.push(AUTH_WARNINGS.append);
+  if (previewChannel.requires_reauthorization) {
+    warningBlocks.push(AUTH_WARNINGS.reauthorization);
+  }
+
   const ruleItems = enabledRules
     .map(
       (rule) =>
@@ -1757,14 +1814,7 @@ async function openChannelAuth(channelId) {
       ${item && item.approved_key_mode ? `<div><dt>已授权方式</dt><dd>${keyModeChip(item.approved_key_mode)}</dd></div>` : ''}
       <div><dt>授权范围</dt><dd class="mono">${esc(host || '未配置')} + 渠道 #${esc(channelId)}</dd></div>
     </dl>
-    ${warnings
-      .map(
-        (warning) => `<div class="notice notice-warning">
-          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-          <p>${esc(warning)}</p>
-        </div>`,
-      )
-      .join('')}
+    ${warningBlocks.map(warningNotice).join('')}
     <h3 class="section-title">启用规则</h3>
     ${
       enabledRules.length
