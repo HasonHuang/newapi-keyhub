@@ -73,6 +73,68 @@ printf '%s\n' "$NEW_ADMIN_TOKEN" | ./key-buddy passwd
 docker compose exec -it key-buddy key-buddy passwd
 ```
 
+## 打包构建产物
+
+产物是单个可执行文件。前端资源已嵌入二进制。数据库在首次启动时创建。
+
+`Cargo.toml` 的 `[profile.release]` 已配置 `lto = true`、`codegen-units = 1`、`strip = true` 和 `panic = "abort"`。
+
+### 本机构建
+
+运行以下命令：
+
+```bash
+cargo build --release --locked
+```
+
+产物路径为 `target/release/key-buddy`，大小约 5.3 MB。直接运行该文件。
+
+### macOS arm64
+
+本机已安装 `aarch64-apple-darwin` target。运行以下命令：
+
+```bash
+cargo build --release --locked --target aarch64-apple-darwin
+mkdir -p dist
+cp target/aarch64-apple-darwin/release/key-buddy dist/key-buddy-macos-arm64
+```
+
+### Linux arm64
+
+本机没有 musl 交叉链接器。使用 Docker 构建并提取产物：
+
+```bash
+docker buildx build --platform linux/arm64 -t key-buddy:arm64 --load .
+id=$(docker create --platform linux/arm64 key-buddy:arm64)
+docker cp "$id:/usr/local/bin/key-buddy" dist/key-buddy-linux-arm64
+docker rm "$id"
+```
+
+产物是静态链接的 ELF 文件。把 `linux/arm64` 替换为 `linux/amd64`，可得 x86_64 产物。
+
+### Docker 镜像
+
+运行以下命令：
+
+```bash
+docker compose up -d --build
+```
+
+或运行：
+
+```bash
+docker build -t key-buddy:local .
+```
+
+镜像架构跟随构建机。要指定架构，加 `--platform` 参数。
+
+### 注意事项
+
+- `dist/` 和 `target/` 已在 `.gitignore` 中。产物不进版本库。
+- 运行时配置全部来自环境变量：`BIND_ADDR`、`DATABASE_PATH`、`ADMIN_CREDENTIALS_PATH`、`TZ`。详见[配置](#配置)。
+- 首次启动在可执行文件同级目录生成 `admin_initial_credentials.txt`。分发产物时不要复制此文件。
+- Linux 产物使用 musl。目标机器不需要安装 glibc 或 OpenSSL。
+
 ## 从旧版本升级
 
 旧版本从 `.env` 读取令牌。新版本不再读取 `.env`。升级步骤：
