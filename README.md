@@ -410,10 +410,12 @@ final = R ∪ A
 | --- | --- |
 | 无启用规则，或计划为空 | `skipped` |
 | 计划中的渠道全部未授权，且没有需要重新授权的渠道 | `skipped` |
-| 计划中的渠道全部需要重新授权，没有可写渠道 | `failed` |
+| 没有可写渠道（S 为空）且存在需要重新授权的渠道（R 非空） | `failed` |
 | 可写渠道全部成功，且无失败、无重新授权、无未授权 | `success` |
 | 有成功，同时有失败、重新授权或未授权 | `partial` |
 | 可写渠道全部失败 | `failed` |
+
+- 没有可写渠道（S 为空）且存在需要重新授权的渠道（R 非空）时，run 为 `failed`，即使同时存在未授权渠道（U）。
 
 - 需要重新授权的渠道计入 `channels_total` 和 `channels_failed`。
 - 未授权渠道计入 `channels_total`，但不计入失败。只有未授权渠道时，run 为 `skipped`。
@@ -463,6 +465,13 @@ final = R ∪ A
 规则 `key_mode` 缺失或非法时返回 400。推送不再自动授权。
 
 `GET /healthz` 无需认证。
+
+## 发布
+
+- 推送 `v*` 标签（例如 `v0.2.0`）会触发 `.github/workflows/release.yml`。
+- 工作流检查标签与 `Cargo.toml` 版本一致，然后执行格式检查、Clippy、测试和发布构建。
+- 工作流把 Linux x86_64 二进制归档和 `SHA256SUMS` 发布到 GitHub Release。
+- 打标签前，先更新 `Cargo.toml` 版本，再运行 `cargo check` 更新 `Cargo.lock`。
 
 ## 安全
 
@@ -514,7 +523,7 @@ cargo test
 
 2026-11-30：
 
-- `cargo fmt --check`、`cargo test`、`cargo clippy --all-targets -- -D warnings`、`node --check src/assets/app.js`：全部通过。`cargo test` 140 个测试通过。
+- `cargo fmt --check`、`cargo test`、`cargo clippy --all-targets -- -D warnings`、`node --check src/assets/app.js`：全部通过。`cargo test` 141 个测试通过。
 - 真实 NewAPI v1.0.0-rc.52 临时渠道验收：
   - 读取 #29（单 Key）、#2（多 Key，2 个 Key）、#1（多 Key，1 个 Key）元数据。模式与预期一致。
   - 临时多 Key 渠道：追加保留初始 Key。重复追加不增加重复 Key。覆盖写入 R ∪ A，最终 4 个 Key。
