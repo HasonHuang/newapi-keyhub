@@ -1,0 +1,1444 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::model::{
+    ApiKey, ChannelApproval, ChannelRule, IngestOutcome, KeyStatus, KeySummary, PushAttempt,
+    PushRun, RunStatus, Trigger,
+};
+use crate::validation::{NormalizedIngest, RuleInput};
+
+pub const SETTING_SCHEDULES: &str = "push_schedules";
+const SCHEMA_VERSION: i64 = 2;
+pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
+pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE api_keys (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    source            TEXT    NOT NULL,
+    model             TEXT    NOT NULL,
+    key               TEXT    NOT NULL,
+    status            TEXT    NOT NULL DEFAULT 'active'
+                              CHECK (status IN ('active', 'invalidated')),
+    reported_at_ms    INTEGER NOT NULL,
+    invalidated_at_ms INTEGER,
+    replaced_by_id    INTEGER REFERENCES api_keys(id)
+);
+CREATE UNIQUE INDEX ux_api_keys_active_source
+    ON api_keys(source) WHERE status = 'active';
+CREATE INDEX ix_api_keys_status_reported
+    ON api_keys(status, reported_at_ms DESC);
+
+CREATE TABLE channel_rules (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    source        TEXT    NOT NULL,
+    model         TEXT    NOT NULL,
+    channel_id    INTEGER NOT NULL CHECK (channel_id > 0),
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX ux_channel_rules_unique
+    ON channel_rules(source, model, channel_id);
+
+CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE push_runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger         TEXT    NOT NULL CHECK (trigger IN ('manual', 'schedule')),
+    schedule        TEXT,
+    started_at_ms   INTEGER NOT NULL,
+    finished_at_ms  INTEGER,
+    status          TEXT    NOT NULL
+                            CHECK (status IN ('running', 'success', 'partial', 'failed', 'skipped')),
+    channels_total  INTEGER NOT NULL DEFAULT 0,
+    channels_ok     INTEGER NOT NULL DEFAULT 0,
+    channels_failed INTEGER NOT NULL DEFAULT 0,
+    keys_pushed     INTEGER NOT NULL DEFAULT 0,
+    error           TEXT
+);
+CREATE INDEX ix_push_runs_started ON push_runs(started_at_ms DESC);
+
+CREATE TABLE push_attempts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id        INTEGER NOT NULL REFERENCES push_runs(id) ON DELETE CASCADE,
+    channel_id    INTEGER NOT NULL,
+    key_count     INTEGER NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 1,
+    http_status   INTEGER,
+    success       INTEGER NOT NULL,
+    response      TEXT,
+    error         TEXT,
+    duration_ms   INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX ix_push_attempts_run ON push_attempts(run_id);
+
+CREATE TABLE channel_approvals (
+    channel_id     INTEGER PRIMARY KEY,
+    approved_at_ms INTEGER NOT NULL
+);
+"#;
+
+const SCHEMA_V2: &str = r#"
+ALTER TABLE api_keys ADD COLUMN models TEXT;
+UPDATE api_keys SET models = json_array(model) WHERE models IS NULL;
+"#;
+
+#[derive(Debug, Clone, Default)]
+pub struct KeyFilter {
+    pub status: Option<KeyStatus>,
+    pub query: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPushAttempt<'a> {
+    pub run_id: i64,
+    pub channel_id: i64,
+    pub key_count: i64,
+    pub attempts: i64,
+    pub http_status: Option<i64>,
+    pub success: bool,
+    pub response: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub duration_ms: i64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("cannot create database directory {}", parent.display())
+            })?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("cannot open database {}", path.display()))?;
+        let db = Self::from_connection(conn)?;
+        harden_database_permissions(path);
+        Ok(db)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(mut conn: Connection) -> Result<Self> {
+        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; \
+             PRAGMA secure_delete=ON;",
+        )?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.conn.lock()
+    }
+
+    pub fn ingest_key(&self, input: NormalizedIngest, now_ms: i64) -> Result<IngestOutcome> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let primary_model = input.models.first().cloned().unwrap_or_default();
+        let stored_models = serde_json::to_string(&input.models)?;
+
+        let existing = tx
+            .query_row(
+                "SELECT * FROM api_keys WHERE source = ?1 AND status = 'active'",
+                params![input.source],
+                map_key,
+            )
+            .optional()?;
+
+        let (record, replaced, refreshed, model_changed, models_changed) = match existing {
+            Some(old) if old.key == input.key => {
+                let models_changed =
+                    (!same_model_set(&old.models, &input.models)).then(|| old.models.clone());
+                let model_changed = (models_changed.is_some() && old.model != primary_model)
+                    .then(|| old.model.clone());
+                if models_changed.is_some() {
+                    tx.execute(
+                        "UPDATE api_keys
+                            SET model = ?1, models = ?2, reported_at_ms = ?3
+                          WHERE id = ?4",
+                        params![primary_model, stored_models, now_ms, old.id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE api_keys SET reported_at_ms = ?1 WHERE id = ?2",
+                        params![now_ms, old.id],
+                    )?;
+                }
+                let record = tx.query_row(
+                    "SELECT * FROM api_keys WHERE id = ?1",
+                    params![old.id],
+                    map_key,
+                )?;
+                (record, None, true, model_changed, models_changed)
+            }
+            Some(old) => {
+                tx.execute(
+                    "UPDATE api_keys
+                        SET status = 'invalidated', invalidated_at_ms = ?1, replaced_by_id = NULL
+                      WHERE id = ?2",
+                    params![now_ms, old.id],
+                )?;
+                tx.execute(
+                    "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+                    params![
+                        input.source,
+                        primary_model,
+                        stored_models,
+                        input.key,
+                        now_ms
+                    ],
+                )?;
+                let new_id = tx.last_insert_rowid();
+                tx.execute(
+                    "UPDATE api_keys SET replaced_by_id = ?1 WHERE id = ?2",
+                    params![new_id, old.id],
+                )?;
+                let record = tx.query_row(
+                    "SELECT * FROM api_keys WHERE id = ?1",
+                    params![new_id],
+                    map_key,
+                )?;
+                let old = tx.query_row(
+                    "SELECT * FROM api_keys WHERE id = ?1",
+                    params![old.id],
+                    map_key,
+                )?;
+                (record, Some(old), false, None, None)
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+                    params![
+                        input.source,
+                        primary_model,
+                        stored_models,
+                        input.key,
+                        now_ms
+                    ],
+                )?;
+                let id = tx.last_insert_rowid();
+                let record =
+                    tx.query_row("SELECT * FROM api_keys WHERE id = ?1", params![id], map_key)?;
+                (record, None, false, None, None)
+            }
+        };
+
+        tx.commit()?;
+        Ok(IngestOutcome {
+            record: KeySummary::from(&record),
+            replaced: replaced.as_ref().map(KeySummary::from),
+            refreshed,
+            model_changed,
+            models_changed,
+        })
+    }
+
+    pub fn get_key(&self, id: i64) -> Result<Option<ApiKey>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row("SELECT * FROM api_keys WHERE id = ?1", params![id], map_key)
+            .optional()?)
+    }
+
+    pub fn list_keys(&self, filter: &KeyFilter) -> Result<(Vec<ApiKey>, i64)> {
+        let conn = self.lock();
+        let mut clauses = vec!["1 = 1".to_string()];
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(status) = filter.status {
+            clauses.push("status = ?".to_string());
+            values.push(rusqlite::types::Value::Text(status.as_str().to_string()));
+        }
+        if let Some(query) = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            let pattern = format!("%{}%", escape_like(query));
+            clauses.push(
+                "(source LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\'
+                  OR (models IS NOT NULL AND CASE WHEN json_valid(models)
+                      THEN json_type(models) = 'array' AND EXISTS (
+                          SELECT 1 FROM json_each(api_keys.models)
+                           WHERE json_each.value LIKE ? ESCAPE '\\'
+                      )
+                      ELSE 0 END))"
+                    .to_string(),
+            );
+            for _ in 0..4 {
+                values.push(rusqlite::types::Value::Text(pattern.clone()));
+            }
+        }
+
+        let where_sql = clauses.join(" AND ");
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM api_keys WHERE {where_sql}"),
+            rusqlite::params_from_iter(values.iter()),
+            |row| row.get(0),
+        )?;
+
+        let mut item_values = values;
+        let limit = filter.limit.clamp(1, 500);
+        let offset = filter.offset.max(0);
+        item_values.push(rusqlite::types::Value::Integer(limit));
+        item_values.push(rusqlite::types::Value::Integer(offset));
+        let mut stmt = conn.prepare(&format!(
+            "SELECT * FROM api_keys WHERE {where_sql}
+             ORDER BY reported_at_ms DESC, id DESC LIMIT ? OFFSET ?"
+        ))?;
+        let items = stmt
+            .query_map(rusqlite::params_from_iter(item_values.iter()), map_key)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((items, total))
+    }
+
+    pub fn invalidate_key(&self, id: i64, now_ms: i64) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE api_keys SET status = 'invalidated', invalidated_at_ms = ?1
+              WHERE id = ?2 AND status = 'active'",
+            params![now_ms, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn active_keys(&self) -> Result<Vec<ApiKey>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM api_keys WHERE status = 'active'
+             ORDER BY reported_at_ms DESC, id DESC",
+        )?;
+        Ok(stmt
+            .query_map([], map_key)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn count_active_keys(&self) -> Result<i64> {
+        count_where(&self.lock(), "api_keys", "status = 'active'")
+    }
+
+    pub fn count_invalidated_keys(&self) -> Result<i64> {
+        count_where(&self.lock(), "api_keys", "status = 'invalidated'")
+    }
+
+    pub fn count_active_sources(&self) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row(
+            "SELECT COUNT(DISTINCT source) FROM api_keys WHERE status = 'active'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn list_rules(&self, enabled_only: bool) -> Result<Vec<ChannelRule>> {
+        let conn = self.lock();
+        let sql = if enabled_only {
+            "SELECT * FROM channel_rules WHERE enabled = 1 ORDER BY source, model, channel_id"
+        } else {
+            "SELECT * FROM channel_rules ORDER BY source, model, channel_id"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        Ok(stmt
+            .query_map([], map_rule)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn get_rule(&self, id: i64) -> Result<Option<ChannelRule>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM channel_rules WHERE id = ?1",
+                params![id],
+                map_rule,
+            )
+            .optional()?)
+    }
+
+    pub fn create_rule(&self, input: RuleInput, now_ms: i64) -> Result<ChannelRule> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO channel_rules (source, model, channel_id, enabled, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![
+                input.source,
+                input.model,
+                input.channel_id,
+                i64::from(input.enabled),
+                now_ms
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.query_row(
+            "SELECT * FROM channel_rules WHERE id = ?1",
+            params![id],
+            map_rule,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn update_rule(
+        &self,
+        id: i64,
+        input: RuleInput,
+        now_ms: i64,
+    ) -> Result<Option<ChannelRule>> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE channel_rules
+                SET source = ?1, model = ?2, channel_id = ?3, enabled = ?4, updated_at_ms = ?5
+              WHERE id = ?6",
+            params![
+                input.source,
+                input.model,
+                input.channel_id,
+                i64::from(input.enabled),
+                now_ms,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT * FROM channel_rules WHERE id = ?1",
+                params![id],
+                map_rule,
+            )
+            .optional()?)
+    }
+
+    pub fn delete_rule(&self, id: i64) -> Result<bool> {
+        let conn = self.lock();
+        Ok(conn.execute("DELETE FROM channel_rules WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn count_rules(&self) -> Result<i64> {
+        count_where(&self.lock(), "channel_rules", "1 = 1")
+    }
+
+    pub fn count_enabled_rules(&self) -> Result<i64> {
+        count_where(&self.lock(), "channel_rules", "enabled = 1")
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_admin_credentials(&self, hash: &str, path: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, value) in [
+            (crate::credentials::SETTING_ADMIN_TOKEN_HASH, hash),
+            (crate::credentials::SETTING_CREDENTIALS_PATH, path),
+        ] {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn create_push_run(
+        &self,
+        trigger: Trigger,
+        schedule: Option<&str>,
+        now_ms: i64,
+    ) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO push_runs (trigger, schedule, started_at_ms, status)
+             VALUES (?1, ?2, ?3, 'running')",
+            params![trigger.as_str(), schedule, now_ms],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_push_run(
+        &self,
+        id: i64,
+        status: RunStatus,
+        channels_total: i64,
+        channels_ok: i64,
+        channels_failed: i64,
+        keys_pushed: i64,
+        error: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE push_runs
+                SET status = ?1, channels_total = ?2, channels_ok = ?3,
+                    channels_failed = ?4, keys_pushed = ?5, error = ?6, finished_at_ms = ?7
+              WHERE id = ?8",
+            params![
+                status.as_str(),
+                channels_total,
+                channels_ok,
+                channels_failed,
+                keys_pushed,
+                error,
+                now_ms,
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_push_attempt(&self, attempt: NewPushAttempt<'_>) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO push_attempts
+                (run_id, channel_id, key_count, attempts, http_status, success,
+                 response, error, duration_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                attempt.run_id,
+                attempt.channel_id,
+                attempt.key_count,
+                attempt.attempts,
+                attempt.http_status,
+                i64::from(attempt.success),
+                attempt.response,
+                attempt.error,
+                attempt.duration_ms,
+                attempt.created_at_ms
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_push_runs(&self, limit: i64, offset: i64) -> Result<(Vec<PushRun>, i64)> {
+        let conn = self.lock();
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM push_runs", [], |row| row.get(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM push_runs ORDER BY started_at_ms DESC, id DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let items = stmt
+            .query_map(params![limit.clamp(1, 500), offset.max(0)], map_run)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((items, total))
+    }
+
+    pub fn get_push_run(&self, id: i64) -> Result<Option<PushRun>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM push_runs WHERE id = ?1",
+                params![id],
+                map_run,
+            )
+            .optional()?)
+    }
+
+    pub fn list_push_attempts(&self, run_id: i64) -> Result<Vec<PushAttempt>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT * FROM push_attempts WHERE run_id = ?1 ORDER BY id ASC")?;
+        Ok(stmt
+            .query_map(params![run_id], map_attempt)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn last_push_run(&self) -> Result<Option<PushRun>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM push_runs ORDER BY started_at_ms DESC, id DESC LIMIT 1",
+                [],
+                map_run,
+            )
+            .optional()?)
+    }
+
+    pub fn last_schedule_run(&self) -> Result<Option<PushRun>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT * FROM push_runs WHERE trigger = 'schedule'
+                 ORDER BY started_at_ms DESC, id DESC LIMIT 1",
+                [],
+                map_run,
+            )
+            .optional()?)
+    }
+
+    pub fn recover_orphan_runs(&self, now_ms: i64) -> Result<usize> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE push_runs
+                SET status = 'failed', finished_at_ms = ?1,
+                    error = COALESCE(error, 'service restarted before the push completed')
+              WHERE status = 'running'",
+            params![now_ms],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn approved_channels(&self) -> Result<Vec<ChannelApproval>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, approved_at_ms FROM channel_approvals ORDER BY channel_id",
+        )?;
+        Ok(stmt
+            .query_map([], map_approval)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn approved_channel_ids(&self) -> Result<HashSet<i64>> {
+        Ok(self
+            .approved_channels()?
+            .into_iter()
+            .map(|approval| approval.channel_id)
+            .collect())
+    }
+
+    pub fn approve_channels(&self, channel_ids: &[i64], now_ms: i64) -> Result<()> {
+        if channel_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut seen = HashSet::new();
+        for channel_id in channel_ids {
+            if *channel_id <= 0 || !seen.insert(*channel_id) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO channel_approvals (channel_id, approved_at_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(channel_id) DO UPDATE SET approved_at_ms = excluded.approved_at_ms",
+                params![channel_id, now_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn revoke_channel_approval(&self, channel_id: i64) -> Result<bool> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "DELETE FROM channel_approvals WHERE channel_id = ?1",
+            params![channel_id],
+        )? > 0)
+    }
+
+    pub fn clear_channel_approvals(&self) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute("DELETE FROM channel_approvals", [])?)
+    }
+
+    /// Save a new NewAPI host and clear channel approvals in one transaction.
+    /// Apply NewAPI host and token changes in one transaction.
+    ///
+    /// `host`: `Some` writes the value. `token`: `Some` writes a non-empty
+    /// value when `clear_token` is false. `clear_approvals` deletes all
+    /// channel approvals. Returns the number of deleted approvals.
+    pub fn update_newapi_settings(
+        &self,
+        host: Option<&str>,
+        token: Option<&str>,
+        clear_token: bool,
+        clear_approvals: bool,
+    ) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(host) = host {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SETTING_NEWAPI_HOST, host],
+            )?;
+        }
+        if clear_token {
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![SETTING_NEWAPI_TOKEN],
+            )?;
+        } else if let Some(token) = token.filter(|token| !token.is_empty()) {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SETTING_NEWAPI_TOKEN, token],
+            )?;
+        }
+        let cleared = if clear_approvals {
+            tx.execute("DELETE FROM channel_approvals", [])?
+        } else {
+            0
+        };
+        tx.commit()?;
+        Ok(cleared)
+    }
+
+    pub fn schedules(&self) -> Result<Option<Vec<String>>> {
+        let Some(raw) = self.get_setting(SETTING_SCHEDULES)? else {
+            return Ok(None);
+        };
+        let schedules: Vec<String> =
+            serde_json::from_str(&raw).context("stored push schedules are not valid JSON")?;
+        Ok(Some(schedules))
+    }
+
+    pub fn set_schedules(&self, schedules: &[String]) -> Result<()> {
+        let raw = serde_json::to_string(schedules)?;
+        self.set_setting(SETTING_SCHEDULES, &raw)
+    }
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        anyhow::bail!(
+            "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+        );
+    }
+    if version < 1 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V1)?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+    }
+
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V2)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+    }
+
+    // Repair rows written by an older binary after the v2 migration, or rows
+    // with damaged models data. The model column remains the fallback.
+    let repaired = conn.execute(
+        "UPDATE api_keys SET models = json_array(model)
+          WHERE CASE
+              WHEN models IS NULL THEN 1
+              WHEN json_valid(models) = 0 THEN 1
+              WHEN json_type(models) != 'array' THEN 1
+              WHEN json_array_length(models) = 0 THEN 1
+              WHEN NOT EXISTS (
+                  SELECT 1 FROM json_each(api_keys.models)
+                   WHERE json_each.value = api_keys.model
+              ) THEN 1
+              ELSE 0
+          END",
+        [],
+    )?;
+    if repaired > 0 {
+        tracing::warn!(repaired, "repaired api_keys.models values");
+    }
+    Ok(())
+}
+
+fn count_where(conn: &Connection, table: &str, clause: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        &format!("SELECT COUNT(*) FROM {table} WHERE {clause}"),
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn harden_database_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for candidate in [
+            path.to_path_buf(),
+            PathBuf::from(format!("{}-wal", path.display())),
+            PathBuf::from(format!("{}-shm", path.display())),
+        ] {
+            match std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(path = %candidate.display(), %error, "cannot restrict database file permissions");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn map_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKey> {
+    let status: String = row.get("status")?;
+    let model: String = row.get("model")?;
+    let stored_models: Option<String> = row.get("models")?;
+    let models = decode_models(stored_models.as_deref(), &model);
+    Ok(ApiKey {
+        id: row.get("id")?,
+        source: row.get("source")?,
+        model,
+        models,
+        key: row.get("key")?,
+        status: KeyStatus::parse(&status).unwrap_or(KeyStatus::Invalidated),
+        reported_at_ms: row.get("reported_at_ms")?,
+        invalidated_at_ms: row.get("invalidated_at_ms")?,
+        replaced_by_id: row.get("replaced_by_id")?,
+    })
+}
+
+fn decode_models(stored: Option<&str>, model: &str) -> Vec<String> {
+    if let Some(stored) = stored
+        && let Ok(models) = serde_json::from_str::<Vec<String>>(stored)
+        && !models.is_empty()
+        && models.iter().any(|value| value == model)
+    {
+        return models;
+    }
+    vec![model.to_string()]
+}
+
+fn same_model_set(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len() && left.iter().all(|value| right.contains(value))
+}
+
+fn map_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRule> {
+    let enabled: i64 = row.get("enabled")?;
+    Ok(ChannelRule {
+        id: row.get("id")?,
+        source: row.get("source")?,
+        model: row.get("model")?,
+        channel_id: row.get("channel_id")?,
+        enabled: enabled != 0,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
+fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushRun> {
+    let trigger: String = row.get("trigger")?;
+    let status: String = row.get("status")?;
+    Ok(PushRun {
+        id: row.get("id")?,
+        trigger: Trigger::parse(&trigger).unwrap_or(Trigger::Manual),
+        schedule: row.get("schedule")?,
+        started_at_ms: row.get("started_at_ms")?,
+        finished_at_ms: row.get("finished_at_ms")?,
+        status: RunStatus::parse(&status).unwrap_or(RunStatus::Failed),
+        channels_total: row.get("channels_total")?,
+        channels_ok: row.get("channels_ok")?,
+        channels_failed: row.get("channels_failed")?,
+        keys_pushed: row.get("keys_pushed")?,
+        error: row.get("error")?,
+    })
+}
+
+fn map_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushAttempt> {
+    let success: i64 = row.get("success")?;
+    Ok(PushAttempt {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        channel_id: row.get("channel_id")?,
+        key_count: row.get("key_count")?,
+        attempts: row.get("attempts")?,
+        http_status: row.get("http_status")?,
+        success: success != 0,
+        response: row.get("response")?,
+        error: row.get("error")?,
+        duration_ms: row.get("duration_ms")?,
+        created_at_ms: row.get("created_at_ms")?,
+    })
+}
+
+fn map_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelApproval> {
+    Ok(ChannelApproval {
+        channel_id: row.get("channel_id")?,
+        approved_at_ms: row.get("approved_at_ms")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validation::NormalizedIngest;
+    use std::path::PathBuf;
+
+    fn db() -> Db {
+        Db::in_memory().unwrap()
+    }
+
+    fn input(key: &str, source: &str, model: &str) -> NormalizedIngest {
+        NormalizedIngest {
+            key: key.to_string(),
+            source: source.to_string(),
+            models: vec![model.to_string()],
+        }
+    }
+
+    fn input_models(key: &str, source: &str, models: &[&str]) -> NormalizedIngest {
+        NormalizedIngest {
+            key: key.to_string(),
+            source: source.to_string(),
+            models: models.iter().map(|model| model.to_string()).collect(),
+        }
+    }
+
+    fn rule(source: &str, model: &str, channel_id: i64) -> RuleInput {
+        RuleInput {
+            source: source.to_string(),
+            model: model.to_string(),
+            channel_id,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn first_report_is_active() {
+        let db = db();
+        let out = db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        assert!(!out.refreshed);
+        assert!(out.replaced.is_none());
+        assert_eq!(out.record.status, KeyStatus::Active);
+        assert_eq!(out.record.reported_at_ms, 1_000);
+        assert_eq!(db.count_active_keys().unwrap(), 1);
+        assert_eq!(db.count_invalidated_keys().unwrap(), 0);
+    }
+
+    #[test]
+    fn newer_key_for_same_source_invalidates_old_key() {
+        let db = db();
+        let first = db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        let second = db.ingest_key(input("sk-b", "src", "m1"), 2_000).unwrap();
+
+        let replaced = second.replaced.expect("old key must be replaced");
+        assert_eq!(replaced.id, first.record.id);
+        assert_eq!(second.record.status, KeyStatus::Active);
+
+        let old = db.get_key(first.record.id).unwrap().unwrap();
+        assert_eq!(old.status, KeyStatus::Invalidated);
+        assert_eq!(old.invalidated_at_ms, Some(2_000));
+        assert_eq!(old.replaced_by_id, Some(second.record.id));
+
+        assert_eq!(db.count_active_keys().unwrap(), 1);
+        assert_eq!(db.count_invalidated_keys().unwrap(), 1);
+        assert_eq!(db.count_active_sources().unwrap(), 1);
+    }
+
+    #[test]
+    fn same_key_same_source_refreshes_without_invalidating() {
+        let db = db();
+        let first = db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        let second = db.ingest_key(input("sk-a", "src", "m2"), 2_000).unwrap();
+
+        assert!(second.refreshed);
+        assert!(second.replaced.is_none());
+        assert_eq!(second.record.id, first.record.id);
+        assert_eq!(second.record.reported_at_ms, 2_000);
+        assert_eq!(second.record.model, "m2");
+        assert_eq!(second.record.models, vec!["m2"]);
+        assert_eq!(second.model_changed.as_deref(), Some("m1"));
+        assert_eq!(
+            second.models_changed.as_deref(),
+            Some(&["m1".to_string()][..])
+        );
+        assert_eq!(db.count_active_keys().unwrap(), 1);
+        assert_eq!(db.count_invalidated_keys().unwrap(), 0);
+
+        let json = serde_json::to_value(&second).unwrap();
+        assert!(json.pointer("/record/key").is_none());
+        assert!(json["replaced"].is_null());
+    }
+
+    #[test]
+    fn multi_model_reports_store_both_columns_and_search_all_models() {
+        let db = db();
+        let out = db
+            .ingest_key(
+                input_models("sk-a", "src", &["gpt-4o", "gpt-4o-mini"]),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(out.record.model, "gpt-4o");
+        assert_eq!(out.record.models, vec!["gpt-4o", "gpt-4o-mini"]);
+
+        let (items, total) = db
+            .list_keys(&KeyFilter {
+                status: None,
+                query: Some("gpt-4o-mini".into()),
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, out.record.id);
+        assert_eq!(items[0].models, vec!["gpt-4o", "gpt-4o-mini"]);
+    }
+
+    #[test]
+    fn same_key_model_set_change_reports_the_old_list() {
+        let db = db();
+        db.ingest_key(input_models("sk-a", "src", &["m1", "m2"]), 1_000)
+            .unwrap();
+        let same = db
+            .ingest_key(input_models("sk-a", "src", &["m2", "m1"]), 2_000)
+            .unwrap();
+        assert!(same.models_changed.is_none());
+        assert!(same.model_changed.is_none());
+
+        let changed = db
+            .ingest_key(input_models("sk-a", "src", &["m2", "m3"]), 3_000)
+            .unwrap();
+        assert_eq!(changed.record.model, "m2");
+        assert_eq!(changed.record.models, vec!["m2", "m3"]);
+        assert_eq!(changed.model_changed.as_deref(), Some("m1"));
+        assert_eq!(
+            changed.models_changed.as_deref(),
+            Some(&["m1".to_string(), "m2".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn v1_database_is_migrated_and_models_are_backfilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path: PathBuf = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO api_keys (source, model, key, status, reported_at_ms)
+                 VALUES ('legacy', 'old-model', 'sk-old', 'active', 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let keys = db.active_keys().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].model, "old-model");
+        assert_eq!(keys[0].models, vec!["old-model"]);
+        let version: i64 = db
+            .lock()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+    }
+
+    #[test]
+    fn repaired_models_do_not_drop_legacy_primary_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO api_keys (source, model, key, status, reported_at_ms)
+                 VALUES ('legacy', 'primary', 'sk-old', 'active', 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            db.lock()
+                .execute(
+                    "UPDATE api_keys SET models = '[\"other\"]' WHERE source = 'legacy'",
+                    [],
+                )
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let key = db.active_keys().unwrap().remove(0);
+        assert_eq!(key.model, "primary");
+        assert_eq!(key.models, vec!["primary"]);
+    }
+
+    #[test]
+    fn invalid_models_json_is_repaired_without_failing_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.ingest_key(input("sk-a", "src", "primary"), 1_000)
+                .unwrap();
+            db.lock()
+                .execute("UPDATE api_keys SET models = 'not-json'", [])
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let key = db.active_keys().unwrap().remove(0);
+        assert_eq!(key.models, vec!["primary"]);
+    }
+
+    #[test]
+    fn update_newapi_settings_is_atomic_and_clears_approvals() {
+        let db = db();
+        db.approve_channels(&[2, 3], 1_000).unwrap();
+        assert_eq!(
+            db.update_newapi_settings(Some("https://new.example"), Some("token-new"), false, true,)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.get_setting(SETTING_NEWAPI_HOST).unwrap().as_deref(),
+            Some("https://new.example")
+        );
+        assert_eq!(
+            db.get_setting(SETTING_NEWAPI_TOKEN).unwrap().as_deref(),
+            Some("token-new")
+        );
+        assert!(db.approved_channel_ids().unwrap().is_empty());
+
+        db.update_newapi_settings(None, None, true, false).unwrap();
+        assert!(db.get_setting(SETTING_NEWAPI_TOKEN).unwrap().is_none());
+    }
+
+    #[test]
+    fn replacement_response_contains_no_key_material() {
+        let db = db();
+        db.ingest_key(input("sk-old", "src", "m1"), 1_000).unwrap();
+        let outcome = db.ingest_key(input("sk-new", "src", "m1"), 2_000).unwrap();
+        let replaced = outcome.replaced.as_ref().expect("old key metadata");
+        assert_eq!(replaced.id, 1);
+        assert!(replaced.status == KeyStatus::Invalidated);
+        let json = serde_json::to_string(&outcome).unwrap();
+        assert!(!json.contains("sk-old"));
+        assert!(!json.contains("sk-new"));
+    }
+
+    #[test]
+    fn same_key_from_different_sources_stays_active_twice() {
+        let db = db();
+        db.ingest_key(input("sk-a", "src-1", "m1"), 1_000).unwrap();
+        db.ingest_key(input("sk-a", "src-2", "m1"), 2_000).unwrap();
+        assert_eq!(db.count_active_keys().unwrap(), 2);
+        assert_eq!(db.count_active_sources().unwrap(), 2);
+    }
+
+    #[test]
+    fn manual_invalidation_allows_a_new_report() {
+        let db = db();
+        let first = db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        assert!(db.invalidate_key(first.record.id, 1_500).unwrap());
+        assert!(!db.invalidate_key(first.record.id, 1_600).unwrap());
+        assert_eq!(db.count_active_keys().unwrap(), 0);
+
+        let second = db.ingest_key(input("sk-b", "src", "m1"), 2_000).unwrap();
+        assert!(second.replaced.is_none());
+        assert_eq!(db.count_active_keys().unwrap(), 1);
+        assert_eq!(db.count_invalidated_keys().unwrap(), 1);
+    }
+
+    #[test]
+    fn key_list_supports_status_search_and_pagination() {
+        let db = db();
+        db.ingest_key(input("sk-alpha", "repo-alpha", "gpt-4o"), 1_000)
+            .unwrap();
+        let beta = db
+            .ingest_key(input("sk-beta", "repo-beta", "claude-sonnet"), 2_000)
+            .unwrap();
+        db.ingest_key(input("sk-gamma", "repo-gamma", "claude-opus"), 3_000)
+            .unwrap();
+        db.invalidate_key(beta.record.id, 2_500).unwrap();
+
+        let active = db
+            .list_keys(&KeyFilter {
+                status: Some(KeyStatus::Active),
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(active.1, 2);
+        assert_eq!(active.0.len(), 2);
+
+        let found = db
+            .list_keys(&KeyFilter {
+                query: Some("beta".into()),
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found.1, 1);
+        assert_eq!(found.0[0].source, "repo-beta");
+
+        let page = db
+            .list_keys(&KeyFilter {
+                limit: 1,
+                offset: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.1, 3);
+        assert_eq!(page.0.len(), 1);
+        assert_eq!(page.0[0].reported_at_ms, 2_000);
+    }
+
+    #[test]
+    fn rules_crud_and_counts() {
+        let db = db();
+        let created = db.create_rule(rule("repo", "*", 3), 1_000).unwrap();
+        assert_eq!(created.source, "repo");
+        assert_eq!(created.model, "*");
+        assert!(created.enabled);
+
+        assert_eq!(db.count_rules().unwrap(), 1);
+        assert_eq!(db.count_enabled_rules().unwrap(), 1);
+
+        let mut update = rule("repo", "m1", 4);
+        update.enabled = false;
+        let updated = db.update_rule(created.id, update, 2_000).unwrap().unwrap();
+        assert_eq!(updated.channel_id, 4);
+        assert!(!updated.enabled);
+        assert_eq!(db.count_enabled_rules().unwrap(), 0);
+
+        let listed = db.list_rules(false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(db.list_rules(true).unwrap().is_empty());
+
+        assert!(db.delete_rule(created.id).unwrap());
+        assert!(!db.delete_rule(created.id).unwrap());
+        assert_eq!(db.count_rules().unwrap(), 0);
+    }
+
+    #[test]
+    fn duplicate_rule_is_rejected() {
+        let db = db();
+        db.create_rule(rule("repo", "m1", 2), 1_000).unwrap();
+        assert!(db.create_rule(rule("repo", "m1", 2), 2_000).is_err());
+    }
+
+    #[test]
+    fn settings_and_schedules_roundtrip() {
+        let db = db();
+        assert!(db.get_setting("missing").unwrap().is_none());
+        db.set_setting("missing", "value").unwrap();
+        assert_eq!(db.get_setting("missing").unwrap().as_deref(), Some("value"));
+        db.delete_setting("missing").unwrap();
+        assert!(db.get_setting("missing").unwrap().is_none());
+
+        assert!(db.schedules().unwrap().is_none());
+        db.set_schedules(&["00:00:00".into(), "*/10 * * * * *".into()])
+            .unwrap();
+        assert_eq!(
+            db.schedules().unwrap().unwrap(),
+            vec!["00:00:00".to_string(), "*/10 * * * * *".to_string()]
+        );
+    }
+
+    #[test]
+    fn push_runs_and_attempts_roundtrip() {
+        let db = db();
+        let run_id = db
+            .create_push_run(Trigger::Schedule, Some("00:00:00"), 1_000)
+            .unwrap();
+
+        let running = db.get_push_run(run_id).unwrap().unwrap();
+        assert_eq!(running.status, RunStatus::Running);
+        assert_eq!(running.trigger, Trigger::Schedule);
+        assert_eq!(running.schedule.as_deref(), Some("00:00:00"));
+
+        db.insert_push_attempt(NewPushAttempt {
+            run_id,
+            channel_id: 2,
+            key_count: 3,
+            attempts: 1,
+            http_status: Some(200),
+            success: true,
+            response: Some(r#"{"success":true}"#),
+            error: None,
+            duration_ms: 12,
+            created_at_ms: 1_100,
+        })
+        .unwrap();
+        db.insert_push_attempt(NewPushAttempt {
+            run_id,
+            channel_id: 3,
+            key_count: 1,
+            attempts: 2,
+            http_status: Some(500),
+            success: false,
+            response: Some("server error"),
+            error: Some("HTTP 500"),
+            duration_ms: 20,
+            created_at_ms: 1_200,
+        })
+        .unwrap();
+
+        db.finish_push_run(run_id, RunStatus::Partial, 2, 1, 1, 4, None, 1_300)
+            .unwrap();
+
+        let run = db.get_push_run(run_id).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Partial);
+        assert_eq!(run.channels_total, 2);
+        assert_eq!(run.channels_ok, 1);
+        assert_eq!(run.channels_failed, 1);
+        assert_eq!(run.keys_pushed, 4);
+        assert_eq!(run.finished_at_ms, Some(1_300));
+
+        let attempts = db.list_push_attempts(run_id).unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].success);
+        assert_eq!(attempts[1].attempts, 2);
+        assert!(!attempts[1].success);
+
+        let (runs, total) = db.list_push_runs(10, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(runs[0].id, run_id);
+        assert_eq!(db.last_push_run().unwrap().unwrap().id, run_id);
+    }
+
+    #[test]
+    fn newer_schema_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let error = Db::open(&path).unwrap_err();
+        assert!(error.to_string().contains("newer than supported"));
+    }
+
+    #[test]
+    fn file_database_migrates_once_and_keeps_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path: PathBuf = dir.path().join("data/keybuddy.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.count_active_keys().unwrap(), 1);
+        let version: i64 = db
+            .lock()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn channel_approvals_roundtrip() {
+        let db = db();
+        assert!(db.approved_channels().unwrap().is_empty());
+        db.approve_channels(&[3, 2, 3], 1_000).unwrap();
+        let approved = db.approved_channels().unwrap();
+        assert_eq!(
+            approved.iter().map(|a| a.channel_id).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(db.approved_channel_ids().unwrap().contains(&2));
+        assert!(db.revoke_channel_approval(2).unwrap());
+        assert!(!db.revoke_channel_approval(2).unwrap());
+        assert_eq!(db.approved_channel_ids().unwrap(), HashSet::from([3]));
+        assert_eq!(db.clear_channel_approvals().unwrap(), 1);
+        assert!(db.approved_channel_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn orphan_running_runs_are_marked_failed_on_recovery() {
+        let db = db();
+        let run_id = db.create_push_run(Trigger::Manual, None, 1_000).unwrap();
+        assert_eq!(db.recover_orphan_runs(2_000).unwrap(), 1);
+        let run = db.get_push_run(run_id).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.finished_at_ms, Some(2_000));
+        assert!(run.error.unwrap().contains("restarted"));
+        assert_eq!(db.recover_orphan_runs(3_000).unwrap(), 0);
+    }
+
+    #[test]
+    fn concurrent_reports_keep_exactly_one_active_key() {
+        let db = db();
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let db = db.clone();
+                scope.spawn(move || {
+                    let outcome = db
+                        .ingest_key(input(&format!("sk-{index}"), "shared", "m1"), 1_000 + index)
+                        .unwrap();
+                    assert!(outcome.record.id > 0);
+                });
+            }
+        });
+        assert_eq!(db.count_active_keys().unwrap(), 1);
+        assert_eq!(db.count_invalidated_keys().unwrap(), 7);
+        assert_eq!(db.count_active_sources().unwrap(), 1);
+    }
+}

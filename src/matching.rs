@@ -1,0 +1,315 @@
+use std::collections::{BTreeMap, HashSet};
+
+use serde::Serialize;
+
+use crate::model::{ApiKey, ChannelRule, KeyStatus};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupedKey {
+    pub id: i64,
+    pub key: String,
+    pub source: String,
+    pub model: String,
+    pub models: Vec<String>,
+    pub reported_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChannelGroup {
+    pub channel_id: i64,
+    pub keys: Vec<GroupedKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PushPlan {
+    pub channels: Vec<ChannelGroup>,
+    pub unmatched: Vec<GroupedKey>,
+    pub total_active_keys: i64,
+}
+
+impl PushPlan {
+    pub fn total_assignments(&self) -> i64 {
+        self.channels.iter().map(|c| c.keys.len() as i64).sum()
+    }
+}
+
+pub fn rule_matches<S: AsRef<str>>(rule: &ChannelRule, source: &str, models: &[S]) -> bool {
+    wildcard_match(&rule.source, source)
+        && models
+            .iter()
+            .any(|model| wildcard_match(&rule.model, model.as_ref()))
+}
+
+/// Match a value against a glob pattern. `*` matches zero or more characters.
+///
+/// The comparison is case-sensitive. Only `*` is special.
+pub fn wildcard_match(pattern: &str, value: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
+    let (mut p, mut v) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_value = 0usize;
+
+    while v < value.len() {
+        if p < pattern.len() && pattern[p] == value[v] {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            star_value = v;
+            p += 1;
+        } else if let Some(star_pos) = star {
+            p = star_pos + 1;
+            star_value += 1;
+            v = star_value;
+        } else {
+            return false;
+        }
+    }
+
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+pub fn build_plan(keys: &[ApiKey], rules: &[ChannelRule]) -> PushPlan {
+    let enabled: Vec<&ChannelRule> = rules.iter().filter(|rule| rule.enabled).collect();
+
+    let mut active: Vec<&ApiKey> = keys
+        .iter()
+        .filter(|key| key.status == KeyStatus::Active)
+        .collect();
+    active.sort_by(|a, b| {
+        b.reported_at_ms
+            .cmp(&a.reported_at_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    let mut groups: BTreeMap<i64, (HashSet<String>, Vec<GroupedKey>)> = BTreeMap::new();
+    let mut unmatched = Vec::new();
+
+    for key in &active {
+        let matches: Vec<&ChannelRule> = enabled
+            .iter()
+            .copied()
+            .filter(|rule| rule_matches(rule, &key.source, &key.models))
+            .collect();
+        if matches.is_empty() {
+            unmatched.push(grouped(key));
+            continue;
+        }
+        for rule in matches {
+            let entry = groups.entry(rule.channel_id).or_default();
+            if entry.0.insert(key.key.clone()) {
+                entry.1.push(grouped(key));
+            }
+        }
+    }
+
+    let channels = groups
+        .into_iter()
+        .map(|(channel_id, (_, keys))| ChannelGroup { channel_id, keys })
+        .collect();
+
+    PushPlan {
+        channels,
+        unmatched,
+        total_active_keys: active.len() as i64,
+    }
+}
+
+fn grouped(key: &ApiKey) -> GroupedKey {
+    GroupedKey {
+        id: key.id,
+        key: key.key.clone(),
+        source: key.source.clone(),
+        model: key.model.clone(),
+        models: key.models.clone(),
+        reported_at_ms: key.reported_at_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Trigger;
+
+    fn key(id: i64, key: &str, source: &str, model: &str, reported_at_ms: i64) -> ApiKey {
+        ApiKey {
+            id,
+            source: source.into(),
+            model: model.into(),
+            models: vec![model.into()],
+            key: key.into(),
+            status: KeyStatus::Active,
+            reported_at_ms,
+            invalidated_at_ms: None,
+            replaced_by_id: None,
+        }
+    }
+
+    fn rule(id: i64, source: &str, model: &str, channel_id: i64, enabled: bool) -> ChannelRule {
+        ChannelRule {
+            id,
+            source: source.into(),
+            model: model.into(),
+            channel_id,
+            enabled,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn exact_rule_matches_only_same_source_and_model() {
+        let r = rule(1, "repo-a", "gpt-4o", 2, true);
+        assert!(rule_matches(&r, "repo-a", &["gpt-4o"]));
+        assert!(!rule_matches(&r, "repo-b", &["gpt-4o"]));
+        assert!(!rule_matches(&r, "repo-a", &["gpt-4o-mini"]));
+        assert!(!rule_matches(&r, "REPO-A", &["gpt-4o"]));
+    }
+
+    #[test]
+    fn wildcards_match_any_value() {
+        assert!(rule_matches(&rule(1, "*", "*", 2, true), "x", &["y"]));
+        assert!(rule_matches(&rule(1, "*", "m1", 2, true), "x", &["m1"]));
+        assert!(!rule_matches(&rule(1, "*", "m1", 2, true), "x", &["m2"]));
+        assert!(rule_matches(&rule(1, "s1", "*", 2, true), "s1", &["y"]));
+        assert!(!rule_matches(&rule(1, "s1", "*", 2, true), "s2", &["y"]));
+    }
+
+    #[test]
+    fn any_reported_model_can_match_the_rule() {
+        let r = rule(1, "src", "gpt*", 2, true);
+        assert!(rule_matches(&r, "src", &["claude", "gpt-4o"]));
+        assert!(!rule_matches(&r, "src", &["claude", "o1"]));
+    }
+
+    #[test]
+    fn wildcards_combine_with_literal_text() {
+        assert!(wildcard_match("gpt*", "gpt-4o"));
+        assert!(wildcard_match("gpt*", "gpt"));
+        assert!(!wildcard_match("gpt*", "xgpt-4o"));
+        assert!(wildcard_match("*4o", "gpt-4o"));
+        assert!(wildcard_match("*4o", "4o"));
+        assert!(!wildcard_match("*4o", "gpt-4o-mini"));
+        assert!(wildcard_match("gpt-*-mini", "gpt-4o-mini"));
+        assert!(wildcard_match("a*b*c", "a-x-b-y-c"));
+        assert!(!wildcard_match("a*b*c", "a-x-c-y-b"));
+        assert!(wildcard_match("**", "anything"));
+        assert!(wildcard_match("模型-*", "模型-gpt"));
+        assert!(wildcard_match("", ""));
+        assert!(!wildcard_match("", "x"));
+        assert!(rule_matches(
+            &rule(1, "repo-*", "gpt*", 2, true),
+            "repo-a",
+            &["gpt-4o"]
+        ));
+        assert!(!rule_matches(
+            &rule(1, "repo-*", "gpt*", 2, true),
+            "other",
+            &["gpt-4o"]
+        ));
+    }
+
+    #[test]
+    fn disabled_rules_are_ignored() {
+        let keys = vec![key(1, "sk-a", "s1", "m1", 1_000)];
+        let plan = build_plan(&keys, &[rule(1, "*", "*", 2, false)]);
+        assert!(plan.channels.is_empty());
+        assert_eq!(plan.unmatched.len(), 1);
+    }
+
+    #[test]
+    fn one_key_can_go_to_multiple_channels() {
+        let keys = vec![key(1, "sk-a", "s1", "m1", 1_000)];
+        let rules = vec![
+            rule(1, "s1", "m1", 2, true),
+            rule(2, "s1", "*", 3, true),
+            rule(3, "*", "m1", 4, true),
+        ];
+        let plan = build_plan(&keys, &rules);
+        assert_eq!(
+            plan.channels
+                .iter()
+                .map(|c| c.channel_id)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert!(plan.channels.iter().all(|c| c.keys.len() == 1));
+        assert!(plan.unmatched.is_empty());
+        assert_eq!(plan.total_assignments(), 3);
+    }
+
+    #[test]
+    fn duplicate_rules_to_same_channel_do_not_duplicate_key() {
+        let keys = vec![key(1, "sk-a", "s1", "m1", 1_000)];
+        let rules = vec![rule(1, "s1", "m1", 2, true), rule(2, "*", "*", 2, true)];
+        let plan = build_plan(&keys, &rules);
+        assert_eq!(plan.channels.len(), 1);
+        assert_eq!(plan.channels[0].keys.len(), 1);
+    }
+
+    #[test]
+    fn same_key_from_two_sources_appears_once_per_channel() {
+        let keys = vec![
+            key(1, "sk-shared", "s1", "m1", 1_000),
+            key(2, "sk-shared", "s2", "m1", 2_000),
+        ];
+        let rules = vec![rule(1, "*", "*", 2, true)];
+        let plan = build_plan(&keys, &rules);
+        assert_eq!(plan.channels[0].keys.len(), 1);
+        // The newest record wins the display metadata.
+        assert_eq!(plan.channels[0].keys[0].source, "s2");
+        assert_eq!(plan.total_active_keys, 2);
+    }
+
+    #[test]
+    fn inactive_keys_are_not_planned() {
+        let mut inactive = key(1, "sk-old", "s1", "m1", 1_000);
+        inactive.status = KeyStatus::Invalidated;
+        let keys = vec![inactive, key(2, "sk-new", "s1", "m1", 2_000)];
+        let plan = build_plan(&keys, &[rule(1, "*", "*", 2, true)]);
+        assert_eq!(plan.channels[0].keys.len(), 1);
+        assert_eq!(plan.channels[0].keys[0].key, "sk-new");
+        assert_eq!(plan.total_active_keys, 1);
+    }
+
+    #[test]
+    fn unmatched_keys_are_reported_and_sorted_newest_first() {
+        let keys = vec![
+            key(1, "sk-a", "s1", "m1", 1_000),
+            key(2, "sk-b", "s2", "m2", 2_000),
+        ];
+        let plan = build_plan(&keys, &[rule(1, "s1", "m1", 2, true)]);
+        assert_eq!(plan.unmatched.len(), 1);
+        assert_eq!(plan.unmatched[0].key, "sk-b");
+        assert_eq!(plan.channels[0].keys[0].key, "sk-a");
+    }
+
+    #[test]
+    fn keys_are_sorted_by_report_time_desc_within_a_channel() {
+        let keys = vec![
+            key(1, "sk-old", "s1", "m1", 1_000),
+            key(2, "sk-new", "s2", "m1", 3_000),
+            key(3, "sk-mid", "s3", "m1", 2_000),
+        ];
+        let plan = build_plan(&keys, &[rule(1, "*", "*", 2, true)]);
+        let keys: Vec<_> = plan.channels[0]
+            .keys
+            .iter()
+            .map(|k| k.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["sk-new", "sk-mid", "sk-old"]);
+    }
+
+    #[test]
+    fn empty_inputs_produce_empty_plan() {
+        let plan = build_plan(&[], &[]);
+        assert!(plan.channels.is_empty());
+        assert!(plan.unmatched.is_empty());
+        assert_eq!(plan.total_active_keys, 0);
+        let _ = Trigger::Manual;
+    }
+}

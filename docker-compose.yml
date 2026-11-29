@@ -1,0 +1,21 @@
+services:
+  key-buddy:
+    build: .
+    image: key-buddy:local
+    container_name: key-buddy
+    environment:
+      BIND_ADDR: 0.0.0.0:8080
+      DATABASE_PATH: /data/keybuddy.db
+      ADMIN_CREDENTIALS_PATH: /data/admin_initial_credentials.txt
+      # Change this for your deployment if needed.
+      TZ: Asia/Shanghai
+    ports:
+      - "8080:8080"
+    volumes:
+      - key-buddy-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+volumes:
+  key-buddy-data:

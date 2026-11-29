@@ -1,0 +1,9 @@
+.env
+admin_initial_credentials.txt
+/target
+/data
+/dist
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

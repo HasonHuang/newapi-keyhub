@@ -1,0 +1,252 @@
+use serde::{Deserialize, Serialize};
+
+use crate::model::ChannelRule;
+
+pub const MAX_KEY_LEN: usize = 4096;
+pub const MAX_SOURCE_LEN: usize = 256;
+pub const MAX_MODEL_LEN: usize = 256;
+pub const MAX_MODELS: usize = 32;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ModelInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl ModelInput {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ValidationError {
+    pub field: &'static str,
+    pub message: String,
+}
+
+impl ValidationError {
+    pub fn new(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedIngest {
+    pub key: String,
+    pub source: String,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleInput {
+    pub source: String,
+    pub model: String,
+    pub channel_id: i64,
+    pub enabled: bool,
+}
+
+pub fn validate_ingest(
+    key: &str,
+    source: &str,
+    models: Vec<String>,
+) -> Result<NormalizedIngest, ValidationError> {
+    let key = clean_text("key", key, MAX_KEY_LEN)?;
+    let source = clean_text("source", source, MAX_SOURCE_LEN)?;
+    let models = clean_models(models)?;
+    Ok(NormalizedIngest {
+        key,
+        source,
+        models,
+    })
+}
+
+fn clean_models(models: Vec<String>) -> Result<Vec<String>, ValidationError> {
+    if models.is_empty() {
+        return Err(ValidationError::new(
+            "model",
+            "must contain at least one model",
+        ));
+    }
+    if models.len() > MAX_MODELS {
+        return Err(ValidationError::new(
+            "model",
+            format!("must contain at most {MAX_MODELS} models"),
+        ));
+    }
+
+    let mut cleaned = Vec::new();
+    for value in models {
+        let value = clean_text("model", &value, MAX_MODEL_LEN)?;
+        if !cleaned.contains(&value) {
+            cleaned.push(value);
+        }
+    }
+    Ok(cleaned)
+}
+
+pub fn validate_rule(
+    source: &str,
+    model: &str,
+    channel_id: i64,
+    enabled: bool,
+) -> Result<RuleInput, ValidationError> {
+    let source = clean_text("source", source, MAX_SOURCE_LEN)?;
+    let model = clean_text("model", model, MAX_MODEL_LEN)?;
+    if channel_id <= 0 {
+        return Err(ValidationError::new(
+            "channel_id",
+            "must be a positive integer",
+        ));
+    }
+    Ok(RuleInput {
+        source,
+        model,
+        channel_id,
+        enabled,
+    })
+}
+
+pub fn validate_rule_edit(
+    rule: &ChannelRule,
+    source: &str,
+    model: &str,
+    channel_id: i64,
+    enabled: bool,
+) -> Result<RuleInput, ValidationError> {
+    let _ = rule;
+    validate_rule(source, model, channel_id, enabled)
+}
+
+fn clean_text(field: &'static str, value: &str, max_len: usize) -> Result<String, ValidationError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::new(field, "must not be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(ValidationError::new(
+            field,
+            "must not contain control characters",
+        ));
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(ValidationError::new(
+            field,
+            format!("must be at most {max_len} characters"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingest_trims_and_accepts_common_values() {
+        let got =
+            validate_ingest("  sk-abc  ", "  github  ", vec!["  claude-sonnet  ".into()]).unwrap();
+        assert_eq!(got.key, "sk-abc");
+        assert_eq!(got.source, "github");
+        assert_eq!(got.models, vec!["claude-sonnet"]);
+    }
+
+    #[test]
+    fn ingest_accepts_multiple_models_and_deduplicates() {
+        let got = validate_ingest(
+            "sk-abc",
+            "src",
+            vec!["gpt-4o".into(), "gpt-4o-mini".into(), "gpt-4o".into()],
+        )
+        .unwrap();
+        assert_eq!(got.models, vec!["gpt-4o", "gpt-4o-mini"]);
+        assert!(validate_ingest("sk", "src", vec![]).is_err());
+        assert!(validate_ingest("sk", "src", vec![" ".into()]).is_err());
+        assert!(
+            validate_ingest(
+                "sk",
+                "src",
+                (0..=MAX_MODELS).map(|index| format!("m{index}")).collect()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ingest_rejects_empty_fields() {
+        for (key, source, models, field) in [
+            (" ", "src", vec!["model".into()], "key"),
+            ("k", "", vec!["model".into()], "source"),
+            ("k", "src", vec!["\t".into()], "model"),
+        ] {
+            let err = validate_ingest(key, source, models).unwrap_err();
+            assert_eq!(err.field, field);
+        }
+    }
+
+    #[test]
+    fn ingest_rejects_newlines_in_key() {
+        let err = validate_ingest("sk-a\nsk-b", "src", vec!["model".into()]).unwrap_err();
+        assert_eq!(err.field, "key");
+        assert!(err.message.contains("control"));
+    }
+
+    #[test]
+    fn ingest_rejects_values_that_are_too_long() {
+        let key = "x".repeat(MAX_KEY_LEN + 1);
+        assert_eq!(
+            validate_ingest(&key, "src", vec!["model".into()])
+                .unwrap_err()
+                .field,
+            "key"
+        );
+        let source = "s".repeat(MAX_SOURCE_LEN + 1);
+        assert_eq!(
+            validate_ingest("k", &source, vec!["model".into()])
+                .unwrap_err()
+                .field,
+            "source"
+        );
+        let model = "m".repeat(MAX_MODEL_LEN + 1);
+        assert_eq!(
+            validate_ingest("k", "src", vec![model]).unwrap_err().field,
+            "model"
+        );
+    }
+
+    #[test]
+    fn rule_accepts_wildcards_and_positive_channel() {
+        let rule = validate_rule(" * ", "*", 2, true).unwrap();
+        assert_eq!(rule.source, "*");
+        assert_eq!(rule.model, "*");
+        assert_eq!(rule.channel_id, 2);
+        assert!(rule.enabled);
+    }
+
+    #[test]
+    fn rule_rejects_non_positive_channel() {
+        assert_eq!(
+            validate_rule("src", "model", 0, true).unwrap_err().field,
+            "channel_id"
+        );
+        assert_eq!(
+            validate_rule("src", "model", -1, true).unwrap_err().field,
+            "channel_id"
+        );
+    }
+}

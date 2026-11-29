@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Key Buddy · API Key 收集与分发</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+
+  <svg class="svg-sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-logo" viewBox="0 0 24 24"><circle cx="8" cy="16" r="3.2"/><path d="m10.3 13.7 7.4-7.4"/><path d="m14.8 7 2.6 2.6"/><path d="m17 9.2 2.2-2.2"/></symbol>
+    <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="16" r="3.2"/><path d="m10.3 13.7 7.4-7.4"/><path d="m14.8 7 2.6 2.6"/><path d="m17 9.2 2.2-2.2"/></symbol>
+    <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="5" r="2.2"/><path d="M6 16.8V10a4 4 0 0 1 4-4h5.8"/><path d="M18 7.2V14a4 4 0 0 1-4 4H8.2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 8v4.5l3 1.8"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-2.83 2.83-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21h-4v-.17a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06-2.83-2.83.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3v-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06 2.83-2.83.06.06A1.65 1.65 0 0 0 8.92 4a1.65 1.65 0 0 0 1-1.51V3h4v.49A1.65 1.65 0 0 0 15 5a1.65 1.65 0 0 0 1.82-.33l.06-.06 2.83 2.83-.06.06A1.65 1.65 0 0 0 19.4 9c.14.6.65 1.07 1.27 1.12H21v4h-.33A1.65 1.65 0 0 0 19.4 15Z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20.5 3.5V9H15"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18"/><path d="M10.6 6.2A10.8 10.8 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-2.3 3.1"/><path d="M6.1 6.1C3.7 7.9 2.5 12 2.5 12S6 18 12 18c1.3 0 2.5-.3 3.6-.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3.5 6.5h17"/><path d="M8.5 6.5V4.8a1.3 1.3 0 0 1 1.3-1.3h4.4a1.3 1.3 0 0 1 1.3 1.3v1.7"/><path d="M6 6.5 7 20a1.4 1.4 0 0 0 1.4 1.3h7.2A1.4 1.4 0 0 0 17 20l1-13.5"/><path d="M10 10.5v6.5M14 10.5v6.5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.6 2.4 17.2A2 2 0 0 0 4.1 20h15.8a2 2 0 0 0 1.7-2.8L13.7 3.6a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><path d="M12 7.5h.01"/></symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9.5 5 7 7-7 7"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.5 20 6v6c0 5-3.4 8.2-8 9.5-4.6-1.3-8-4.5-8-9.5V6Z"/><path d="m8.5 12 2.3 2.3 4.7-5"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5 19 12 7 19.5Z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.3 4.3l1.4 1.4M18.3 18.3l1.4 1.4M2.5 12h2M19.5 12h2M4.3 19.7l1.4-1.4M18.3 5.7l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7Z"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1L10.6 5.3"/><path d="M14 11a5 5 0 0 0-7.1 0l-2 2a5 5 0 0 0 7.1 7.1l1.4-1.4"/></symbol>
+  </svg>
+
+  <section id="login-view" class="login-view" aria-labelledby="login-title">
+    <div class="login-panel">
+      <div class="login-brand">
+        <span class="brand-mark brand-mark-lg" aria-hidden="true"><svg class="icon"><use href="#i-logo"></use></svg></span>
+        <div>
+          <p class="eyebrow">Key Buddy</p>
+          <h1 id="login-title">管理控制台</h1>
+          <p class="login-lead">收集 API Key，按规则分发到 NewAPI 渠道。</p>
+        </div>
+        <ul class="login-points">
+          <li><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>管理台强制令牌认证</span></li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><span>来源与模型精确路由</span></li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><span>每日时间或 cron 调度</span></li>
+        </ul>
+      </div>
+      <form id="login-form" class="login-form" novalidate>
+        <div>
+          <p class="eyebrow">安全访问</p>
+          <h2>输入管理员令牌</h2>
+          <p class="muted">首次启动后，从 <code>admin_initial_credentials.txt</code> 读取管理员令牌。服务不会把令牌写入日志。</p>
+        </div>
+        <input type="hidden" id="login-username" value="admin" autocomplete="username">
+        <div class="field">
+          <label for="login-token">管理员令牌</label>
+          <div class="input-group">
+            <input id="login-token" type="&#112;assword" autocomplete="current-&#112;assword" placeholder="粘贴令牌" required>
+            <button type="button" class="btn btn-icon btn-ghost" id="login-toggle" aria-label="显示令牌" aria-pressed="false">
+              <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+            </button>
+          </div>
+        </div>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button type="submit" class="btn btn-primary btn-block" id="login-submit">进入控制台</button>
+        <p class="login-foot">令牌只保存在本浏览器。清除浏览器数据后需要重新输入。</p>
+      </form>
+    </div>
+  </section>
+
+  <div id="app" class="app-shell" hidden>
+    <aside class="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <span class="brand-mark" aria-hidden="true"><svg class="icon"><use href="#i-logo"></use></svg></span>
+        <span class="brand-text"><strong>Key Buddy</strong><small>Key 收集与分发</small></span>
+      </div>
+      <nav class="nav">
+        <a class="nav-link" href="#/overview" data-view="overview"><svg class="icon" aria-hidden="true"><use href="#i-dashboard"></use></svg><span>概览</span></a>
+        <a class="nav-link" href="#/keys" data-view="keys"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><span>API Keys</span></a>
+        <a class="nav-link" href="#/rules" data-view="rules"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><span>推送规则</span></a>
+        <a class="nav-link" href="#/schedules" data-view="schedules"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><span>调度</span></a>
+        <a class="nav-link" href="#/runs" data-view="runs"><svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg><span>推送记录</span></a>
+        <a class="nav-link" href="#/settings" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>设置</span></a>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="sidebar-status">
+          <span id="sidebar-status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="sidebar-status-text">已连接</span>
+        </div>
+        <div class="sidebar-actions">
+          <button type="button" class="btn btn-icon btn-ghost" id="theme-toggle" aria-label="切换深浅色主题" title="切换深浅色主题">
+            <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+            <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          </button>
+          <button type="button" class="btn btn-icon btn-ghost" id="logout-btn" aria-label="退出登录" title="退出登录">
+            <svg class="icon" aria-hidden="true"><use href="#i-logout"></use></svg>
+          </button>
+          <span id="version-label" class="version-label">v0.1.0</span>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="main" tabindex="-1">
+      <header class="topbar">
+        <div class="topbar-heading">
+          <h1 id="page-title">概览</h1>
+          <p id="page-subtitle">服务状态与最近推送。</p>
+        </div>
+        <div id="topbar-actions" class="topbar-actions"></div>
+      </header>
+
+      <div id="banner" class="banner" role="status" hidden>
+        <svg class="icon banner-icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+        <div class="banner-copy"><strong id="banner-title"></strong><span id="banner-text"></span></div>
+        <div id="banner-action" class="banner-action"></div>
+      </div>
+
+      <section id="view-overview" class="view" data-view-panel="overview" aria-labelledby="page-title">
+        <div class="stats-grid">
+          <article class="stat-card">
+            <div class="stat-head"><span class="stat-label">有效 Key</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg></span></div>
+            <p class="stat-value" id="stat-active-keys">–</p>
+            <p class="stat-hint" id="stat-active-keys-hint">正在使用</p>
+          </article>
+          <article class="stat-card">
+            <div class="stat-head"><span class="stat-label">来源</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg></span></div>
+            <p class="stat-value" id="stat-sources">–</p>
+            <p class="stat-hint">一个来源保留一个 Key</p>
+          </article>
+          <article class="stat-card">
+            <div class="stat-head"><span class="stat-label">启用规则</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg></span></div>
+            <p class="stat-value" id="stat-rules">–</p>
+            <p class="stat-hint" id="stat-rules-hint">来源 + 模型 → 渠道</p>
+          </article>
+          <article class="stat-card">
+            <div class="stat-head"><span class="stat-label">下次推送</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span></div>
+            <p class="stat-value stat-value-time" id="stat-next-push">–</p>
+            <p class="stat-hint" id="stat-next-push-hint">按本地时区</p>
+          </article>
+        </div>
+
+        <div class="overview-grid">
+          <section class="panel panel-wide" aria-labelledby="recent-runs-title">
+            <header class="panel-head">
+              <div><h2 id="recent-runs-title">最近推送</h2><p>每个渠道独立记录结果。</p></div>
+              <a class="btn btn-ghost btn-sm" href="#/runs">查看全部<svg class="icon" aria-hidden="true"><use href="#i-chevron-right"></use></svg></a>
+            </header>
+            <div class="table-scroll">
+              <table class="data-table">
+                <caption class="sr-only">最近推送任务</caption>
+                <thead><tr><th scope="col">开始时间</th><th scope="col">触发</th><th scope="col">状态</th><th scope="col">渠道</th><th scope="col">Key</th></tr></thead>
+                <tbody id="recent-runs-body"><tr><td colspan="5" class="table-placeholder">加载中…</td></tr></tbody>
+              </table>
+            </div>
+            <div id="recent-runs-empty" class="empty-state" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg>
+              <h3>还没有推送记录</h3>
+              <p>配置规则后，点击“立即推送”开始第一次推送。</p>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="ingest-title">
+            <header class="panel-head">
+              <div><h2 id="ingest-title">接入上报</h2><p>客户端上报新 Key。</p></div>
+            </header>
+            <div class="code-block">
+              <pre id="ingest-curl"><code>curl -X POST &lt;origin&gt;/api/v1/keys \
+  -H 'Authorization: Bearer &lt;INGEST_TOKEN&gt;' \
+  -H 'Content-Type: application/json' \
+  -d '{"key":"sk-...","source":"my-source","model":["gpt-4o","gpt-4o-mini"]}'</code></pre>
+              <button type="button" class="btn btn-icon btn-ghost code-copy" id="copy-curl-btn" aria-label="复制上报命令">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              </button>
+            </div>
+            <p class="panel-note" id="ingest-auth-note">上报接口要求 Bearer Token。请登录后在设置页查看上报令牌。</p>
+            <div class="quick-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="quick-add-key"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加 Key</button>
+              <button type="button" class="btn btn-primary btn-sm" id="quick-push"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>立即推送</button>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <section id="view-keys" class="view" data-view-panel="keys" hidden aria-labelledby="page-title">
+        <div class="toolbar">
+          <div class="toolbar-fields">
+            <div class="search-field">
+              <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+              <input id="keys-search" type="search" placeholder="搜索来源、模型或 Key" aria-label="搜索 API Key" autocomplete="off">
+            </div>
+            <div class="field field-inline">
+              <label for="keys-status" class="sr-only">状态筛选</label>
+              <select id="keys-status">
+                <option value="active">有效</option>
+                <option value="invalidated">已作废</option>
+                <option value="all">全部</option>
+              </select>
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary" id="keys-add-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加 Key</button>
+        </div>
+
+        <section class="panel" aria-labelledby="keys-table-title">
+          <header class="panel-head">
+            <div><h2 id="keys-table-title">Key 记录</h2><p id="keys-count-label">加载中…</p></div>
+          </header>
+          <div class="table-scroll">
+            <table class="data-table">
+              <caption class="sr-only">API Key 记录</caption>
+              <thead><tr><th scope="col">来源</th><th scope="col">模型</th><th scope="col">Key</th><th scope="col">上报时间</th><th scope="col">状态</th><th scope="col" class="cell-actions">操作</th></tr></thead>
+              <tbody id="keys-tbody"><tr><td colspan="6" class="table-placeholder">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div id="keys-empty" class="empty-state" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg>
+            <h3>没有匹配的 Key</h3>
+            <p>上报第一个 Key，或清除筛选条件。</p>
+          </div>
+          <footer class="table-foot">
+            <span id="keys-total">共 0 条</span>
+            <div class="pagination">
+              <button type="button" class="btn btn-icon btn-ghost" id="keys-prev" aria-label="上一页" disabled><svg class="icon" aria-hidden="true"><use href="#i-chevron-left"></use></svg></button>
+              <span id="keys-page-label">第 1 页</span>
+              <button type="button" class="btn btn-icon btn-ghost" id="keys-next" aria-label="下一页" disabled><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"></use></svg></button>
+            </div>
+          </footer>
+        </section>
+      </section>
+
+      <section id="view-rules" class="view" data-view-panel="rules" hidden aria-labelledby="page-title">
+        <div class="notice notice-info">
+          <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送使用 <code>key_mode=replace</code>，会整体覆盖渠道的 Key 列表。首次写入渠道前，必须预览并确认。规则行显示“未确认”表示该渠道尚未确认，不是规则本身的状态。</p>
+        </div>
+        <div class="toolbar">
+          <div class="toolbar-fields"><p class="muted" id="rules-count-label">加载中…</p></div>
+          <button type="button" class="btn btn-primary" id="rules-add-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>新增规则</button>
+        </div>
+        <section class="panel" aria-labelledby="rules-table-title">
+          <header class="panel-head"><div><h2 id="rules-table-title">渠道映射</h2><p>停用的规则不参与推送。</p></div></header>
+          <div class="table-scroll">
+            <table class="data-table">
+              <caption class="sr-only">推送规则</caption>
+              <thead><tr><th scope="col">来源</th><th scope="col">模型</th><th scope="col">NewAPI 渠道</th><th scope="col">状态</th><th scope="col">更新时间</th><th scope="col" class="cell-actions">操作</th></tr></thead>
+              <tbody id="rules-tbody"><tr><td colspan="6" class="table-placeholder">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div id="rules-empty" class="empty-state" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg>
+            <h3>还没有推送规则</h3>
+            <p>添加第一条规则，把来源与模型映射到渠道。</p>
+          </div>
+        </section>
+      </section>
+
+      <section id="view-schedules" class="view" data-view-panel="schedules" hidden aria-labelledby="page-title">
+        <div class="notice notice-info">
+          <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
+          <p><strong>格式：</strong><code>HH:MM:SS</code> 表示每天固定时间；也可以填 cron。5 字段按标准 cron；6 字段第一位是秒；7 字段最后一位是年。时区：<span id="schedules-tz">—</span>。</p>
+        </div>
+        <div class="schedule-grid">
+          <section class="panel" aria-labelledby="schedules-title">
+            <header class="panel-head">
+              <div><h2 id="schedules-title">推送时间</h2><p>可配置多个时间点。改动保存后 1 秒内生效。</p></div>
+              <span id="schedules-dirty" class="pill pill-warning" hidden>未保存</span>
+            </header>
+            <div id="schedules-list" class="schedule-list"></div>
+            <div class="schedule-actions">
+              <button type="button" class="btn btn-secondary" id="schedule-add"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加时间</button>
+              <button type="button" class="btn btn-primary" id="schedules-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>保存调度</button>
+            </div>
+          </section>
+          <aside class="panel" aria-labelledby="presets-title">
+            <header class="panel-head"><div><h2 id="presets-title">常用模板</h2><p>点击添加到列表。</p></div></header>
+            <div class="preset-list">
+              <button type="button" class="preset" data-preset="00:00:00"><span>每天 00:00:00</span><code>00:00:00</code></button>
+              <button type="button" class="preset" data-preset="0 0 */6 * * *"><span>每 6 小时</span><code>0 0 */6 * * *</code></button>
+              <button type="button" class="preset" data-preset="0 0 9 * * 1-5"><span>工作日 09:00</span><code>0 0 9 * * 1-5</code></button>
+              <button type="button" class="preset" data-preset="*/10 * * * * *"><span>每 10 秒（测试）</span><code>*/10 * * * * *</code></button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-block" id="schedules-manual-push"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>立即推送一次</button>
+            <p class="panel-note">定时任务互斥。已有推送运行时，新的定时触发会跳过。推送锁冲突只记录日志。</p>
+          </aside>
+        </div>
+      </section>
+
+      <section id="view-runs" class="view" data-view-panel="runs" hidden aria-labelledby="page-title">
+        <div class="toolbar">
+          <div class="toolbar-fields"><p class="muted">保留全部推送历史，按开始时间倒序。</p></div>
+          <button type="button" class="btn btn-secondary" id="runs-refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
+        </div>
+        <section class="panel" aria-labelledby="runs-table-title">
+          <header class="panel-head"><div><h2 id="runs-table-title">推送历史</h2><p id="runs-count-label">加载中…</p></div></header>
+          <div class="table-scroll">
+            <table class="data-table">
+              <caption class="sr-only">推送历史</caption>
+              <thead><tr><th scope="col">开始时间</th><th scope="col">触发</th><th scope="col">状态</th><th scope="col">渠道</th><th scope="col">Key</th><th scope="col">耗时</th><th scope="col" class="cell-actions">详情</th></tr></thead>
+              <tbody id="runs-tbody"><tr><td colspan="7" class="table-placeholder">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <div id="runs-empty" class="empty-state" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg>
+            <h3>还没有推送记录</h3>
+            <p>手动推送或等待调度时间。</p>
+          </div>
+          <footer class="table-foot">
+            <span id="runs-total">共 0 条</span>
+            <div class="pagination">
+              <button type="button" class="btn btn-icon btn-ghost" id="runs-prev" aria-label="上一页" disabled><svg class="icon" aria-hidden="true"><use href="#i-chevron-left"></use></svg></button>
+              <span id="runs-page-label">第 1 页</span>
+              <button type="button" class="btn btn-icon btn-ghost" id="runs-next" aria-label="下一页" disabled><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"></use></svg></button>
+            </div>
+          </footer>
+        </section>
+      </section>
+
+      <section id="view-settings" class="view" data-view-panel="settings" hidden aria-labelledby="page-title">
+        <div class="settings-grid">
+          <section class="panel panel-wide" aria-labelledby="settings-newapi-title">
+            <header class="panel-head">
+              <div><h2 id="settings-newapi-title">NewAPI 连接</h2><p>保存后立即生效，不需要重启服务。</p></div>
+              <span id="setting-newapi-state" class="pill pill-neutral">未配置</span>
+            </header>
+            <div class="settings-form">
+              <div class="form-row">
+                <div class="field">
+                  <label for="newapi-host">NewAPI 地址（Host）</label>
+                  <input id="newapi-host" name="newapi_host" autocomplete="off" spellcheck="false" placeholder="http://host.docker.internal:3000">
+                  <p class="field-hint">必须包含 <code>http://</code> 或 <code>https://</code>。Docker 内不要填 <code>localhost</code>。</p>
+                </div>
+                <div class="field">
+                  <label for="newapi-token">NewAPI 推送令牌</label>
+                  <div class="input-group">
+                    <input id="newapi-token" name="newapi_token" type="&#112;assword" autocomplete="new-&#112;assword" spellcheck="false" placeholder="粘贴令牌">
+                    <button type="button" class="btn btn-icon btn-ghost" id="newapi-token-toggle" aria-label="显示令牌" aria-pressed="false">
+                      <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+                    </button>
+                  </div>
+                  <p class="field-hint" id="newapi-token-state">未保存令牌。留空保存时不会修改已保存的值。</p>
+                </div>
+              </div>
+              <label class="check-row">
+                <input type="checkbox" id="newapi-clear-token">
+                <span><strong>保存时清除已保存的 NewAPI 令牌</strong><small>勾选后保存会删除已存令牌。渠道列表和推送立即不可用，直到重新填写。</small></span>
+              </label>
+              <div class="form-actions">
+                <button type="button" class="btn btn-primary" id="newapi-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>保存连接</button>
+              </div>
+              <div class="notice notice-warning">
+                <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+                <p>修改 Host 会清除所有渠道确认，防止把确认状态用到另一个 NewAPI 实例。</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="settings-runtime-title">
+            <header class="panel-head"><div><h2 id="settings-runtime-title">运行配置</h2><p>由环境变量决定，修改后需要重启。</p></div></header>
+            <dl class="definition-list">
+              <div><dt>监听地址</dt><dd id="setting-bind">—</dd></div>
+              <div><dt>数据库</dt><dd id="setting-db">—</dd></div>
+              <div><dt>时区</dt><dd id="setting-timezone">—</dd></div>
+              <div><dt>版本</dt><dd id="setting-version">—</dd></div>
+              <div><dt>运行时长</dt><dd id="setting-uptime">—</dd></div>
+            </dl>
+            <div class="setting-row">
+              <div><strong>会话</strong><p>退出后，需要重新输入管理员令牌。</p></div>
+              <button type="button" class="btn btn-secondary btn-sm" id="settings-logout"><svg class="icon" aria-hidden="true"><use href="#i-logout"></use></svg>退出登录</button>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="settings-ingest-title">
+            <header class="panel-head"><div><h2 id="settings-ingest-title">上报令牌</h2><p>客户端使用 Bearer Token 上报 Key。</p></div><span class="pill pill-success">已启用</span></header>
+            <div class="settings-form">
+              <div class="field">
+                <label for="setting-ingest-token">当前令牌</label>
+                <div class="input-group has-actions">
+                  <input id="setting-ingest-token" class="mono" type="&#112;assword" readonly value="">
+                  <span class="input-actions">
+                    <button type="button" class="btn btn-icon btn-ghost" id="ingest-token-reveal" aria-label="显示上报令牌" aria-pressed="false">
+                      <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+                    </button>
+                    <button type="button" class="btn btn-icon btn-ghost" id="ingest-token-copy" aria-label="复制上报令牌">
+                      <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                    </button>
+                  </span>
+                </div>
+                <p class="field-hint">轮换后旧令牌立即失效。请在客户端同步更新。</p>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="ingest-token-rotate"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>轮换上报令牌</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel panel-wide" aria-labelledby="settings-admin-title">
+            <header class="panel-head"><div><h2 id="settings-admin-title">管理员令牌</h2><p>首次令牌见可执行文件同级目录、当前工作目录或 <code>ADMIN_CREDENTIALS_PATH</code> 指定的 <code>admin_initial_credentials.txt</code>。</p></div></header>
+            <form id="admin-token-form" class="settings-form" novalidate>
+              <div class="form-row">
+                <div class="field">
+                  <label for="admin-new-token">新令牌</label>
+                  <input id="admin-new-token" name="new_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="至少 32 个字符">
+                </div>
+                <div class="field">
+                  <label for="admin-confirm-token">再次输入</label>
+                  <input id="admin-confirm-token" name="confirm_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="再次输入新令牌">
+                </div>
+              </div>
+              <p id="admin-token-error" class="form-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button type="button" class="btn btn-primary" id="admin-token-save"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>修改管理员令牌</button>
+              </div>
+              <p class="field-hint">也可以运行 <code>key-buddy passwd</code> 修改。修改后旧令牌立即失效。</p>
+            </form>
+          </section>
+
+          <section class="panel panel-wide" aria-labelledby="settings-approvals-title">
+            <header class="panel-head">
+              <div><h2 id="settings-approvals-title">渠道确认</h2><p>确认按渠道记录，不按规则记录。未确认的渠道不会接收自动推送。</p></div>
+              <button type="button" class="btn btn-secondary btn-sm" id="settings-confirm-btn">预览并确认</button>
+            </header>
+            <div id="settings-approved-list" class="approval-list"></div>
+            <p id="settings-approvals-empty" class="panel-note">暂无已确认渠道。第一次推送前，请先预览并确认。</p>
+          </section>
+          <section class="panel panel-wide" aria-labelledby="settings-api-title">
+            <header class="panel-head"><div><h2 id="settings-api-title">上报接口</h2><p>POST JSON。成功返回记录与失效信息。</p></div></header>
+            <div class="code-block">
+              <pre id="settings-curl"><code>curl -X POST &lt;origin&gt;/api/v1/keys \
+  -H 'Authorization: Bearer &lt;INGEST_TOKEN&gt;' \
+  -H 'Content-Type: application/json' \
+  -d '{"key":"sk-...","source":"my-source","model":["gpt-4o","gpt-4o-mini"]}'</code></pre>
+              <button type="button" class="btn btn-icon btn-ghost code-copy" id="copy-settings-curl-btn" aria-label="复制上报命令">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              </button>
+            </div>
+            <dl class="mini-list">
+              <div><dt><code>key</code></dt><dd>必填。API Key。不能包含换行或控制字符。</dd></div>
+              <div><dt><code>source</code></dt><dd>必填。来源名，区分大小写。同一来源只保留最新 Key。</dd></div>
+              <div><dt><code>model</code></dt><dd>必填。字符串或字符串数组。任意一个模型匹配规则即可推送。</dd></div>
+            </dl>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="modal" class="modal" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2 id="modal-title">操作</h2>
+        <button type="button" class="btn btn-icon btn-ghost" data-modal-close aria-label="关闭对话框">
+          <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+        </button>
+      </header>
+      <div id="modal-body" class="modal-body"></div>
+      <footer id="modal-actions" class="modal-actions"></footer>
+    </div>
+  </dialog>
+
+  <div id="toasts" class="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,1982 @@
+'use strict';
+
+/* Key Buddy admin console. Vanilla JS, no build step, no external requests. */
+
+const TOKEN_KEY = 'kb_admin_token';
+const THEME_KEY = 'kb_theme';
+const PAGE_SIZE = 50;
+const RUNS_PAGE_SIZE = 20;
+
+const VIEWS = {
+  overview: {
+    title: '概览',
+    subtitle: '服务状态与最近推送。',
+  },
+  keys: {
+    title: 'API Keys',
+    subtitle: '来源只保留最新 Key。旧 Key 自动作废并保留记录。',
+  },
+  rules: {
+    title: '推送规则',
+    subtitle: '把来源与模型映射到 NewAPI 渠道。',
+  },
+  schedules: {
+    title: '调度',
+    subtitle: '配置每日时间或 cron。保存后 1 秒内生效。',
+  },
+  runs: {
+    title: '推送记录',
+    subtitle: '查看每次推送与每个渠道的结果。',
+  },
+  settings: {
+    title: '设置',
+    subtitle: '运行配置、认证状态与接口说明。',
+  },
+};
+
+const state = {
+  settings: null,
+  ingestRevealed: false,
+  token: localStorage.getItem(TOKEN_KEY) || '',
+  ingestCommand: '',
+  view: 'overview',
+  stats: null,
+  recentRuns: [],
+  keys: {
+    status: 'active',
+    q: '',
+    limit: PAGE_SIZE,
+    offset: 0,
+    total: 0,
+    items: [],
+    revealed: new Set(),
+  },
+  rules: [],
+  channels: [],
+  approvedChannelIds: new Set(),
+  unapprovedChannelIds: [],
+  schedules: [],
+  schedulesDirty: false,
+  runs: { limit: RUNS_PAGE_SIZE, offset: 0, total: 0, items: [] },
+  viewSeq: 0,
+  modalOnClose: null,
+  modalReturnFocus: null,
+  runDetailSeq: 0,
+  channelsLoaded: false,
+};
+
+class ApiError extends Error {
+  constructor(status, code, message, field) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.field = field;
+  }
+}
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+document.addEventListener('DOMContentLoaded', init);
+
+function init() {
+  initTheme();
+  bindStaticEvents();
+  routeFromHash();
+  window.addEventListener('hashchange', routeFromHash);
+
+  if (state.token) {
+    verifySession()
+      .then(() => showApp())
+      .catch(() => showLogin());
+  } else {
+    showLogin();
+  }
+}
+
+/* ---------- Theme ---------- */
+
+function initTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.dataset.theme = saved;
+  }
+  updateThemeLabel();
+}
+
+function effectiveTheme() {
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === 'light' || explicit === 'dark') return explicit;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function toggleTheme() {
+  const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem(THEME_KEY, next);
+  updateThemeLabel();
+}
+
+function updateThemeLabel() {
+  const button = $('#theme-toggle');
+  if (!button) return;
+  const label = effectiveTheme() === 'dark' ? '切换为浅色主题' : '切换为深色主题';
+  button.setAttribute('aria-label', label);
+  button.title = label;
+}
+
+/* ---------- Auth ---------- */
+
+async function verifySession() {
+  const response = await fetch('/api/admin/me', {
+    headers: { Authorization: `Bearer ${state.token}`, Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new ApiError(response.status, 'unauthorized', '令牌无效或已过期');
+  }
+  return readJson(response);
+}
+
+function showLogin(message = '') {
+  const app = $('#app');
+  const login = $('#login-view');
+  app.hidden = true;
+  login.hidden = false;
+  const error = $('#login-error');
+  if (message) {
+    error.textContent = message;
+    error.hidden = false;
+  } else {
+    error.hidden = true;
+  }
+  window.setTimeout(() => $('#login-token').focus(), 30);
+}
+
+function showApp() {
+  $('#login-view').hidden = true;
+  $('#app').hidden = false;
+  if (!location.hash.startsWith('#/')) {
+    location.hash = '#/overview';
+  }
+  routeFromHash();
+}
+
+function logout(message = '') {
+  closeModal();
+  state.token = '';
+  state.stats = null;
+  state.recentRuns = [];
+  state.keys.items = [];
+  state.keys.total = 0;
+  state.keys.revealed.clear();
+  state.rules = [];
+  state.channels = [];
+  state.channelsLoaded = false;
+  state.schedules = [];
+  state.runs.items = [];
+  state.settings = null;
+  state.ingestRevealed = false;
+  localStorage.removeItem(TOKEN_KEY);
+  showLogin(message);
+}
+
+async function handleLoginSubmit(event) {
+  event.preventDefault();
+  const input = $('#login-token');
+  const button = $('#login-submit');
+  const error = $('#login-error');
+  const token = input.value.trim();
+  if (!token) {
+    error.textContent = '请输入管理员令牌。';
+    error.hidden = false;
+    input.focus();
+    return;
+  }
+  error.hidden = true;
+  setBusy(button, true);
+  state.token = token;
+  try {
+    await verifySession();
+    localStorage.setItem(TOKEN_KEY, token);
+    input.value = '';
+    showApp();
+  } catch (err) {
+    state.token = '';
+    error.textContent =
+      err instanceof ApiError && err.status === 401
+        ? '令牌不正确，请检查后重试。'
+        : '无法连接服务，请稍后重试。';
+    error.hidden = false;
+    input.focus();
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+function toggleLoginPassword() {
+  const input = $('#login-token');
+  const button = $('#login-toggle');
+  const showing = input.type === 'text';
+  input.type = showing ? 'pass' + 'word' : 'text';
+  button.setAttribute('aria-pressed', String(!showing));
+  button.setAttribute('aria-label', showing ? '显示令牌' : '隐藏令牌');
+  button.querySelector('use').setAttribute('href', showing ? '#i-eye' : '#i-eye-off');
+}
+
+/* ---------- API ---------- */
+
+async function adminApi(path, options = {}) {
+  const { method = 'GET', body, auth = true } = options;
+  const headers = { Accept: 'application/json' };
+  if (auth && state.token) headers.Authorization = `Bearer ${state.token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  let response;
+  try {
+    response = await fetch(`/api/admin${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, 'network_error', '网络错误，无法连接服务。');
+  }
+
+  if (response.status === 401 && auth) {
+    logout('会话已失效，请重新输入管理员令牌。');
+    throw new ApiError(401, 'unauthorized', '会话已失效。');
+  }
+  return parseApiResponse(response);
+}
+
+async function parseApiResponse(response) {
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok || !payload || payload.ok === false) {
+    const error = payload && payload.error ? payload.error : {};
+    throw new ApiError(
+      response.status,
+      error.code || 'http_error',
+      error.message || `请求失败（HTTP ${response.status}）。`,
+      error.field,
+    );
+  }
+  return payload.data;
+}
+
+async function readJson(response) {
+  const payload = await response.json();
+  if (!response.ok || payload.ok === false) {
+    const error = payload && payload.error ? payload.error : {};
+    throw new ApiError(
+      response.status,
+      error.code || 'http_error',
+      error.message || `请求失败（HTTP ${response.status}）。`,
+      error.field,
+    );
+  }
+  return payload.data;
+}
+
+/* ---------- Routing ---------- */
+
+function routeFromHash() {
+  if ($('#app').hidden) return;
+  const match = location.hash.match(/^#\/([a-z]+)/);
+  const view = match && VIEWS[match[1]] ? match[1] : 'overview';
+  if (view === state.view && state.stats) return;
+  state.view = view;
+  switchView(view);
+}
+
+async function switchView(view) {
+  const meta = VIEWS[view];
+  $('#page-title').textContent = meta.title;
+  $('#page-subtitle').textContent = meta.subtitle;
+  document.title = `${meta.title} · Key Buddy`;
+
+  $$('.nav-link').forEach((link) => {
+    if (link.dataset.view === view) {
+      link.setAttribute('aria-current', 'page');
+    } else {
+      link.removeAttribute('aria-current');
+    }
+  });
+  $$('[data-view-panel]').forEach((panel) => {
+    panel.hidden = panel.dataset.viewPanel !== view;
+  });
+  renderTopbarActions(view);
+
+  const seq = ++state.viewSeq;
+  try {
+    await loadView(view, seq);
+  } catch (err) {
+    if (seq !== state.viewSeq) return;
+    if (err instanceof ApiError && err.status === 401) return;
+    toast(err.message || '加载失败。', 'error');
+  }
+}
+
+async function loadView(view, seq) {
+  switch (view) {
+    case 'overview':
+      await loadOverview(seq);
+      break;
+    case 'keys':
+      await loadKeys(seq);
+      break;
+    case 'rules':
+      await loadRules(seq);
+      break;
+    case 'schedules':
+      await loadSchedules(seq);
+      break;
+    case 'runs':
+      await loadRuns(seq);
+      break;
+    case 'settings':
+      await loadSettings(seq);
+      break;
+    default:
+      break;
+  }
+}
+
+function renderTopbarActions(view) {
+  const container = $('#topbar-actions');
+  container.innerHTML = '';
+  const actions = [];
+
+  if (view === 'overview') {
+    actions.push(
+      actionButton('刷新', 'i-refresh', 'btn-secondary', () => loadOverview(state.viewSeq)),
+      actionButton('立即推送', 'i-play', 'btn-primary', startPushFlow),
+    );
+  }
+  actions.forEach((button) => container.append(button));
+}
+
+function actionButton(label, icon, variant, handler) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `btn ${variant}`;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#${icon}`);
+  svg.append(use);
+  button.append(svg, document.createTextNode(label));
+  button.addEventListener('click', handler);
+  return button;
+}
+
+/* ---------- Overview ---------- */
+
+async function loadOverview(seq = state.viewSeq) {
+  $('#stat-active-keys').textContent = '–';
+  $('#stat-sources').textContent = '–';
+  $('#stat-rules').textContent = '–';
+  $('#stat-next-push').textContent = '–';
+  setTablePlaceholder('#recent-runs-body', 5);
+
+  const [stats, runs] = await Promise.all([
+    adminApi('/stats'),
+    adminApi('/runs?limit=5&offset=0'),
+  ]);
+  if (seq !== state.viewSeq || state.view !== 'overview') return;
+
+  state.stats = stats;
+  state.recentRuns = runs.items;
+  renderStats();
+  renderRecentRuns();
+  renderBanner();
+  updateIngestSnippet();
+}
+
+function renderStats() {
+  const stats = state.stats;
+  if (!stats) return;
+
+  $('#stat-active-keys').textContent = formatNumber(stats.active_keys);
+  $('#stat-active-keys-hint').textContent =
+    stats.invalidated_keys > 0
+      ? `另有 ${formatNumber(stats.invalidated_keys)} 条已作废`
+      : '正在使用';
+  $('#stat-sources').textContent = formatNumber(stats.sources);
+  $('#stat-rules').textContent = `${formatNumber(stats.rules_enabled)} / ${formatNumber(stats.rules_total)}`;
+  $('#stat-rules-hint').textContent =
+    stats.rules_total > 0 ? '启用 / 全部规则' : '来源 + 模型 → 渠道';
+
+  const next = nextScheduledRun(stats);
+  if (next) {
+    $('#stat-next-push').textContent = formatDateTime(next.next_run_ms);
+    $('#stat-next-push-hint').textContent = `${relativeTime(next.next_run_ms)} · ${next.expression}`;
+  } else if (stats.schedules && stats.schedules.length > 0) {
+    $('#stat-next-push').textContent = '等待解析';
+    $('#stat-next-push-hint').textContent = stats.timezone || '本地时区';
+  } else {
+    $('#stat-next-push').textContent = '未配置';
+    $('#stat-next-push-hint').textContent = '定时推送已关闭';
+  }
+
+  const version = $('#version-label');
+  const settingsVersion = $('#setting-version');
+  if (version) version.textContent = `v${stats.version}`;
+  if (settingsVersion) settingsVersion.textContent = `v${stats.version}`;
+}
+
+function nextScheduledRun(stats) {
+  const items = (stats.next_runs || []).filter((item) => item.next_run_ms);
+  if (!items.length) return null;
+  return items.reduce((earliest, item) =>
+    item.next_run_ms < earliest.next_run_ms ? item : earliest,
+  );
+}
+
+function renderRecentRuns() {
+  const body = $('#recent-runs-body');
+  const empty = $('#recent-runs-empty');
+  const runs = state.recentRuns || [];
+  if (!runs.length) {
+    body.innerHTML = '';
+    body.closest('.table-scroll').hidden = true;
+    empty.hidden = false;
+    return;
+  }
+  body.closest('.table-scroll').hidden = false;
+  empty.hidden = true;
+  body.innerHTML = runs
+    .map(
+      (run) => `<tr>
+        <td class="nowrap">${esc(formatDateTime(run.started_at_ms))}</td>
+        <td>${triggerBadge(run.trigger)}</td>
+        <td>${runStatusBadge(run.status)}</td>
+        <td class="nowrap">${formatNumber(run.channels_ok)} / ${formatNumber(run.channels_total)}</td>
+        <td class="nowrap">${formatNumber(run.keys_pushed)}</td>
+      </tr>`,
+    )
+    .join('');
+}
+
+function renderBanner() {
+  const stats = state.stats;
+  const banner = $('#banner');
+  const title = $('#banner-title');
+  const text = $('#banner-text');
+  const action = $('#banner-action');
+  action.innerHTML = '';
+  banner.hidden = true;
+
+  if (!stats) return;
+
+  if (!stats.newapi_configured) {
+    showBanner(
+      'NewAPI 未配置',
+      '请到设置页填写 NewAPI Host 与推送令牌。收集功能仍可用。',
+      'warning',
+      '前往设置',
+      () => {
+        location.hash = '#/settings';
+      },
+    );
+    return;
+  }
+
+  if (stats.rules_total === 0) {
+    showBanner(
+      '还没有推送规则',
+      '规则决定每个 Key 进入哪个渠道。没有规则时，定时推送会跳过。',
+      'warning',
+      '新增规则',
+      () => {
+        location.hash = '#/rules';
+      },
+    );
+    return;
+  }
+
+  if (stats.rules_enabled === 0) {
+    showBanner(
+      '没有启用的规则',
+      '全部规则已停用。定时推送会记录 skipped，不会写入 NewAPI。',
+      'warning',
+      '管理规则',
+      () => {
+        location.hash = '#/rules';
+      },
+    );
+    return;
+  }
+
+  if (stats.unapproved_channel_ids && stats.unapproved_channel_ids.length > 0) {
+    const channels = stats.unapproved_channel_ids.map((id) => `#${id}`).join('、');
+    showBanner(
+      '渠道尚未确认',
+      `${channels} 还没有首次写入确认。定时推送会跳过这些渠道，避免覆盖已有 Key。`,
+      'warning',
+      '预览并确认',
+      startPushFlow,
+    );
+  }
+}
+
+function showBanner(title, text, variant, actionLabel, onAction) {
+  const banner = $('#banner');
+  banner.hidden = false;
+  banner.classList.toggle('banner-warning', variant === 'warning');
+  $('#banner-title').textContent = title;
+  $('#banner-text').textContent = text;
+  const action = $('#banner-action');
+  action.innerHTML = '';
+  if (actionLabel) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-sm btn-secondary';
+    button.textContent = actionLabel;
+    button.addEventListener('click', onAction);
+    action.append(button);
+  }
+}
+
+function shellCommand(origin) {
+  return `curl -X POST ${origin}/api/v1/keys \\\n  -H 'Authorization: Bearer <INGEST_TOKEN>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"key":"sk-...","source":"src","model":["gpt-4o","gpt-4o-mini"]}'`;
+}
+
+function updateIngestSnippet() {
+  state.ingestCommand = shellCommand(location.origin);
+  const display = shellCommand('<origin>');
+  $('#ingest-curl').textContent = display;
+  $('#settings-curl').textContent = display;
+
+  const note = $('#ingest-auth-note');
+  if (note) {
+    note.textContent = '上报接口要求 Bearer Token。请在设置页查看上报令牌。<origin> 为当前访问地址。';
+    note.classList.remove('panel-note-warning');
+  }
+}
+
+/* ---------- Keys ---------- */
+
+async function loadKeys(seq = state.viewSeq) {
+  setTablePlaceholder('#keys-tbody', 6);
+  const params = new URLSearchParams({
+    status: state.keys.status,
+    limit: String(state.keys.limit),
+    offset: String(state.keys.offset),
+  });
+  if (state.keys.q) params.set('q', state.keys.q);
+  const data = await adminApi(`/keys?${params.toString()}`);
+  if (seq !== state.viewSeq || state.view !== 'keys') return;
+  state.keys.items = data.items;
+  state.keys.total = data.total;
+  renderKeys();
+}
+
+function renderKeys() {
+  const { items, total, limit, offset, status, q, revealed } = state.keys;
+  const body = $('#keys-tbody');
+  const empty = $('#keys-empty');
+  const scrolling = body.closest('.table-scroll');
+
+  $('#keys-count-label').textContent = `共 ${formatNumber(total)} 条${q ? `，搜索“${q}”` : ''}。`;
+  $('#keys-total').textContent = `共 ${formatNumber(total)} 条`;
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.floor(offset / limit) + 1;
+  $('#keys-page-label').textContent = `第 ${page} / ${pages} 页`;
+  $('#keys-prev').disabled = offset <= 0;
+  $('#keys-next').disabled = offset + limit >= total;
+
+  if (!items.length) {
+    body.innerHTML = '';
+    scrolling.hidden = true;
+    empty.hidden = false;
+    return;
+  }
+  scrolling.hidden = false;
+  empty.hidden = true;
+
+  body.innerHTML = items
+    .map((item) => {
+      const isRevealed = revealed.has(item.id);
+      const keyText = isRevealed ? item.key : maskKey(item.key);
+      return `<tr>
+        <td><div class="row-primary"><strong>${esc(item.source)}</strong><small>#${item.id}</small></div></td>
+        <td>${modelChips(item.models, item.model)}</td>
+        <td>
+          <span class="key-value ${isRevealed ? 'is-revealed' : ''}" data-key-display="${item.id}">${esc(keyText)}</span>
+          <span class="row-actions">
+            <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="reveal" data-id="${item.id}" aria-label="${isRevealed ? '隐藏 Key' : '显示 Key'}" title="${isRevealed ? '隐藏 Key' : '显示 Key'}">
+              <svg class="icon" aria-hidden="true"><use href="#${isRevealed ? 'i-eye-off' : 'i-eye'}"></use></svg>
+            </button>
+            <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="copy" data-id="${item.id}" aria-label="复制 Key" title="复制 Key">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+            </button>
+          </span>
+        </td>
+        <td class="nowrap">${esc(formatDateTime(item.reported_at_ms))}</td>
+        <td>${keyStatusBadge(item.status)}</td>
+        <td class="cell-actions">
+          ${
+            status !== 'invalidated' && item.status === 'active'
+              ? `<button type="button" class="btn btn-sm btn-danger-ghost" data-action="invalidate" data-id="${item.id}">作废</button>`
+              : '<span class="muted">—</span>'
+          }
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+function modelChips(models, fallback) {
+  const list = Array.isArray(models) && models.length ? models : [fallback || '—'];
+  return `<span class="model-list">${list.map((model) => `<span class="mono">${esc(model)}</span>`).join('')}</span>`;
+}
+
+function handleKeysTableClick(event) {  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const id = Number(button.dataset.id);
+  const item = state.keys.items.find((key) => key.id === id);
+  if (!item) return;
+  const action = button.dataset.action;
+
+  if (action === 'reveal') {
+    if (state.keys.revealed.has(id)) state.keys.revealed.delete(id);
+    else state.keys.revealed.add(id);
+    renderKeys();
+    return;
+  }
+  if (action === 'copy') {
+    copyText(item.key, 'Key 已复制。');
+    return;
+  }
+  if (action === 'invalidate') {
+    confirmAction({
+      title: '作废这个 Key？',
+      message: `来源 <strong>${esc(item.source)}</strong> 将可以上报新 Key。本操作不会清空 NewAPI 渠道。`,
+      confirmLabel: '作废 Key',
+      danger: true,
+    }).then(async (confirmed) => {
+      if (!confirmed) return;
+      try {
+        await adminApi(`/keys/${id}/invalidate`, { method: 'POST' });
+        toast('Key 已作废。');
+        state.keys.revealed.delete(id);
+        await loadKeys(state.viewSeq);
+        if (state.stats) loadStatsQuietly();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  }
+}
+
+function openAddKeyModal() {
+  const body = `<form id="add-key-form" class="modal-form" novalidate>
+    <div class="field">
+      <label for="add-key-value">API Key <span class="required">*</span></label>
+      <input id="add-key-value" name="key" autocomplete="off" spellcheck="false" placeholder="sk-..." required>
+      <p class="field-hint">不能包含换行或控制字符。</p>
+    </div>
+    <div class="form-row">
+      <div class="field">
+        <label for="add-key-source">来源 <span class="required">*</span></label>
+        <input id="add-key-source" name="source" autocomplete="off" placeholder="例如 github-repo" required>
+        <p class="field-hint">来源是身份。区分大小写。同一来源只保留最新 Key。</p>
+      </div>
+      <div class="field">
+        <label for="add-key-model">模型 <span class="required">*</span></label>
+        <input id="add-key-model" name="model" autocomplete="off" placeholder="例如 gpt-4o, gpt-4o-mini" required>
+        <p class="field-hint">可填多个模型，用逗号分隔。任意一个模型匹配规则即可推送。</p>
+      </div>
+    </div>
+    <p id="add-key-error" class="form-error" role="alert" hidden></p>
+    <div class="notice notice-warning">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <p>同一来源上报新 Key 时，旧 Key 立即作废。请确认来源名正确。</p>
+    </div>
+  </form>`;
+
+  openModal({
+    title: '添加 API Key',
+    body,
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: '保存 Key',
+        variant: 'primary',
+        onClick: async () => {
+          const form = $('#add-key-form');
+          const models = form.model.value
+            .split(',')
+            .map((value) => value.trim())
+            .filter(Boolean)
+            .filter((value, index, list) => list.indexOf(value) === index);
+          const payload = {
+            key: form.key.value,
+            source: form.source.value,
+            model: models.length === 1 ? models[0] : models,
+          };
+          const error = $('#add-key-error');
+          error.hidden = true;
+          try {
+            const outcome = await adminApi('/keys', { method: 'POST', body: payload });
+            let message = 'Key 已保存。';
+            if (outcome.replaced) message = `Key 已保存，旧 Key #${outcome.replaced.id} 已作废。`;
+            else if (outcome.refreshed)
+              message = outcome.models_changed
+                ? 'Key 已存在，模型列表已更新，上报时间已刷新。'
+                : 'Key 已存在，上报时间已刷新。';
+            toast(message, outcome.replaced || outcome.models_changed ? 'warning' : 'success');
+            if (state.view === 'keys') await loadKeys(state.viewSeq);
+            loadStatsQuietly();
+            return true;
+          } catch (err) {
+            error.textContent = err.message;
+            error.hidden = false;
+            const field = err.field;
+            if (field && form[field]) form[field].focus();
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
+/* ---------- Rules ---------- */
+
+async function loadRules(seq = state.viewSeq) {
+  setTablePlaceholder('#rules-tbody', 6);
+  const [rules, approvals] = await Promise.all([adminApi('/rules'), loadApprovalsQuietly()]);
+  if (seq !== state.viewSeq || state.view !== 'rules') return;
+  state.rules = rules.items;
+  state.approvedChannelIds = new Set(approvals.approved || []);
+  state.unapprovedChannelIds = approvals.unapproved || [];
+  renderRules();
+  loadChannelsQuietly().then((channels) => {
+    if (seq !== state.viewSeq || state.view !== 'rules') return;
+    state.channels = channels;
+    renderRules();
+  });
+}
+
+async function loadApprovalsQuietly() {
+  try {
+    const data = await adminApi('/channels/approvals');
+    return {
+      approved: (data.items || []).map((item) => item.channel_id),
+      unapproved: data.unapproved_channel_ids || [],
+    };
+  } catch {
+    return { approved: [], unapproved: [] };
+  }
+}
+
+async function loadChannelsQuietly() {
+  try {
+    const data = await adminApi('/newapi/channels');
+    state.channelsLoaded = true;
+    return data.items || [];
+  } catch {
+    state.channelsLoaded = false;
+    return [];
+  }
+}
+
+function renderRules() {
+  const body = $('#rules-tbody');
+  const empty = $('#rules-empty');
+  const scrolling = body.closest('.table-scroll');
+  const rules = state.rules;
+  const enabled = rules.filter((rule) => rule.enabled).length;
+  $('#rules-count-label').textContent = `共 ${formatNumber(rules.length)} 条规则，${formatNumber(enabled)} 条启用。`;
+
+  if (!rules.length) {
+    body.innerHTML = '';
+    scrolling.hidden = true;
+    empty.hidden = false;
+    return;
+  }
+  scrolling.hidden = false;
+  empty.hidden = true;
+
+  body.innerHTML = rules
+    .map((rule) => {
+      const approved = state.approvedChannelIds.has(rule.channel_id);
+      const confirmAction =
+        rule.enabled && !approved
+          ? `<button type="button" class="btn btn-sm btn-secondary" data-action="confirm-channel" data-id="${rule.id}" title="预览并确认渠道">确认渠道</button>`
+          : '';
+      return `<tr>
+        <td>${ruleChip(rule.source)}</td>
+        <td>${ruleChip(rule.model)}</td>
+        <td><span class="nowrap">${channelLabel(rule.channel_id)}</span></td>
+        <td>
+          <button type="button" class="switch ${rule.enabled ? 'is-on' : ''}" role="switch" aria-checked="${rule.enabled}" data-action="toggle" data-id="${rule.id}" aria-label="${rule.enabled ? '停用规则' : '启用规则'}">
+            <span class="switch-thumb" aria-hidden="true"></span>
+          </button>
+        </td>
+        <td class="nowrap">${esc(formatDateTime(rule.updated_at_ms))}</td>
+        <td class="cell-actions">
+          <span class="row-actions">
+            ${confirmAction}
+            <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="edit" data-id="${rule.id}" aria-label="编辑规则" title="编辑规则">
+              <svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg>
+            </button>
+            <button type="button" class="btn btn-icon btn-ghost btn-sm btn-danger-ghost" data-action="delete" data-id="${rule.id}" aria-label="删除规则" title="删除规则">
+              <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+            </button>
+          </span>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+function ruleChip(value) {
+  return value === '*'
+    ? '<span class="badge badge-info">任意 *</span>'
+    : `<span class="mono">${esc(value)}</span>`;
+}
+
+function channelLabel(channelId) {
+  const channel = state.channels.find((item) => item.id === channelId);
+  const name = channel ? channel.name : '';
+  const approved = state.approvedChannelIds.has(channelId);
+  return `<span class="row-primary"><strong>#${channelId}${name ? ` · ${esc(name)}` : ''}</strong><small><span class="badge ${approved ? 'badge-success' : 'badge-warning'}" title="确认按渠道记录，不按规则记录">${approved ? '已确认' : '未确认'}</span></small></span>`;
+}
+
+function handleRulesTableClick(event) {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const id = Number(button.dataset.id);
+  const rule = state.rules.find((item) => item.id === id);
+  if (!rule) return;
+  const action = button.dataset.action;
+
+  if (action === 'confirm-channel') {
+    confirmChannelFlow(rule.channel_id);
+    return;
+  }
+  if (action === 'edit') {
+    openRuleModal(rule);
+    return;
+  }
+  if (action === 'delete') {
+    confirmAction({
+      title: '删除这条规则？',
+      message: `删除后，匹配 <strong>${esc(rule.source)}</strong> / <strong>${esc(rule.model)}</strong> 的 Key 不再进入渠道 <strong>#${rule.channel_id}</strong>。远端已有 Key 不会自动清除。`,
+      confirmLabel: '删除规则',
+      danger: true,
+    }).then(async (confirmed) => {
+      if (!confirmed) return;
+      try {
+        await adminApi(`/rules/${id}`, { method: 'DELETE' });
+        toast('规则已删除。');
+        await loadRules(state.viewSeq);
+        loadStatsQuietly();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+    return;
+  }
+  if (action === 'toggle') {
+    const next = !rule.enabled;
+    button.disabled = true;
+    adminApi(`/rules/${id}`, {
+      method: 'PUT',
+      body: {
+        source: rule.source,
+        model: rule.model,
+        channel_id: rule.channel_id,
+        enabled: next,
+      },
+    })
+      .then(async () => {
+        toast(next ? '规则已启用。' : '规则已停用。');
+        await loadRules(state.viewSeq);
+        loadStatsQuietly();
+      })
+      .catch((err) => {
+        button.disabled = false;
+        toast(err.message, 'error');
+      });
+  }
+}
+
+function openRuleModal(rule = null) {
+  const editing = Boolean(rule);
+  const channelOptions = state.channels
+    .map(
+      (channel) =>
+        `<option value="${channel.id}" ${rule && rule.channel_id === channel.id ? 'selected' : ''}>#${channel.id} · ${esc(channel.name)}</option>`,
+    )
+    .join('');
+  const channelNotice = state.channelsLoaded
+    ? ''
+    : '<p class="field-hint">无法从 NewAPI 读取渠道列表。请手动输入渠道 ID。</p>';
+
+  const body = `<form id="rule-form" class="modal-form" novalidate>
+    ${editing ? `<input type="hidden" id="rule-id" value="${rule.id}">` : ''}
+    <div class="form-row">
+      <div class="field">
+        <label for="rule-source">来源 <span class="required">*</span></label>
+        <input id="rule-source" name="source" autocomplete="off" value="${escAttr(rule ? rule.source : '*')}" placeholder="例如 github-repo 或 gpt*" required>
+        <p class="field-hint"><code>*</code> 匹配任意字符。可与文本组合，例如 <code>repo-*</code>。</p>
+      </div>
+      <div class="field">
+        <label for="rule-model">模型 <span class="required">*</span></label>
+        <input id="rule-model" name="model" autocomplete="off" value="${escAttr(rule ? rule.model : '*')}" placeholder="例如 gpt-4o 或 gpt*" required>
+        <p class="field-hint"><code>*</code> 可与文本组合，例如 <code>gpt*</code>。Key 有多个模型时，任意一个匹配即可。</p>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field">
+        <label for="rule-channel-select">从 NewAPI 选择渠道</label>
+        <select id="rule-channel-select" ${state.channels.length ? '' : 'disabled'}>
+          <option value="">手动输入渠道 ID</option>
+          ${channelOptions}
+        </select>
+        ${channelNotice}
+      </div>
+      <div class="field">
+        <label for="rule-channel">渠道 ID <span class="required">*</span></label>
+        <input id="rule-channel" name="channel_id" type="number" min="1" step="1" inputmode="numeric" value="${rule ? rule.channel_id : ''}" placeholder="例如 2" required>
+      </div>
+    </div>
+    <label class="check-row">
+      <input type="checkbox" id="rule-enabled" ${!rule || rule.enabled ? 'checked' : ''}>
+      <span><strong>启用这条规则</strong><small>停用的规则不参与推送。</small></span>
+    </label>
+    <p id="rule-error" class="form-error" role="alert" hidden></p>
+    <div class="notice notice-warning">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <p>推送使用 <code>key_mode=replace</code>。首次推送会整体覆盖渠道的 Key 列表。渠道“未确认”是渠道级状态，与规则无关；请在推送预览中确认一次。</p>
+    </div>
+  </form>`;
+
+  openModal({
+    title: editing ? '编辑推送规则' : '新增推送规则',
+    body,
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: editing ? '保存修改' : '创建规则',
+        variant: 'primary',
+        onClick: async () => {
+          const form = $('#rule-form');
+          const payload = {
+            source: form.source.value,
+            model: form.model.value,
+            channel_id: Number(form.channel_id.value),
+            enabled: $('#rule-enabled').checked,
+          };
+          const error = $('#rule-error');
+          error.hidden = true;
+          try {
+            if (editing) {
+              await adminApi(`/rules/${rule.id}`, { method: 'PUT', body: payload });
+              toast('规则已更新。');
+            } else {
+              await adminApi('/rules', { method: 'POST', body: payload });
+              const unapproved = (state.unapprovedChannelIds || []).includes(payload.channel_id);
+              toast(
+                unapproved
+                  ? '规则已创建。该渠道尚未确认，请在推送预览中确认。'
+                  : '规则已创建。',
+                unapproved ? 'warning' : 'success',
+              );
+            }
+            await loadRules(state.viewSeq);
+            loadStatsQuietly();
+            return true;
+          } catch (err) {
+            error.textContent = err.message;
+            error.hidden = false;
+            const field = err.field;
+            if (field === 'channel_id') form.channel_id.focus();
+            else if (field && form[field]) form[field].focus();
+            return false;
+          }
+        },
+      },
+    ],
+  });
+
+  const select = $('#rule-channel-select');
+  if (select) {
+    select.addEventListener('change', () => {
+      if (select.value) $('#rule-channel').value = select.value;
+    });
+  }
+  if (!editing) {
+    window.setTimeout(() => $('#rule-source').focus(), 40);
+  }
+}
+
+/* ---------- Schedules ---------- */
+
+async function loadSchedules(seq = state.viewSeq) {
+  $('#schedules-list').innerHTML =
+    '<div class="schedule-item"><div class="schedule-main"><span class="schedule-next">加载中…</span></div></div>';
+  const data = await adminApi('/schedules');
+  if (seq !== state.viewSeq || state.view !== 'schedules') return;
+  state.schedules = data.items.map((item) => item.expression);
+  renderSchedules(data.items, data.timezone);
+  setSchedulesDirty(false);
+}
+
+function renderSchedules(items, timezone) {
+  $('#schedules-tz').textContent = timezone || '本地时区';
+  const list = $('#schedules-list');
+  if (!items.length) {
+    list.innerHTML = '<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><h3>没有推送时间</h3><p>定时推送已关闭。可以添加时间，或使用手动推送。</p></div>';
+    return;
+  }
+  list.innerHTML = items
+    .map((item, index) => {
+      const invalid = item.error ? ' is-invalid' : '';
+      const nextText = item.error
+        ? `无效：${esc(item.error)}`
+        : item.next_run_ms
+          ? `下次：${esc(formatDateTime(item.next_run_ms))}（${esc(relativeTime(item.next_run_ms))}）`
+          : '尚未计算下一次执行';
+      return `<div class="schedule-item${invalid}" data-index="${index}">
+        <div class="schedule-main">
+          <label class="sr-only" for="schedule-input-${index}">推送时间 ${index + 1}</label>
+          <input id="schedule-input-${index}" class="schedule-input" value="${escAttr(item.expression)}" spellcheck="false" autocomplete="off" data-index="${index}" placeholder="00:00:00 或 cron">
+          <span class="schedule-next ${item.error ? 'is-error' : ''}">${nextText}</span>
+        </div>
+        <button type="button" class="btn btn-icon btn-ghost btn-danger-ghost" data-remove-schedule="${index}" aria-label="删除这个推送时间" title="删除">
+          <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+        </button>
+      </div>`;
+    })
+    .join('');
+}
+
+function readAllScheduleInputs() {
+  return $$('.schedule-input').map((input) => input.value.trim());
+}
+
+function readScheduleInputs() {
+  return readAllScheduleInputs().filter(Boolean);
+}
+
+function onScheduleInput() {
+  state.schedulesDirty = true;
+  setSchedulesDirty(true);
+}
+
+function addSchedule(value = '') {
+  const list = $('#schedules-list');
+  if (list.querySelector('.empty-state')) {
+    list.innerHTML = '';
+  }
+  const current = readAllScheduleInputs();
+  current.push(value);
+  state.schedules = current.filter(Boolean);
+  renderSchedules(
+    current.map((expression) => ({
+      expression,
+      error: null,
+      next_run_ms: null,
+    })),
+    $('#schedules-tz').textContent,
+  );
+  state.schedulesDirty = true;
+  setSchedulesDirty(true);
+  const inputs = $$('.schedule-input');
+  const target = inputs[inputs.length - 1];
+  if (target) target.focus();
+}
+
+function setSchedulesDirty(dirty) {
+  state.schedulesDirty = dirty;
+  $('#schedules-dirty').hidden = !dirty;
+}
+
+async function saveSchedules() {
+  const button = $('#schedules-save');
+  const schedules = readScheduleInputs();
+  if (schedules.length === 0) {
+    const confirmed = await confirmAction({
+      title: '关闭定时推送？',
+      message: '保存空列表后，服务只会在手动推送时写入 NewAPI。',
+      confirmLabel: '保存并关闭',
+      danger: true,
+    });
+    if (!confirmed) return;
+  }
+  setBusy(button, true);
+  try {
+    const data = await adminApi('/schedules', { method: 'PUT', body: { schedules } });
+    state.schedules = data.items.map((item) => item.expression);
+    renderSchedules(data.items, data.timezone);
+    setSchedulesDirty(false);
+    toast('调度已保存，1 秒内生效。');
+    loadStatsQuietly();
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+/* ---------- Runs ---------- */
+
+async function loadRuns(seq = state.viewSeq) {
+  setTablePlaceholder('#runs-tbody', 7);
+  const data = await adminApi(`/runs?limit=${state.runs.limit}&offset=${state.runs.offset}`);
+  if (seq !== state.viewSeq || state.view !== 'runs') return;
+  state.runs.items = data.items;
+  state.runs.total = data.total;
+  renderRuns();
+}
+
+function renderRuns() {
+  const { items, total, limit, offset } = state.runs;
+  const body = $('#runs-tbody');
+  const empty = $('#runs-empty');
+  const scrolling = body.closest('.table-scroll');
+  $('#runs-count-label').textContent = `共 ${formatNumber(total)} 次推送。`;
+  $('#runs-total').textContent = `共 ${formatNumber(total)} 条`;
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.floor(offset / limit) + 1;
+  $('#runs-page-label').textContent = `第 ${page} / ${pages} 页`;
+  $('#runs-prev').disabled = offset <= 0;
+  $('#runs-next').disabled = offset + limit >= total;
+
+  if (!items.length) {
+    body.innerHTML = '';
+    scrolling.hidden = true;
+    empty.hidden = false;
+    return;
+  }
+  scrolling.hidden = false;
+  empty.hidden = true;
+
+  body.innerHTML = items
+    .map(
+      (run) => `<tr>
+        <td class="nowrap">${esc(formatDateTime(run.started_at_ms))}</td>
+        <td>${triggerBadge(run.trigger)}${run.schedule ? `<small class="run-schedule">${esc(run.schedule)}</small>` : ''}</td>
+        <td>${runStatusBadge(run.status)}</td>
+        <td class="nowrap">${formatNumber(run.channels_ok)} 成功 / ${formatNumber(run.channels_failed)} 失败 / ${formatNumber(run.channels_total)} 总</td>
+        <td class="nowrap">${formatNumber(run.keys_pushed)}</td>
+        <td class="nowrap">${esc(formatDuration(run.started_at_ms, run.finished_at_ms))}</td>
+        <td class="cell-actions">
+          <button type="button" class="btn btn-sm btn-secondary" data-run-id="${run.id}">详情</button>
+        </td>
+      </tr>`,
+    )
+    .join('');
+}
+
+function handleRunsTableClick(event) {
+  const button = event.target.closest('button[data-run-id]');
+  if (!button) return;
+  openRunDetail(Number(button.dataset.runId));
+}
+
+async function openRunDetail(runId) {
+  const seq = ++state.runDetailSeq;
+  openModal({
+    title: `推送任务 #${runId}`,
+    body: '<div class="modal-loading"><span class="spinner"></span><span>加载详情…</span></div>',
+    actions: [{ label: '关闭', variant: 'secondary' }],
+  });
+  try {
+    const data = await adminApi(`/runs/${runId}`);
+    if (seq !== state.runDetailSeq) return;
+    const run = data.run;
+    const attempts = data.attempts || [];
+    const body = `<div class="run-summary">
+        <div><dt>状态</dt><dd>${runStatusBadge(run.status)}</dd></div>
+        <div><dt>渠道</dt><dd>${formatNumber(run.channels_ok)} 成功 / ${formatNumber(run.channels_failed)} 失败</dd></div>
+        <div><dt>Key 推送次数</dt><dd>${formatNumber(run.keys_pushed)}</dd></div>
+      </div>
+      <dl class="mini-list">
+        <div><dt>触发</dt><dd>${triggerBadge(run.trigger)} ${run.schedule ? `<span class="mono">${esc(run.schedule)}</span>` : ''}</dd></div>
+        <div><dt>开始</dt><dd>${esc(formatDateTime(run.started_at_ms))}</dd></div>
+        <div><dt>结束</dt><dd>${run.finished_at_ms ? esc(formatDateTime(run.finished_at_ms)) : '—'}</dd></div>
+        <div><dt>耗时</dt><dd>${esc(formatDuration(run.started_at_ms, run.finished_at_ms))}</dd></div>
+        ${run.error ? `<div><dt>错误</dt><dd class="modal-danger-text">${esc(run.error)}</dd></div>` : ''}
+      </dl>
+      <h3 class="section-title">渠道结果</h3>
+      ${
+        attempts.length
+          ? `<div class="attempt-list">${attempts
+              .map(
+                (attempt) => `<div class="attempt">
+                  <div class="attempt-head">
+                    <strong>渠道 #${attempt.channel_id}</strong>
+                    ${attempt.success ? '<span class="badge badge-success">成功</span>' : '<span class="badge badge-danger">失败</span>'}
+                  </div>
+                  <div class="attempt-meta">${formatNumber(attempt.key_count)} 个 Key · 尝试 ${attempt.attempts} 次 · ${esc(formatMillis(attempt.duration_ms))}${attempt.http_status ? ` · HTTP ${attempt.http_status}` : ''}</div>
+                  ${attempt.error ? `<div class="attempt-error">${esc(attempt.error)}</div>` : ''}
+                  ${attempt.response ? `<pre class="attempt-response">${esc(attempt.response)}</pre>` : ''}
+                </div>`,
+              )
+              .join('')}</div>`
+          : '<p class="muted">这次任务没有渠道请求。可能没有匹配的 Key，或推送正在进行。</p>'
+      }`;
+    $('#modal-body').innerHTML = body;
+  } catch (err) {
+    $('#modal-body').innerHTML = `<p class="form-error">${esc(err.message)}</p>`;
+  }
+}
+
+/* ---------- Settings ---------- */
+
+async function loadSettings(seq = state.viewSeq) {
+  const [stats, settings] = await Promise.all([adminApi('/stats'), adminApi('/settings')]);
+  if (seq !== state.viewSeq || state.view !== 'settings') return;
+  state.stats = stats;
+  state.settings = settings;
+  renderSettings(stats, settings);
+}
+
+function renderSettings(stats, settings = state.settings) {
+  if (!settings) return;
+  $('#newapi-host').value = settings.newapi_host || '';
+  $('#newapi-token').value = '';
+  $('#newapi-token').placeholder = settings.newapi_token_set
+    ? '已保存，留空保持不变'
+    : '粘贴 NewAPI 令牌';
+  $('#newapi-token-state').textContent = settings.newapi_token_set
+    ? '已保存 NewAPI 令牌。留空保存不会修改。'
+    : '未保存 NewAPI 令牌。';
+  $('#newapi-clear-token').checked = false;
+  $('#newapi-clear-token').disabled = !settings.newapi_token_set;
+  $('#newapi-token').disabled = false;
+  const newapiState = $('#setting-newapi-state');
+  newapiState.textContent = settings.newapi_configured ? '已配置' : '未配置';
+  newapiState.className = `pill ${settings.newapi_configured ? 'pill-success' : 'pill-warning'}`;
+
+  $('#setting-bind').textContent = stats.bind_addr || '—';
+  $('#setting-db').textContent = stats.database_path || '—';
+  $('#setting-timezone').textContent = stats.timezone || 'system local';
+  $('#setting-version').textContent = `v${stats.version}`;
+  $('#setting-uptime').textContent = formatUptime(stats.uptime_secs);
+
+  const ingestInput = $('#setting-ingest-token');
+  ingestInput.value = settings.ingest_token || '';
+  ingestInput.type = state.ingestRevealed ? 'text' : 'pass' + 'word';
+  updateIngestRevealButton();
+  renderApprovals(stats);
+  updateIngestSnippet();
+  renderStats();
+}
+
+function updateIngestRevealButton() {
+  const button = $('#ingest-token-reveal');
+  if (!button) return;
+  button.setAttribute('aria-pressed', String(state.ingestRevealed));
+  button.setAttribute('aria-label', state.ingestRevealed ? '隐藏上报令牌' : '显示上报令牌');
+  const use = button.querySelector('use');
+  if (use) use.setAttribute('href', state.ingestRevealed ? '#i-eye-off' : '#i-eye');
+}
+
+async function saveNewapiSettings() {
+  const host = $('#newapi-host').value;
+  const token = $('#newapi-token').value;
+  const clearToken = $('#newapi-clear-token').checked;
+  const body = { newapi_host: host, clear_newapi_token: clearToken };
+  if (!clearToken && token.trim()) body.newapi_token = token.trim();
+  try {
+    state.settings = await adminApi('/settings', { method: 'PUT', body });
+    toast(clearToken ? 'NewAPI 令牌已清除。' : 'NewAPI 连接设置已保存。');
+    await loadSettings(state.viewSeq);
+    loadStatsQuietly();
+  } catch (err) {
+    toast(err.message, 'error');
+    if (err.field === 'newapi_host') $('#newapi-host').focus();
+    else if (err.field === 'newapi_token') $('#newapi-token').focus();
+  }
+}
+
+function toggleNewapiToken() {
+  const input = $('#newapi-token');
+  const button = $('#newapi-token-toggle');
+  const showing = input.type === 'text';
+  input.type = showing ? 'pass' + 'word' : 'text';
+  button.setAttribute('aria-pressed', String(!showing));
+  button.setAttribute('aria-label', showing ? '显示令牌' : '隐藏令牌');
+  button.querySelector('use').setAttribute('href', showing ? '#i-eye' : '#i-eye-off');
+}
+
+async function rotateIngestToken() {
+  const confirmed = await confirmAction({
+    title: '轮换上报令牌？',
+    message: '旧令牌会立即失效。所有上报客户端必须改用新令牌。',
+    confirmLabel: '轮换令牌',
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    const result = await adminApi('/ingest-token/rotate', { method: 'POST' });
+    if (state.settings) state.settings.ingest_token = result.ingest_token;
+    state.ingestRevealed = true;
+    $('#setting-ingest-token').value = result.ingest_token;
+    $('#setting-ingest-token').type = 'text';
+    updateIngestRevealButton();
+    toast('上报令牌已轮换。旧令牌已失效。', 'warning');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function saveAdminToken() {
+  const input = $('#admin-new-token');
+  const confirm = $('#admin-confirm-token');
+  const error = $('#admin-token-error');
+  const token = input.value.trim();
+  error.hidden = true;
+  if (token.length < 32) {
+    error.textContent = '管理员令牌至少需要 32 个字符。';
+    error.hidden = false;
+    input.focus();
+    return;
+  }
+  if (token !== confirm.value.trim()) {
+    error.textContent = '两次输入不一致。';
+    error.hidden = false;
+    confirm.focus();
+    return;
+  }
+  try {
+    const result = await adminApi('/admin-token', { method: 'POST', body: { new_token: token } });
+    state.token = token;
+    localStorage.setItem(TOKEN_KEY, token);
+    input.value = '';
+    confirm.value = '';
+    if (result.credentials_file_errors && result.credentials_file_errors.length) {
+      toast('管理员令牌已修改，但初始凭据文件未删除。请手动删除。', 'warning');
+    } else {
+      toast('管理员令牌已修改。旧令牌已失效。');
+    }
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+    input.focus();
+  }
+}
+
+function renderApprovals(stats) {
+  state.approvedChannelIds = new Set(stats.approved_channel_ids || []);
+  state.unapprovedChannelIds = stats.unapproved_channel_ids || [];
+  const list = $('#settings-approved-list');
+  const empty = $('#settings-approvals-empty');
+  const approved = [...state.approvedChannelIds].sort((a, b) => a - b);
+  const unapproved = [...state.unapprovedChannelIds].sort((a, b) => a - b);
+  if (!approved.length && !unapproved.length) {
+    list.innerHTML = '';
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
+  list.innerHTML = [
+    ...approved.map(
+      (id) => `<div class="approval-item">
+        <span><strong>渠道 #${id}</strong><small>已允许整体覆盖</small></span>
+        <button type="button" class="btn btn-sm btn-danger-ghost" data-revoke-approval="${id}">撤销确认</button>
+      </div>`,
+    ),
+    ...unapproved.map(
+      (id) => `<div class="approval-item">
+        <span><strong>渠道 #${id}</strong><small>未确认，自动推送会跳过</small></span>
+        <span class="badge badge-warning">未确认</span>
+      </div>`,
+    ),
+  ].join('');
+}
+
+/* ---------- Push preview and trigger ---------- */
+
+async function confirmChannelFlow(channelId) {
+  let preview;
+  try {
+    preview = await adminApi('/push/preview');
+  } catch (err) {
+    toast(err.message, 'error');
+    return;
+  }
+  const channel = (preview.channels || []).find((item) => item.channel_id === channelId);
+  if (!channel) {
+    openModal({
+      title: `无法确认渠道 #${channelId}`,
+      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><h3>没有可推送的 Key</h3><p>已有规则指向这个渠道，但没有有效 Key 匹配。请先上报 Key，再回来确认。</p></div>`,
+      actions: [{ label: '关闭', variant: 'secondary' }],
+    });
+    return;
+  }
+  const channelInfo = state.channels.find((item) => item.id === channelId);
+  const keys = channel.keys || [];
+  const visible = keys.slice(0, 5);
+  const more = keys.length - visible.length;
+  const body = `<div class="notice notice-warning">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <p><strong>确认渠道 #${channelId}。</strong>确认后，这个渠道可以接收 <code>key_mode=replace</code> 推送。本次操作只记录确认，不会立即写入 NewAPI。</p>
+    </div>
+    <div class="preview-channel">
+      <div class="preview-channel-head">
+        <strong>渠道 #${channelId}${channelInfo ? ` · ${esc(channelInfo.name)}` : ''}</strong>
+        <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
+      </div>
+      <ul class="preview-keys">
+        ${visible
+          .map(
+            (key) =>
+              `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
+          )
+          .join('')}
+        ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
+      </ul>
+    </div>
+    <p class="modal-help">确认后，请在需要时点击“立即推送”。定时推送会包含这个渠道。</p>`;
+  openModal({
+    title: `确认渠道 #${channelId}`,
+    body,
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: '确认渠道',
+        variant: 'primary',
+        onClick: async () => {
+          try {
+            await adminApi(`/channels/${channelId}/approval`, { method: 'PUT' });
+            await loadStatsQuietly();
+            if (state.view === 'rules') await loadRules(state.viewSeq);
+            if (state.view === 'settings') await loadSettings(state.viewSeq);
+            toast(`渠道 #${channelId} 已确认。推送时将包含这个渠道。`);
+            return true;
+          } catch (err) {
+            toast(err.message, 'error');
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
+async function startPushFlow() {
+  let preview;
+  try {
+    preview = await adminApi('/push/preview');
+  } catch (err) {
+    toast(err.message, 'error');
+    return;
+  }
+  const channels = preview.channels || [];
+  const totalAssignments = channels.reduce((sum, channel) => sum + channel.keys.length, 0);
+  if (!channels.length || totalAssignments === 0) {
+    openModal({
+      title: '没有可推送的 Key',
+      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><h3>本次推送为空</h3><p>没有有效 Key 匹配已启用的规则。服务不会向任何渠道发送空列表。</p><p>确认渠道需要至少一个匹配的 Key。请先上报 Key，再通过预览确认。</p></div>
+        <dl class="mini-list">
+          <div><dt>有效 Key</dt><dd>${formatNumber(preview.total_active_keys)}</dd></div>
+          <div><dt>未匹配</dt><dd>${formatNumber((preview.unmatched || []).length)}</dd></div>
+        </dl>`,
+      actions: [{ label: '关闭', variant: 'secondary' }],
+    });
+    return;
+  }
+
+  const channelHtml = channels
+    .map((channel) => {
+      const keys = channel.keys || [];
+      const visible = keys.slice(0, 5);
+      const more = keys.length - visible.length;
+      return `<div class="preview-channel">
+        <div class="preview-channel-head">
+          <strong>渠道 #${channel.channel_id}</strong>
+          <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
+        </div>
+        <ul class="preview-keys">
+          ${visible
+            .map(
+              (key) =>
+                `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
+            )
+            .join('')}
+          ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
+        </ul>
+      </div>`;
+    })
+    .join('');
+
+  const body = `<div class="notice notice-warning">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <p><strong>确认推送范围。</strong>服务将用 <code>key_mode=replace</code> 整体覆盖下列渠道的 Key 列表。未被本服务管理的 Key 会丢失。</p>
+    </div>
+    <div class="preview-summary">
+      <span>有效 Key：<strong>${formatNumber(preview.total_active_keys)}</strong></span>
+      <span>渠道：<strong>${formatNumber(channels.length)}</strong></span>
+      <span>Key 推送次数：<strong>${formatNumber(totalAssignments)}</strong></span>
+      <span>未匹配：<strong>${formatNumber((preview.unmatched || []).length)}</strong></span>
+    </div>
+    <div class="preview-list">${channelHtml}</div>`;
+
+  openModal({
+    title: '推送预览',
+    body,
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: '确认推送',
+        variant: 'primary',
+        onClick: async () => {
+          try {
+            const result = await adminApi('/push', {
+              method: 'POST',
+              body: { confirm_channels: channels.map((channel) => channel.channel_id) },
+            });
+            const run = result.run;
+            const type =
+              run.status === 'failed' ? 'error' : run.status === 'partial' ? 'warning' : 'success';
+            toast(
+              `推送完成：${run.channels_ok} 个渠道成功，${run.channels_failed} 个失败。`,
+              type,
+            );
+            loadStatsQuietly();
+            if (state.view === 'runs') await loadRuns(state.viewSeq);
+            if (state.view === 'overview') await loadOverview(state.viewSeq);
+            if (state.view === 'rules') await loadRules(state.viewSeq);
+            if (state.view === 'settings') await loadSettings(state.viewSeq);
+            if (run.channels_failed > 0 || run.status === 'failed') {
+              window.setTimeout(() => openRunDetail(run.id), 250);
+            }
+            return true;
+          } catch (err) {
+            toast(err.message, 'error');
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
+/* ---------- Modal, confirm, toast ---------- */
+
+function openModal({ title, body, actions = [], onClose = null }) {
+  const dialog = $('#modal');
+  state.modalOnClose = onClose;
+  if (!dialog.open) {
+    state.modalReturnFocus = document.activeElement;
+  }
+  $('#modal-title').textContent = title;
+  $('#modal-body').innerHTML = body;
+  const footer = $('#modal-actions');
+  footer.innerHTML = '';
+
+  const list = actions.length ? actions : [{ label: '关闭', variant: 'secondary' }];
+  list.forEach((action) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `btn ${action.variant || 'secondary'}`;
+    button.textContent = action.label;
+    button.addEventListener('click', async () => {
+      if (action.onClick) {
+        setBusy(button, true);
+        try {
+          const result = await action.onClick();
+          if (result === false) return;
+        } catch (err) {
+          toast(err.message || '操作失败。', 'error');
+          return;
+        } finally {
+          setBusy(button, false);
+        }
+      }
+      closeModal();
+    });
+    footer.append(button);
+  });
+
+  if (!dialog.open) dialog.showModal();
+  window.setTimeout(() => {
+    const focusable =
+      $('#modal-body').querySelector(
+        'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])',
+      ) || dialog.querySelector('[data-modal-close]');
+    if (focusable) focusable.focus();
+  }, 30);
+}
+
+function closeModal() {
+  const dialog = $('#modal');
+  if (dialog.open) dialog.close();
+}
+
+function onModalClosed() {
+  const resolve = state.modalOnClose;
+  state.modalOnClose = null;
+  if (resolve) resolve();
+  const target = state.modalReturnFocus;
+  state.modalReturnFocus = null;
+  if (target && typeof target.focus === 'function') {
+    window.setTimeout(() => target.focus(), 0);
+  }
+}
+
+function confirmAction({ title, message, confirmLabel = '确认', danger = false }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    openModal({
+      title,
+      body: `<div class="confirm-copy"><p>${message}</p><p class="modal-help">此操作立即生效。</p></div>`,
+      actions: [
+        { label: '取消', variant: 'ghost', onClick: () => finish(false) },
+        {
+          label: confirmLabel,
+          variant: danger ? 'danger' : 'primary',
+          onClick: () => finish(true),
+        },
+      ],
+      onClose: () => finish(false),
+    });
+  });
+}
+
+function toast(message, type = 'success', timeout = 4200) {
+  const container = $('#toasts');
+  const node = document.createElement('div');
+  node.className = `toast${type === 'error' ? ' is-error' : type === 'warning' ? ' is-warning' : ''}`;
+  node.setAttribute('role', type === 'error' ? 'alert' : 'status');
+
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute(
+    'href',
+    type === 'error' ? '#i-alert' : type === 'warning' ? '#i-alert' : '#i-check',
+  );
+  svg.append(use);
+  const span = document.createElement('span');
+  span.textContent = message;
+  node.append(svg, span);
+  container.append(node);
+
+  window.setTimeout(() => {
+    node.classList.add('is-leaving');
+    window.setTimeout(() => node.remove(), 200);
+  }, timeout);
+}
+
+/* ---------- Helpers ---------- */
+
+function setBusy(button, busy) {
+  if (!button) return;
+  button.classList.toggle('is-busy', busy);
+  button.disabled = busy;
+}
+
+function setTablePlaceholder(selector, columns) {
+  const body = $(selector);
+  if (!body) return;
+  const scroll = body.closest('.table-scroll');
+  if (scroll) scroll.hidden = false;
+  body.innerHTML = `<tr><td colspan="${columns}" class="table-placeholder"><span class="spinner"></span> 加载中…</td></tr>`;
+}
+
+async function loadStatsQuietly() {
+  try {
+    state.stats = await adminApi('/stats');
+    renderStats();
+    renderBanner();
+    updateIngestSnippet();
+  } catch {
+    /* A toast would duplicate the primary error. */
+  }
+}
+
+async function copyText(text, successMessage) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const helper = document.createElement('textarea');
+      helper.className = 'clipboard-helper';
+      helper.value = text;
+      helper.setAttribute('readonly', '');
+      document.body.append(helper);
+      helper.select();
+      document.execCommand('copy');
+      helper.remove();
+    }
+    toast(successMessage || '已复制。');
+  } catch {
+    toast('复制失败。请手动选择文本。', 'error');
+  }
+}
+
+function maskKey(value) {
+  if (!value) return '';
+  if (value.length <= 10) return `${value.slice(0, 2)}…`;
+  return `${value.slice(0, 6)}…${value.slice(-4)}`;
+}
+
+function formatNumber(value) {
+  return new Intl.NumberFormat('zh-CN').format(Number(value) || 0);
+}
+
+function formatDateTime(ms) {
+  if (!ms) return '—';
+  return new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+function relativeTime(ms) {
+  if (!ms) return '—';
+  const diff = ms - Date.now();
+  const abs = Math.abs(diff);
+  const units = [
+    [86400000, '天'],
+    [3600000, '小时'],
+    [60000, '分钟'],
+    [1000, '秒'],
+  ];
+  for (const [size, label] of units) {
+    if (abs >= size) {
+      const value = Math.round(abs / size);
+      return diff >= 0 ? `${value} ${label}后` : `${value} ${label}前`;
+    }
+  }
+  return '即将';
+}
+
+function formatDuration(startMs, endMs) {
+  if (!startMs) return '—';
+  return formatMillis(Math.max(0, (endMs || Date.now()) - startMs));
+}
+
+function formatMillis(ms) {
+  const value = Math.max(0, Number(ms) || 0);
+  if (value < 1000) return `${value} ms`;
+  if (value < 60000) return `${(value / 1000).toFixed(1)} s`;
+  const minutes = Math.floor(value / 60000);
+  const seconds = Math.round((value % 60000) / 1000);
+  return `${minutes} 分 ${seconds} 秒`;
+}
+
+function formatUptime(seconds) {
+  let remaining = Math.max(0, Number(seconds) || 0);
+  const days = Math.floor(remaining / 86400);
+  remaining %= 86400;
+  const hours = Math.floor(remaining / 3600);
+  remaining %= 3600;
+  const minutes = Math.floor(remaining / 60);
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${minutes} 分`;
+  return `${minutes} 分`;
+}
+
+function runStatusBadge(status) {
+  const map = {
+    running: ['进行中', 'badge-info badge-running'],
+    success: ['成功', 'badge-success'],
+    partial: ['部分完成', 'badge-warning'],
+    failed: ['失败', 'badge-danger'],
+    skipped: ['已跳过', 'badge-neutral'],
+  };
+  const [label, cls] = map[status] || [status || '未知', 'badge-neutral'];
+  const dot = status === 'running' ? '<span class="status-dot" aria-hidden="true"></span>' : '';
+  return `<span class="badge ${cls}">${dot}${esc(label)}</span>`;
+}
+
+function keyStatusBadge(status) {
+  return status === 'active'
+    ? '<span class="badge badge-success">有效</span>'
+    : '<span class="badge badge-neutral">已作废</span>';
+}
+
+function triggerBadge(trigger) {
+  return trigger === 'schedule'
+    ? '<span class="badge badge-info">定时</span>'
+    : '<span class="badge badge-neutral">手动</span>';
+}
+
+function esc(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function escAttr(value) {
+  return esc(value);
+}
+
+/* ---------- Static event bindings ---------- */
+
+function bindStaticEvents() {
+  $('#login-form').addEventListener('submit', handleLoginSubmit);
+  $('#login-toggle').addEventListener('click', toggleLoginPassword);
+  $('#theme-toggle').addEventListener('click', toggleTheme);
+  $('#logout-btn').addEventListener('click', () =>
+    confirmAction({
+      title: '退出登录？',
+      message: '浏览器中的管理员令牌会被清除。',
+      confirmLabel: '退出',
+      danger: false,
+    }).then((confirmed) => {
+      if (confirmed) logout();
+    }),
+  );
+  $('#settings-logout').addEventListener('click', () => logout());
+  $('#settings-confirm-btn').addEventListener('click', startPushFlow);
+  $('#newapi-save').addEventListener('click', saveNewapiSettings);
+  $('#newapi-token-toggle').addEventListener('click', toggleNewapiToken);
+  $('#newapi-clear-token').addEventListener('change', (event) => {
+    const cleared = event.target.checked;
+    $('#newapi-token').disabled = cleared;
+    if (cleared) $('#newapi-token').value = '';
+  });
+  $('#ingest-token-reveal').addEventListener('click', () => {
+    state.ingestRevealed = !state.ingestRevealed;
+    $('#setting-ingest-token').type = state.ingestRevealed ? 'text' : 'pass' + 'word';
+    updateIngestRevealButton();
+  });
+  $('#ingest-token-copy').addEventListener('click', () => {
+    if (state.settings && state.settings.ingest_token) {
+      copyText(state.settings.ingest_token, '上报令牌已复制。');
+    }
+  });
+  $('#ingest-token-rotate').addEventListener('click', rotateIngestToken);
+  $('#admin-token-save').addEventListener('click', saveAdminToken);
+  $('#admin-token-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    saveAdminToken();
+  });
+  $('#settings-approved-list').addEventListener('click', async (event) => {
+    const button = event.target.closest('button[data-revoke-approval]');
+    if (!button) return;
+    const channelId = Number(button.dataset.revokeApproval);
+    const confirmed = await confirmAction({
+      title: `撤销渠道 #${channelId} 的确认？`,
+      message: '撤销后，定时推送会跳过这个渠道，直到你再次预览并确认。',
+      confirmLabel: '撤销确认',
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      await adminApi(`/channels/${channelId}/approval`, { method: 'DELETE' });
+      toast(`渠道 #${channelId} 的确认已撤销。`, 'warning');
+      await loadSettings(state.viewSeq);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#quick-push').addEventListener('click', startPushFlow);
+  $('#quick-add-key').addEventListener('click', openAddKeyModal);
+  $('#copy-curl-btn').addEventListener('click', () =>
+    copyText(state.ingestCommand || $('#ingest-curl').textContent, '上报命令已复制。'),
+  );
+  $('#copy-settings-curl-btn').addEventListener('click', () =>
+    copyText(state.ingestCommand || $('#settings-curl').textContent, '上报命令已复制。'),
+  );
+
+  $('#keys-add-btn').addEventListener('click', openAddKeyModal);
+  $('#keys-status').addEventListener('change', (event) => {
+    state.keys.status = event.target.value;
+    state.keys.offset = 0;
+    loadKeys(state.viewSeq).catch((err) => toast(err.message, 'error'));
+  });
+  let searchTimer = null;
+  $('#keys-search').addEventListener('input', (event) => {
+    const value = event.target.value.trim();
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      state.keys.q = value;
+      state.keys.offset = 0;
+      loadKeys(state.viewSeq).catch((err) => toast(err.message, 'error'));
+    }, 280);
+  });
+  $('#keys-prev').addEventListener('click', () => {
+    state.keys.offset = Math.max(0, state.keys.offset - state.keys.limit);
+    loadKeys(state.viewSeq).catch((err) => toast(err.message, 'error'));
+  });
+  $('#keys-next').addEventListener('click', () => {
+    state.keys.offset += state.keys.limit;
+    loadKeys(state.viewSeq).catch((err) => toast(err.message, 'error'));
+  });
+  $('#keys-tbody').addEventListener('click', handleKeysTableClick);
+
+  $('#rules-add-btn').addEventListener('click', () => openRuleModal());
+  $('#rules-tbody').addEventListener('click', handleRulesTableClick);
+
+  $('#schedule-add').addEventListener('click', () => addSchedule(''));
+  $('#schedules-save').addEventListener('click', saveSchedules);
+  $('#schedules-list').addEventListener('input', (event) => {
+    if (event.target.classList.contains('schedule-input')) onScheduleInput();
+  });
+  $('#schedules-list').addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-remove-schedule]');
+    if (!button) return;
+    const index = Number(button.dataset.removeSchedule);
+    const values = readAllScheduleInputs();
+    values.splice(index, 1);
+    state.schedules = values.filter(Boolean);
+    renderSchedules(
+      values.map((expression) => ({ expression, error: null, next_run_ms: null })),
+      $('#schedules-tz').textContent,
+    );
+    state.schedulesDirty = true;
+    setSchedulesDirty(true);
+  });
+  $$('[data-preset]').forEach((button) => {
+    button.addEventListener('click', () => addSchedule(button.dataset.preset));
+  });
+  $('#schedules-manual-push').addEventListener('click', startPushFlow);
+
+  $('#runs-refresh').addEventListener('click', () =>
+    loadRuns(state.viewSeq).catch((err) => toast(err.message, 'error')),
+  );
+  $('#runs-tbody').addEventListener('click', handleRunsTableClick);
+  $('#runs-prev').addEventListener('click', () => {
+    state.runs.offset = Math.max(0, state.runs.offset - state.runs.limit);
+    loadRuns(state.viewSeq).catch((err) => toast(err.message, 'error'));
+  });
+  $('#runs-next').addEventListener('click', () => {
+    state.runs.offset += state.runs.limit;
+    loadRuns(state.viewSeq).catch((err) => toast(err.message, 'error'));
+  });
+
+  $('#modal').addEventListener('close', onModalClosed);
+  $('#modal').addEventListener('click', (event) => {
+    if (event.target === $('#modal')) closeModal();
+  });
+  $$('[data-modal-close]').forEach((button) =>
+    button.addEventListener('click', closeModal),
+  );
+
+  window
+    .matchMedia('(prefers-color-scheme: dark)')
+    .addEventListener('change', () => updateThemeLabel());
+}

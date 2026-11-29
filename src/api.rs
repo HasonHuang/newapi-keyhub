@@ -1,0 +1,1611 @@
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Router, extract::DefaultBodyLimit};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::assets;
+use crate::credentials;
+use crate::model::{ChannelApproval, IngestOutcome, PushAttempt, PushRun};
+use crate::newapi::{ChannelInfo, NewApiError};
+use crate::push::{self, PushPreview, PushSummary};
+use crate::schedule::ScheduleSpec;
+use crate::state::AppState;
+use crate::store::{Db, KeyFilter, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
+use crate::validation::{ModelInput, validate_ingest, validate_rule};
+
+const SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; \
+base-uri 'none'; form-action 'self'";
+
+pub fn router(state: AppState) -> Router {
+    let admin = Router::new()
+        .route("/me", get(me))
+        .route("/stats", get(stats))
+        .route("/keys", get(list_keys).post(create_key))
+        .route("/keys/{id}/invalidate", post(invalidate_key))
+        .route("/rules", get(list_rules).post(create_rule))
+        .route("/rules/{id}", put(update_rule).delete(delete_rule))
+        .route("/newapi/channels", get(list_channels))
+        .route("/settings", get(get_settings).put(put_settings))
+        .route("/admin-token", post(change_admin_token))
+        .route("/ingest-token/rotate", post(rotate_ingest_token))
+        .route("/schedules", get(get_schedules).put(put_schedules))
+        .route("/runs", get(list_runs))
+        .route("/runs/{id}", get(get_run))
+        .route("/push/preview", get(push_preview))
+        .route("/push", post(trigger_push))
+        .route("/channels/approvals", get(list_approvals))
+        .route(
+            "/channels/{id}/approval",
+            put(approve_channel).delete(revoke_approval),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
+
+    let ingest = Router::new()
+        .route("/api/v1/keys", post(ingest_key))
+        .route("/api/keys", post(ingest_key))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_ingest,
+        ));
+
+    Router::new()
+        .route("/", get(index))
+        .route("/static/style.css", get(style))
+        .route("/static/app.js", get(app_js))
+        .route("/static/favicon.svg", get(favicon))
+        .route("/favicon.ico", get(favicon))
+        .route("/healthz", get(health))
+        .nest("/api/admin", admin)
+        .merge(ingest)
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+/* ---------- Envelopes and errors ---------- */
+
+#[derive(Serialize)]
+struct SuccessEnvelope<T> {
+    ok: bool,
+    data: T,
+}
+
+fn ok<T: Serialize>(data: T) -> Json<SuccessEnvelope<T>> {
+    Json(SuccessEnvelope { ok: true, data })
+}
+
+#[derive(Serialize)]
+struct ErrorEnvelope {
+    ok: bool,
+    error: ErrorInfo,
+}
+
+#[derive(Serialize)]
+struct ErrorInfo {
+    code: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    field: Option<&'static str>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            field: None,
+        }
+    }
+
+    fn with_field(mut self, field: &'static str) -> Self {
+        self.field = Some(field);
+        self
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            message,
+        )
+    }
+
+    fn bad_gateway(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, "newapi_error", message)
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        tracing::error!(%error, "request failed");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Internal server error",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ErrorEnvelope {
+            ok: false,
+            error: ErrorInfo {
+                code: self.code,
+                message: self.message,
+                field: self.field,
+            },
+        };
+        (self.status, Json(body)).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<SuccessEnvelope<T>>, ApiError>;
+
+fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    body.map(|Json(value)| value)
+        .map_err(|rejection| ApiError::bad_request(rejection.body_text()))
+}
+
+fn parse_bytes<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes).map_err(|error| ApiError::bad_request(error.to_string()))
+}
+
+fn store_error(error: anyhow::Error) -> ApiError {
+    let text = error.to_string();
+    if text.contains("UNIQUE constraint failed") {
+        ApiError::conflict("duplicate_record", "The record already exists.")
+    } else {
+        ApiError::internal(text)
+    }
+}
+
+/* ---------- Auth ---------- */
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+        Some(token.trim().to_string())
+    } else {
+        None
+    }
+}
+
+async fn require_admin(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let stored = match state.db.get_setting(credentials::SETTING_ADMIN_TOKEN_HASH) {
+        Ok(value) => value,
+        Err(error) => return ApiError::internal(error).into_response(),
+    };
+    if credentials::verify_admin_token(
+        bearer_token(request.headers()).as_deref(),
+        stored.as_deref(),
+    ) {
+        return next.run(request).await;
+    }
+    let mut response =
+        ApiError::unauthorized("A valid admin bearer token is required.").into_response();
+    response.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
+async fn require_ingest(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let stored = match state.db.get_setting(credentials::SETTING_INGEST_TOKEN) {
+        Ok(value) => value,
+        Err(error) => return ApiError::internal(error).into_response(),
+    };
+    if credentials::verify_token(
+        bearer_token(request.headers()).as_deref(),
+        stored.as_deref().unwrap_or_default(),
+    ) {
+        return next.run(request).await;
+    }
+    let mut response =
+        ApiError::unauthorized("A valid ingest bearer token is required.").into_response();
+    response.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
+/* ---------- Static and health ---------- */
+
+async fn index() -> Response {
+    asset_response("text/html; charset=utf-8", assets::INDEX_HTML)
+}
+
+async fn style() -> Response {
+    asset_response("text/css; charset=utf-8", assets::STYLE_CSS)
+}
+
+async fn app_js() -> Response {
+    asset_response("text/javascript; charset=utf-8", assets::APP_JS)
+}
+
+async fn favicon() -> Response {
+    asset_response("image/svg+xml", assets::FAVICON_SVG)
+}
+
+fn asset_response(content_type: &'static str, body: &'static str) -> Response {
+    let mut response = body.into_response();
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+async fn health(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    state.db.count_active_keys().map_err(ApiError::internal)?;
+    Ok(ok(json!({
+        "status": "ok",
+        "version": state.version,
+        "uptime_secs": state.uptime_secs(),
+    })))
+}
+
+async fn not_found() -> ApiError {
+    ApiError::not_found("Route not found.")
+}
+
+/* ---------- Ingest ---------- */
+
+#[derive(Debug, Deserialize)]
+struct IngestRequest {
+    #[serde(alias = "api_key")]
+    key: String,
+    source: String,
+    #[serde(default)]
+    model: Option<ModelInput>,
+}
+
+async fn ingest_key(
+    State(state): State<AppState>,
+    body: Result<Json<IngestRequest>, JsonRejection>,
+) -> ApiResult<IngestOutcome> {
+    let request = json_body(body)?;
+    ingest_impl(&state.db, request).map(ok)
+}
+
+fn ingest_impl(db: &Db, request: IngestRequest) -> Result<IngestOutcome, ApiError> {
+    let models = request.model.map(ModelInput::into_vec).unwrap_or_default();
+    let input = validate_ingest(&request.key, &request.source, models)
+        .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
+    let outcome = db.ingest_key(input, crate::now_ms()).map_err(store_error)?;
+    tracing::info!(
+        source = %outcome.record.source,
+        models = ?outcome.record.models,
+        refreshed = outcome.refreshed,
+        replaced = outcome.replaced.is_some(),
+        "key reported"
+    );
+    Ok(outcome)
+}
+
+async fn create_key(
+    State(state): State<AppState>,
+    body: Result<Json<IngestRequest>, JsonRejection>,
+) -> ApiResult<IngestOutcome> {
+    let request = json_body(body)?;
+    ingest_impl(&state.db, request).map(ok)
+}
+
+/* ---------- Admin reads ---------- */
+
+async fn me(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    Ok(ok(json!({
+        "version": state.version,
+        "timezone": state.timezone(),
+        "uptime_secs": state.uptime_secs(),
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct KeysQuery {
+    status: Option<String>,
+    q: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn list_keys(
+    State(state): State<AppState>,
+    Query(query): Query<KeysQuery>,
+) -> ApiResult<serde_json::Value> {
+    let status = match query.status.as_deref().unwrap_or("active") {
+        "active" => Some(crate::model::KeyStatus::Active),
+        "invalidated" => Some(crate::model::KeyStatus::Invalidated),
+        "all" => None,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "Unknown status {other:?}. Use active, invalidated, or all."
+            ))
+            .with_field("status"));
+        }
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (items, total) = state
+        .db
+        .list_keys(&KeyFilter {
+            status,
+            query: query.q,
+            limit,
+            offset,
+        })
+        .map_err(ApiError::internal)?;
+    Ok(ok(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+async fn invalidate_key(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    let changed = state
+        .db
+        .invalidate_key(id, crate::now_ms())
+        .map_err(ApiError::internal)?;
+    if changed {
+        return Ok(ok(json!({"invalidated": true, "id": id})));
+    }
+    match state.db.get_key(id).map_err(ApiError::internal)? {
+        Some(_) => Err(ApiError::conflict(
+            "key_not_active",
+            "This key is already invalidated.",
+        )),
+        None => Err(ApiError::not_found("Key not found.")),
+    }
+}
+
+async fn list_rules(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let items = state.db.list_rules(false).map_err(ApiError::internal)?;
+    Ok(ok(json!({"items": items})))
+}
+
+async fn list_channels(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let client = state.newapi_client().map_err(newapi_error)?;
+    let items: Vec<ChannelInfo> = client.list_channels().await.map_err(newapi_error)?;
+    Ok(ok(json!({"items": items})))
+}
+
+fn newapi_error(error: NewApiError) -> ApiError {
+    match &error {
+        NewApiError::NotConfigured => ApiError::service_unavailable("NewAPI is not configured."),
+        NewApiError::Configuration(_) => ApiError::internal(error.to_string()),
+        NewApiError::EmptyKeys | NewApiError::InvalidKeys(_) => {
+            ApiError::bad_request(error.to_string())
+        }
+        NewApiError::Network(_) | NewApiError::Http { .. } | NewApiError::InvalidResponse(_) => {
+            ApiError::bad_gateway(error.to_string())
+        }
+        NewApiError::Rejected(message) => ApiError::bad_gateway(message.clone()),
+    }
+}
+
+/* ---------- Settings ---------- */
+
+#[derive(Debug, Serialize)]
+struct SettingsView {
+    newapi_host: String,
+    newapi_token_set: bool,
+    newapi_configured: bool,
+    ingest_token: String,
+}
+
+fn settings_view(state: &AppState) -> Result<SettingsView, ApiError> {
+    let host = state
+        .db
+        .get_setting(SETTING_NEWAPI_HOST)
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let token = state
+        .db
+        .get_setting(SETTING_NEWAPI_TOKEN)
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let ingest_token = credentials::ingest_token(&state.db)
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let token = token.trim().to_string();
+    Ok(SettingsView {
+        newapi_configured: !host.trim().is_empty() && !token.is_empty(),
+        newapi_host: host,
+        newapi_token_set: !token.is_empty(),
+        ingest_token,
+    })
+}
+
+async fn get_settings(State(state): State<AppState>) -> ApiResult<SettingsView> {
+    settings_view(&state).map(ok)
+}
+
+#[derive(Debug, Deserialize)]
+struct SettingsRequest {
+    #[serde(default)]
+    newapi_host: Option<String>,
+    #[serde(default)]
+    newapi_token: Option<String>,
+    #[serde(default)]
+    clear_newapi_token: bool,
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    body: Result<Json<SettingsRequest>, JsonRejection>,
+) -> ApiResult<SettingsView> {
+    let request = json_body(body)?;
+    let old_host = state
+        .db
+        .get_setting(SETTING_NEWAPI_HOST)
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+
+    let host = request
+        .newapi_host
+        .as_deref()
+        .map(normalize_newapi_host)
+        .transpose()?;
+    let token = if request.clear_newapi_token {
+        None
+    } else {
+        request
+            .newapi_token
+            .as_deref()
+            .map(clean_newapi_token)
+            .transpose()?
+            .filter(|token| !token.is_empty())
+    };
+    let host_changed = host
+        .as_deref()
+        .is_some_and(|host| host != old_host.trim_end_matches('/'));
+    let cleared = state
+        .db
+        .update_newapi_settings(
+            host.as_deref().filter(|_| host_changed),
+            token.as_deref(),
+            request.clear_newapi_token,
+            host_changed,
+        )
+        .map_err(ApiError::internal)?;
+    if host_changed {
+        tracing::info!(
+            host_changed = true,
+            approvals_cleared = cleared,
+            "NewAPI host updated"
+        );
+    }
+
+    settings_view(&state).map(ok)
+}
+
+fn normalize_newapi_host(raw: &str) -> Result<String, ApiError> {
+    let host = raw.trim().trim_end_matches('/');
+    if host.is_empty() {
+        return Ok(String::new());
+    }
+    if host.chars().count() > 2048
+        || host.chars().any(char::is_control)
+        || host.chars().any(char::is_whitespace)
+    {
+        return Err(
+            ApiError::bad_request("NewAPI host contains invalid characters.")
+                .with_field("newapi_host"),
+        );
+    }
+    if !host.starts_with("http://") && !host.starts_with("https://") {
+        return Err(
+            ApiError::bad_request("NewAPI host must start with http:// or https://.")
+                .with_field("newapi_host"),
+        );
+    }
+    let parsed = reqwest::Url::parse(host).map_err(|_| {
+        ApiError::bad_request("NewAPI host is not a valid URL.").with_field("newapi_host")
+    })?;
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ApiError::bad_request(
+            "NewAPI host must not contain credentials, query, or fragment.",
+        )
+        .with_field("newapi_host"));
+    }
+    Ok(host.to_string())
+}
+
+fn clean_newapi_token(raw: &str) -> Result<String, ApiError> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Ok(String::new());
+    }
+    if token.chars().count() > 4096
+        || token.chars().any(char::is_control)
+        || token.chars().any(char::is_whitespace)
+    {
+        return Err(
+            ApiError::bad_request("NewAPI token contains invalid characters.")
+                .with_field("newapi_token"),
+        );
+    }
+    Ok(token.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminTokenRequest {
+    new_token: String,
+}
+
+async fn change_admin_token(
+    State(state): State<AppState>,
+    body: Result<Json<AdminTokenRequest>, JsonRejection>,
+) -> ApiResult<serde_json::Value> {
+    let request = json_body(body)?;
+    let cleanup = credentials::set_admin_token(&state.db, &request.new_token)
+        .map_err(|error| ApiError::bad_request(error.to_string()).with_field("new_token"))?;
+    tracing::info!("admin token changed");
+    Ok(ok(json!({
+        "changed": true,
+        "credentials_file_removed": !cleanup.removed.is_empty(),
+        "credentials_file_errors": cleanup.errors,
+    })))
+}
+
+async fn rotate_ingest_token(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let token = credentials::rotate_ingest_token(&state.db).map_err(ApiError::internal)?;
+    tracing::info!("ingest token rotated");
+    Ok(ok(json!({"ingest_token": token})))
+}
+
+/* ---------- Rules ---------- */
+
+#[derive(Debug, Deserialize)]
+struct RuleRequest {
+    source: String,
+    model: String,
+    channel_id: i64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn create_rule(
+    State(state): State<AppState>,
+    body: Result<Json<RuleRequest>, JsonRejection>,
+) -> ApiResult<crate::model::ChannelRule> {
+    let request = json_body(body)?;
+    let input = validate_rule(
+        &request.source,
+        &request.model,
+        request.channel_id,
+        request.enabled,
+    )
+    .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
+    let rule = state
+        .db
+        .create_rule(input, crate::now_ms())
+        .map_err(store_error)?;
+    Ok(ok(rule))
+}
+
+async fn update_rule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Result<Json<RuleRequest>, JsonRejection>,
+) -> ApiResult<crate::model::ChannelRule> {
+    let request = json_body(body)?;
+    let input = validate_rule(
+        &request.source,
+        &request.model,
+        request.channel_id,
+        request.enabled,
+    )
+    .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
+    match state
+        .db
+        .update_rule(id, input, crate::now_ms())
+        .map_err(store_error)?
+    {
+        Some(rule) => Ok(ok(rule)),
+        None => Err(ApiError::not_found("Rule not found.")),
+    }
+}
+
+async fn delete_rule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    let deleted = state.db.delete_rule(id).map_err(ApiError::internal)?;
+    if deleted {
+        Ok(ok(json!({"deleted": true, "id": id})))
+    } else {
+        Err(ApiError::not_found("Rule not found."))
+    }
+}
+
+/* ---------- Schedules ---------- */
+
+#[derive(Debug, Clone, Serialize)]
+struct ScheduleInfo {
+    expression: String,
+    valid: bool,
+    error: Option<String>,
+    next_run_ms: Option<i64>,
+}
+
+fn inspect_schedules(expressions: &[String]) -> Vec<ScheduleInfo> {
+    let now = chrono::Local::now();
+    expressions
+        .iter()
+        .map(|expression| match ScheduleSpec::parse(expression) {
+            Ok(spec) => ScheduleInfo {
+                expression: expression.clone(),
+                valid: true,
+                error: None,
+                next_run_ms: spec.next_after(&now).map(|next| next.timestamp_millis()),
+            },
+            Err(error) => ScheduleInfo {
+                expression: expression.clone(),
+                valid: false,
+                error: Some(error.to_string()),
+                next_run_ms: None,
+            },
+        })
+        .collect()
+}
+
+async fn get_schedules(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let schedules = state
+        .db
+        .schedules()
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let items = inspect_schedules(&schedules);
+    Ok(ok(json!({
+        "items": items,
+        "timezone": state.timezone(),
+        "schedules": schedules,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SchedulesRequest {
+    schedules: Vec<String>,
+}
+
+async fn put_schedules(
+    State(state): State<AppState>,
+    body: Result<Json<SchedulesRequest>, JsonRejection>,
+) -> ApiResult<serde_json::Value> {
+    let request = json_body(body)?;
+    if request.schedules.len() > 50 {
+        return Err(
+            ApiError::bad_request("At most 50 schedule entries are allowed.")
+                .with_field("schedules"),
+        );
+    }
+    let mut schedules = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in &request.schedules {
+        let expression = raw.trim();
+        if expression.is_empty() {
+            return Err(ApiError::bad_request("Schedule entries must not be empty.")
+                .with_field("schedules"));
+        }
+        if let Err(error) = ScheduleSpec::parse(expression) {
+            return Err(
+                ApiError::bad_request(format!("Invalid schedule {expression:?}: {error}"))
+                    .with_field("schedules"),
+            );
+        }
+        if seen.insert(expression.to_string()) {
+            schedules.push(expression.to_string());
+        }
+    }
+    state
+        .db
+        .set_schedules(&schedules)
+        .map_err(ApiError::internal)?;
+    let items = inspect_schedules(&schedules);
+    Ok(ok(json!({
+        "items": items,
+        "timezone": state.timezone(),
+        "schedules": schedules,
+    })))
+}
+
+/* ---------- Push runs ---------- */
+
+#[derive(Debug, Deserialize, Default)]
+struct PageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn list_runs(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> ApiResult<serde_json::Value> {
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (items, total) = state
+        .db
+        .list_push_runs(limit, offset)
+        .map_err(ApiError::internal)?;
+    Ok(ok(
+        json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+    ))
+}
+
+async fn get_run(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    let run: PushRun = state
+        .db
+        .get_push_run(id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Push run not found."))?;
+    let attempts: Vec<PushAttempt> = state
+        .db
+        .list_push_attempts(id)
+        .map_err(ApiError::internal)?;
+    Ok(ok(json!({"run": run, "attempts": attempts})))
+}
+
+async fn push_preview(State(state): State<AppState>) -> ApiResult<PushPreview> {
+    let preview = push::preview(&state.db).map_err(ApiError::internal)?;
+    Ok(ok(preview))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PushRequest {
+    #[serde(default)]
+    confirm_channels: Vec<i64>,
+}
+
+async fn trigger_push(State(state): State<AppState>, body: Bytes) -> ApiResult<PushSummary> {
+    let request: PushRequest = if body.is_empty() {
+        PushRequest::default()
+    } else {
+        parse_bytes(&body)?
+    };
+    let client = state.newapi_client().map_err(newapi_error)?;
+    let guard =
+        state.push_lock.clone().try_lock_owned().map_err(|_| {
+            ApiError::conflict("push_in_progress", "Another push is already running.")
+        })?;
+    let db = state.db.clone();
+    let confirm_channels = request.confirm_channels;
+    let max_attempts = state.config.push_max_attempts;
+    let retry_delay_ms = state.config.push_retry_delay_ms;
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        let options = push::PushOptions {
+            trigger: crate::model::Trigger::Manual,
+            schedule: None,
+            confirm_channels: &confirm_channels,
+            max_attempts,
+            retry_delay_ms,
+        };
+        push::run(&db, &client, &options).await
+    });
+    match task.await {
+        Ok(Ok(summary)) => Ok(ok(summary)),
+        Ok(Err(error)) => Err(ApiError::internal(error)),
+        Err(error) => Err(ApiError::internal(error)),
+    }
+}
+
+async fn list_approvals(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let items: Vec<ChannelApproval> =
+        push::approved_channels(&state.db).map_err(ApiError::internal)?;
+    let preview = push::preview(&state.db).map_err(ApiError::internal)?;
+    Ok(ok(json!({
+        "items": items,
+        "unapproved_channel_ids": preview.unapproved_channel_ids,
+    })))
+}
+
+async fn approve_channel(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    if id <= 0 {
+        return Err(ApiError::bad_request("Channel ID must be positive.").with_field("channel_id"));
+    }
+    let preview = push::preview(&state.db).map_err(ApiError::internal)?;
+    if !preview
+        .channels
+        .iter()
+        .any(|channel| channel.channel_id == id)
+    {
+        return Err(ApiError::conflict(
+            "channel_not_in_plan",
+            format!("Channel #{id} has no matching keys for the current rules."),
+        ));
+    }
+    state
+        .db
+        .approve_channels(&[id], crate::now_ms())
+        .map_err(ApiError::internal)?;
+    tracing::info!(channel_id = id, "channel approved");
+    Ok(ok(json!({"approved": true, "channel_id": id})))
+}
+
+async fn revoke_approval(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    let revoked = state
+        .db
+        .revoke_channel_approval(id)
+        .map_err(ApiError::internal)?;
+    Ok(ok(json!({"revoked": revoked, "channel_id": id})))
+}
+
+/* ---------- Stats ---------- */
+
+async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let active_keys = state.db.count_active_keys().map_err(ApiError::internal)?;
+    let invalidated_keys = state
+        .db
+        .count_invalidated_keys()
+        .map_err(ApiError::internal)?;
+    let sources = state
+        .db
+        .count_active_sources()
+        .map_err(ApiError::internal)?;
+    let rules_total = state.db.count_rules().map_err(ApiError::internal)?;
+    let rules_enabled = state.db.count_enabled_rules().map_err(ApiError::internal)?;
+    let last_run = state.db.last_push_run().map_err(ApiError::internal)?;
+    let schedules = state
+        .db
+        .schedules()
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let preview = push::preview(&state.db).map_err(ApiError::internal)?;
+    let approved_channel_ids: Vec<i64> = state
+        .db
+        .approved_channel_ids()
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .collect();
+    let mut approved_channel_ids = approved_channel_ids;
+    approved_channel_ids.sort_unstable();
+
+    Ok(ok(json!({
+        "active_keys": active_keys,
+        "invalidated_keys": invalidated_keys,
+        "sources": sources,
+        "rules_total": rules_total,
+        "rules_enabled": rules_enabled,
+        "last_run": last_run,
+        "next_runs": inspect_schedules(&schedules),
+        "schedules": schedules,
+        "timezone": state.timezone(),
+        "version": state.version,
+        "uptime_secs": state.uptime_secs(),
+        "newapi_configured": state.newapi_configured(),
+        "newapi_host": state.newapi_host(),
+        "bind_addr": state.config.bind_addr,
+        "database_path": state.config.database_path.to_string_lossy(),
+        "ingest_auth_required": true,
+        "approved_channel_ids": approved_channel_ids,
+        "unapproved_channel_ids": preview.unapproved_channel_ids,
+    })))
+}
+
+/* ---------- Middleware ---------- */
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SECURITY_POLICY),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    if is_api {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use crate::config::Config;
+    use crate::credentials;
+    use crate::state::AppState;
+    use crate::test_support::MockNewApi;
+
+    use super::*;
+
+    const ADMIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const INGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn test_state(mock: &MockNewApi) -> AppState {
+        let db = Db::in_memory().unwrap();
+        db.set_schedules(&["00:00:00".to_string()]).unwrap();
+        db.set_setting(
+            credentials::SETTING_ADMIN_TOKEN_HASH,
+            &credentials::hash_token(ADMIN),
+        )
+        .unwrap();
+        db.set_setting(credentials::SETTING_INGEST_TOKEN, INGEST)
+            .unwrap();
+        db.set_setting(SETTING_NEWAPI_HOST, mock.base_url())
+            .unwrap();
+        db.set_setting(SETTING_NEWAPI_TOKEN, "newapi-token")
+            .unwrap();
+        let config = Config {
+            bind_addr: "127.0.0.1:0".into(),
+            database_path: ":memory:".into(),
+            push_schedules: vec!["00:00:00".into()],
+            newapi_timeout_secs: 5,
+            push_max_attempts: 2,
+            push_retry_delay_ms: 1,
+        };
+        AppState::new(config, db).unwrap()
+    }
+
+    async fn call(
+        app: &Router,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&value).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    fn key_body(key: &str, source: &str, model: &str) -> Value {
+        json!({"key": key, "source": source, "model": model})
+    }
+
+    fn multi_model_body(key: &str, source: &str, models: Value) -> Value {
+        json!({"key": key, "source": source, "model": models})
+    }
+
+    #[tokio::test]
+    async fn serves_ui_with_security_headers() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("content-security-policy"));
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("Key Buddy"));
+        assert!(html.contains("/static/app.js"));
+    }
+
+    #[tokio::test]
+    async fn ingest_requires_the_ingest_token() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            None,
+            Some(key_body("sk-a", "src", "m1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-a", "src", "m1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["record"]["source"], "src");
+        let text = body.to_string();
+        assert!(
+            !text.contains("sk-a"),
+            "ingest response leaked the key: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reporting_a_new_key_invalidates_the_old_one() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-old", "src", "m1")),
+        )
+        .await;
+        let (_, body) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-new", "src", "m1")),
+        )
+        .await;
+        assert_eq!(body["data"]["replaced"]["id"], 1);
+        assert!(!body.to_string().contains("sk-old"));
+    }
+
+    #[tokio::test]
+    async fn admin_routes_require_the_admin_token() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, _) = call(&app, Method::GET, "/api/admin/me", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = call(&app, Method::GET, "/api/admin/me", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["data"]["version"].is_string());
+    }
+
+    #[tokio::test]
+    async fn admin_key_list_exposes_full_keys_only_to_admins() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-secret", "src", "m1")),
+        )
+        .await;
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/api/admin/keys?status=all",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["items"][0]["key"], "sk-secret");
+    }
+
+    #[tokio::test]
+    async fn rules_crud_and_duplicate_conflict() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let rule = json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true});
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules",
+            Some(ADMIN),
+            Some(rule.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = body["data"]["id"].as_i64().unwrap();
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules",
+            Some(ADMIN),
+            Some(rule),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(
+            &app,
+            Method::DELETE,
+            &format!("/api/admin/rules/{id}"),
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn schedules_are_validated_and_returned_with_next_run() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/schedules",
+            Some(ADMIN),
+            Some(json!({"schedules": ["00:00:00", "*/10 * * * * *"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["items"][0]["valid"], true);
+        assert!(body["data"]["items"][0]["next_run_ms"].is_number());
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/schedules",
+            Some(ADMIN),
+            Some(json!({"schedules": ["25:99:99"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/schedules",
+            Some(ADMIN),
+            Some(json!({"schedules": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn preview_and_push_require_channel_confirmation() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-a", "src", "m1")),
+        )
+        .await;
+        call(
+            &app,
+            Method::POST,
+            "/api/admin/rules",
+            Some(ADMIN),
+            Some(json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true})),
+        )
+        .await;
+
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/api/admin/push/preview",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["channels"][0]["approved"], false);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/push",
+            Some(ADMIN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["run"]["status"], "skipped");
+        assert!(mock.put_requests().is_empty());
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/push",
+            Some(ADMIN),
+            Some(json!({"confirm_channels": [2]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["run"]["status"], "success");
+        assert_eq!(mock.put_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn approving_a_channel_requires_a_matching_key() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-a", "src", "m1")),
+        )
+        .await;
+        call(
+            &app,
+            Method::POST,
+            "/api/admin/rules",
+            Some(ADMIN),
+            Some(json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true})),
+        )
+        .await;
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/9/approval",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/2/approval",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["approved"], true);
+
+        let (_, approvals) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/approvals",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(approvals["data"]["items"][0]["channel_id"], 2);
+    }
+
+    #[tokio::test]
+    async fn stats_expose_approval_and_ingest_auth_state() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        state
+            .db
+            .create_rule(
+                crate::validation::RuleInput {
+                    source: "*".into(),
+                    model: "*".into(),
+                    channel_id: 2,
+                    enabled: true,
+                },
+                1_000,
+            )
+            .unwrap();
+        let app = router(state);
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-a", "src", "m1")),
+        )
+        .await;
+        let (status, body) = call(&app, Method::GET, "/api/admin/stats", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["unapproved_channel_ids"][0], 2);
+        assert_eq!(body["data"]["ingest_auth_required"], true);
+        assert_eq!(body["data"]["newapi_configured"], true);
+        assert_eq!(body["data"]["newapi_host"], mock.base_url());
+    }
+
+    #[tokio::test]
+    async fn multi_model_ingest_accepts_arrays_without_leaking_the_key() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(multi_model_body(
+                "sk-multi",
+                "src",
+                json!(["gpt-4o", "gpt-4o-mini", "gpt-4o"]),
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["record"]["model"], "gpt-4o");
+        assert_eq!(
+            body["data"]["record"]["models"],
+            json!(["gpt-4o", "gpt-4o-mini"])
+        );
+        assert!(!body.to_string().contains("sk-multi"));
+
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(multi_model_body("sk-empty", "src2", json!([]))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn newapi_settings_save_clear_and_host_change_reset_approvals() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        state.db.approve_channels(&[2], 1_000).unwrap();
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "newapi_host": "https://newapi.example.test/",
+                "newapi_token": "newapi-token-new"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["newapi_host"], "https://newapi.example.test");
+        assert_eq!(body["data"]["newapi_token_set"], true);
+        assert_eq!(body["data"]["newapi_configured"], true);
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({"newapi_host": "https://other.example.test"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, approvals) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/approvals",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert!(approvals["data"]["items"].as_array().unwrap().is_empty());
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({"clear_newapi_token": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["newapi_token_set"], false);
+        assert_eq!(body["data"]["newapi_configured"], false);
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({"newapi_host": "http://user@example.test"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({"newapi_host": "ftp://bad.example"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn invalid_newapi_token_does_not_change_host_or_approvals() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let app = router(state);
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "newapi_host": "https://keep.example",
+                "newapi_token": "newapi-token-keep"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        db.approve_channels(&[3], 1_000).unwrap();
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "newapi_host": "https://should-not-apply.example",
+                "newapi_token": "bad token"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (_, settings) = call(&app, Method::GET, "/api/admin/settings", Some(ADMIN), None).await;
+        assert_eq!(settings["data"]["newapi_host"], "https://keep.example");
+        let (_, approvals) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/approvals",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(approvals["data"]["items"][0]["channel_id"], 3);
+    }
+
+    #[tokio::test]
+    async fn admin_token_and_ingest_token_changes_take_effect_immediately() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let new_admin = "cccccccccccccccccccccccccccccccc";
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/admin/admin-token",
+            Some(ADMIN),
+            Some(json!({"new_token": new_admin})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, Method::GET, "/api/admin/me", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(&app, Method::GET, "/api/admin/me", Some(new_admin), None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, settings) = call(
+            &app,
+            Method::GET,
+            "/api/admin/settings",
+            Some(new_admin),
+            None,
+        )
+        .await;
+        let old_ingest = settings["data"]["ingest_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, rotated) = call(
+            &app,
+            Method::POST,
+            "/api/admin/ingest-token/rotate",
+            Some(new_admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_ingest = rotated["data"]["ingest_token"].as_str().unwrap();
+
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(&old_ingest),
+            Some(key_body("sk-a", "src", "m1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(new_ingest),
+            Some(key_body("sk-a", "src", "m1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_works_without_auth() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(&app, Method::GET, "/healthz", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["status"], "ok");
+    }
+}

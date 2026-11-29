@@ -1,0 +1,188 @@
+use serde::{Deserialize, Serialize};
+
+/// Lifecycle state of one reported API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyStatus {
+    Active,
+    Invalidated,
+}
+
+impl KeyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Invalidated => "invalidated",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "active" => Some(Self::Active),
+            "invalidated" => Some(Self::Invalidated),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for KeyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiKey {
+    pub id: i64,
+    pub source: String,
+    /// First model. Kept for compatibility with older clients.
+    pub model: String,
+    pub models: Vec<String>,
+    pub key: String,
+    pub status: KeyStatus,
+    pub reported_at_ms: i64,
+    pub invalidated_at_ms: Option<i64>,
+    pub replaced_by_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KeySummary {
+    pub id: i64,
+    pub source: String,
+    /// First model. Kept for compatibility with older clients.
+    pub model: String,
+    pub models: Vec<String>,
+    pub status: KeyStatus,
+    pub reported_at_ms: i64,
+    pub invalidated_at_ms: Option<i64>,
+    pub replaced_by_id: Option<i64>,
+}
+
+impl From<&ApiKey> for KeySummary {
+    fn from(value: &ApiKey) -> Self {
+        Self {
+            id: value.id,
+            source: value.source.clone(),
+            model: value.model.clone(),
+            models: value.models.clone(),
+            status: value.status,
+            reported_at_ms: value.reported_at_ms,
+            invalidated_at_ms: value.invalidated_at_ms,
+            replaced_by_id: value.replaced_by_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IngestOutcome {
+    pub record: KeySummary,
+    pub replaced: Option<KeySummary>,
+    pub refreshed: bool,
+    /// Old primary model. Kept for compatibility with older clients.
+    pub model_changed: Option<String>,
+    pub models_changed: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelRule {
+    pub id: i64,
+    pub source: String,
+    pub model: String,
+    pub channel_id: i64,
+    pub enabled: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunStatus {
+    Running,
+    Success,
+    Partial,
+    Failed,
+    Skipped,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Success => "success",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "running" => Some(Self::Running),
+            "success" => Some(Self::Success),
+            "partial" => Some(Self::Partial),
+            "failed" => Some(Self::Failed),
+            "skipped" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Trigger {
+    Manual,
+    Schedule,
+}
+
+impl Trigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Schedule => "schedule",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "manual" => Some(Self::Manual),
+            "schedule" => Some(Self::Schedule),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelApproval {
+    pub channel_id: i64,
+    pub approved_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PushRun {
+    pub id: i64,
+    pub trigger: Trigger,
+    pub schedule: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub status: RunStatus,
+    pub channels_total: i64,
+    pub channels_ok: i64,
+    pub channels_failed: i64,
+    pub keys_pushed: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PushAttempt {
+    pub id: i64,
+    pub run_id: i64,
+    pub channel_id: i64,
+    pub key_count: i64,
+    pub attempts: i64,
+    pub http_status: Option<i64>,
+    pub success: bool,
+    pub response: Option<String>,
+    pub error: Option<String>,
+    pub duration_ms: i64,
+    pub created_at_ms: i64,
+}
