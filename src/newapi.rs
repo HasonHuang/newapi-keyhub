@@ -120,7 +120,7 @@ impl NewApiClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs.max(1)))
             .redirect(Policy::none())
-            .user_agent(concat!("key-buddy/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("newapi-keyhub/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| NewApiError::Network(error.to_string()))?;
         Ok(Self {

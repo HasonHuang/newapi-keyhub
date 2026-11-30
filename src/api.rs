@@ -1236,7 +1236,7 @@ mod tests {
         assert_eq!(response.headers()["x-frame-options"], "DENY");
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(html.contains("Key Buddy"));
+        assert!(html.contains("NewAPI KeyHub"));
         assert!(html.contains("/static/app.js"));
     }
 

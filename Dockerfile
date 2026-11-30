@@ -9,18 +9,18 @@ RUN cargo build --release --locked
 FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata \
-    && addgroup -S -g 10001 keybuddy \
-    && adduser -S -D -H -u 10001 -G keybuddy -h /data keybuddy \
+    && addgroup -S -g 10001 keyhub \
+    && adduser -S -D -H -u 10001 -G keyhub -h /data keyhub \
     && mkdir -p /data \
-    && chown keybuddy:keybuddy /data \
+    && chown keyhub:keyhub /data \
     && chmod 700 /data
 
-COPY --from=builder /app/target/release/key-buddy /usr/local/bin/key-buddy
+COPY --from=builder /app/target/release/newapi-keyhub /usr/local/bin/newapi-keyhub
 
-USER keybuddy
+USER keyhub
 WORKDIR /data
 ENV BIND_ADDR=0.0.0.0:8080 \
-    DATABASE_PATH=/data/keybuddy.db
+    DATABASE_PATH=/data/newapi-keyhub.db
 VOLUME ["/data"]
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/key-buddy"]
+ENTRYPOINT ["/usr/local/bin/newapi-keyhub"]

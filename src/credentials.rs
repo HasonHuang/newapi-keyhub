@@ -13,7 +13,7 @@ pub const SETTING_CREDENTIALS_PATH: &str = "admin_credentials_path";
 pub const CREDENTIALS_FILENAME: &str = "admin_initial_credentials.txt";
 pub const CREDENTIALS_PATH_ENV: &str = "ADMIN_CREDENTIALS_PATH";
 pub const MIN_TOKEN_LEN: usize = 32;
-const CREDENTIALS_MARKER: &str = "# Key Buddy initial admin credentials";
+const CREDENTIALS_MARKER: &str = "# NewAPI KeyHub initial admin credentials";
 
 #[derive(Debug, Default)]
 pub struct CredentialsCleanup {
@@ -130,7 +130,7 @@ pub fn write_credentials_file(path: &Path, token: &str) -> Result<()> {
             .with_context(|| format!("refusing to overwrite unreadable file {}", path.display()))?;
         if !existing.starts_with(CREDENTIALS_MARKER) {
             bail!(
-                "refusing to overwrite {} because it is not a Key Buddy credentials file",
+                "refusing to overwrite {} because it is not a NewAPI KeyHub credentials file",
                 path.display()
             );
         }
@@ -153,7 +153,7 @@ pub fn write_credentials_file(path: &Path, token: &str) -> Result<()> {
     ));
     let content = format!(
         "{CREDENTIALS_MARKER}\n\
-         # Log in with this token, then change it in Settings or run: key-buddy passwd\n\
+         # Log in with this token, then change it in Settings or run: newapi-keyhub passwd\n\
          admin_token={token}\n"
     );
 
@@ -234,7 +234,7 @@ fn remove_credentials_file(path: &Path, cleanup: &mut CredentialsCleanup) {
     };
     if !content.starts_with(CREDENTIALS_MARKER) {
         cleanup.errors.push(format!(
-            "refusing to delete {} because it is not a Key Buddy credentials file",
+            "refusing to delete {} because it is not a NewAPI KeyHub credentials file",
             path.display()
         ));
         return;
@@ -347,12 +347,12 @@ mod tests {
     fn refuses_to_overwrite_an_unrelated_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CREDENTIALS_FILENAME);
-        std::fs::write(&path, "not a key buddy file\n").unwrap();
+        std::fs::write(&path, "not a newapi keyhub file\n").unwrap();
         let error = write_credentials_file(&path, &generate_token()).unwrap_err();
         assert!(error.to_string().contains("refusing to overwrite"));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "not a key buddy file\n"
+            "not a newapi keyhub file\n"
         );
     }
 
@@ -379,12 +379,12 @@ mod tests {
         let db = db();
         db.set_setting(
             SETTING_CREDENTIALS_PATH,
-            "/tmp/key-buddy-test-credentials.txt",
+            "/tmp/newapi-keyhub-test-credentials.txt",
         )
         .unwrap();
         assert_eq!(
             credentials_file_path(&db),
-            PathBuf::from("/tmp/key-buddy-test-credentials.txt")
+            PathBuf::from("/tmp/newapi-keyhub-test-credentials.txt")
         );
     }
 

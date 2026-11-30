@@ -1,12 +1,12 @@
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use key_buddy::api;
-use key_buddy::config::Config;
-use key_buddy::credentials;
-use key_buddy::scheduler;
-use key_buddy::state::init_state;
-use key_buddy::store::Db;
+use newapi_keyhub::api;
+use newapi_keyhub::config::Config;
+use newapi_keyhub::credentials;
+use newapi_keyhub::scheduler;
+use newapi_keyhub::state::init_state;
+use newapi_keyhub::store::Db;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -37,7 +37,7 @@ async fn main() -> ExitCode {
         bind = %config.bind_addr,
         database = %config.database_path.display(),
         timezone = %config.timezone_label(),
-        "starting Key Buddy"
+        "starting NewAPI KeyHub"
     );
 
     let state = match init_state(config.clone()) {
@@ -146,8 +146,8 @@ fn read_new_admin_token() -> anyhow::Result<String> {
 }
 
 fn init_tracing() {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("key_buddy=info,info"));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("newapi_keyhub=info,info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)

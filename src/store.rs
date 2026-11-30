@@ -1691,7 +1691,7 @@ mod tests {
     #[test]
     fn file_database_migrates_once_and_keeps_data() {
         let dir = tempfile::tempdir().unwrap();
-        let path: PathBuf = dir.path().join("data/keybuddy.db");
+        let path: PathBuf = dir.path().join("data/newapi-keyhub.db");
         {
             let db = Db::open(&path).unwrap();
             db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();

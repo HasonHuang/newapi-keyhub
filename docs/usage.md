@@ -1,6 +1,6 @@
-# Key Buddy 使用说明
+# NewAPI KeyHub 使用说明
 
-本文面向 Key Buddy 管理员。文中步骤以 Web 管理台为主。API 细节见 [README](../README.md)。
+本文面向 NewAPI KeyHub 管理员。文中步骤以 Web 管理台为主。API 细节见 [README](../README.md)。
 
 ## 目录
 
@@ -44,7 +44,7 @@
 
 ```bash
 cargo build --release
-./target/release/key-buddy
+./target/release/newapi-keyhub
 ```
 
 首次启动生成管理员令牌和上报令牌。管理员令牌写入 `admin_initial_credentials.txt`。默认位置是可执行文件同级目录。目录不可写时，文件回退到当前工作目录。也可以设置 `ADMIN_CREDENTIALS_PATH` 指定路径。文件权限为 `0600`。
@@ -52,8 +52,8 @@ cargo build --release
 文件内容示例：
 
 ```text
-# Key Buddy initial admin credentials
-# Log in with this token, then change it in Settings or run: key-buddy passwd
+# NewAPI KeyHub initial admin credentials
+# Log in with this token, then change it in Settings or run: newapi-keyhub passwd
 admin_token=<随机令牌>
 ```
 
@@ -71,7 +71,7 @@ cat target/release/admin_initial_credentials.txt
 
 ```bash
 docker compose up -d --build
-docker compose exec key-buddy cat /data/admin_initial_credentials.txt
+docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt
 ```
 
 管理台地址：`http://localhost:8080/`。
@@ -104,19 +104,19 @@ Web 方式：
 命令行方式：
 
 ```bash
-./key-buddy passwd
+./newapi-keyhub passwd
 ```
 
 Docker 方式：
 
 ```bash
-docker compose exec -it key-buddy key-buddy passwd
+docker compose exec -it newapi-keyhub newapi-keyhub passwd
 ```
 
 也可以从标准输入传入令牌：
 
 ```bash
-printf '%s\n' "$NEW_ADMIN_TOKEN" | ./key-buddy passwd
+printf '%s\n' "$NEW_ADMIN_TOKEN" | ./newapi-keyhub passwd
 ```
 
 ## 3. 配置 NewAPI
@@ -606,13 +606,13 @@ API Keys、推送规则、渠道授权、调度和推送记录使用非破坏性
 如果凭据文件存在，重新读取：
 
 ```bash
-docker compose exec key-buddy cat /data/admin_initial_credentials.txt
+docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt
 ```
 
 如果凭据文件已删除且令牌丢失，在有数据库访问权限的主机上重置：
 
 ```bash
-docker compose exec -it key-buddy key-buddy passwd
+docker compose exec -it newapi-keyhub newapi-keyhub passwd
 ```
 
 ### 启动日志显示 NewAPI 未配置

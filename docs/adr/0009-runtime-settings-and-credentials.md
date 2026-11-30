@@ -33,10 +33,10 @@
    - `ADMIN_CREDENTIALS_PATH` 指定时只使用该路径。
    - 否则先尝试可执行文件同级目录，再尝试当前工作目录。
    - Docker 显式设置 `/data/admin_initial_credentials.txt`。
-   - 文件权限 `0600`。文件内容不以 `# Key Buddy initial admin credentials` 开头时拒绝覆盖。
+   - 文件权限 `0600`。文件内容不以 `# NewAPI KeyHub initial admin credentials` 开头时拒绝覆盖。
 6. 管理员令牌只保存 SHA-256 哈希。每个管理请求读取当前哈希并做常量时间比较。修改后旧令牌立即失效。
 7. 设置页修改管理员令牌时，当前浏览器更新 `localStorage`。其他浏览器下一次请求收到 401。
-8. `key-buddy passwd` 从终端无回显读取，或从标准输入读取一行。命令支持 `passwd <令牌>`，但文档建议使用交互或标准输入，避免进程列表泄漏。`passwd` 不创建新数据库。
+8. `newapi-keyhub passwd` 从终端无回显读取，或从标准输入读取一行。命令支持 `passwd <令牌>`，但文档建议使用交互或标准输入，避免进程列表泄漏。`passwd` 不创建新数据库。
 9. 上报令牌保存在数据库，设置页显示、复制和轮换。轮换后旧令牌立即失效。
 10. NewAPI 设置：
     - Host 必须以 `http://` 或 `https://` 开头。

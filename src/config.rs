@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
-pub const DEFAULT_DATABASE_PATH: &str = "data/keybuddy.db";
+pub const DEFAULT_DATABASE_PATH: &str = "data/newapi-keyhub.db";
 pub const DEFAULT_SCHEDULE: &str = "00:00:00";
 
 #[derive(Debug, Clone)]

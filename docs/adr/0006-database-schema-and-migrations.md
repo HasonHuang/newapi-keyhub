@@ -9,7 +9,7 @@
 
 ## 决策
 
-1. 使用 SQLite 单文件数据库。默认路径为 `data/keybuddy.db`。环境变量 `DATABASE_PATH` 可以修改。
+1. 使用 SQLite 单文件数据库。默认路径为 `data/newapi-keyhub.db`。环境变量 `DATABASE_PATH` 可以修改。
 2. 启动时设置以下 PRAGMA：
    - `journal_mode=WAL`
    - `foreign_keys=ON`

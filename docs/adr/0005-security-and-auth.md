@@ -19,7 +19,7 @@
    - 每个管理请求读取当前哈希。Web 修改和 `passwd` 修改立即生效。
    - 修改成功后删除初始凭据文件。
 4. 管理 API 和上报 API 都使用 `Authorization: Bearer <令牌>`。上报令牌和 NewAPI 令牌保存在数据库。
-5. 管理令牌和上报令牌不能相同，至少 32 个字符。管理员令牌允许 Web 修改，也可用 `key-buddy passwd` 修改。上报令牌可在设置页轮换。
+5. 管理令牌和上报令牌不能相同，至少 32 个字符。管理员令牌允许 Web 修改，也可用 `newapi-keyhub passwd` 修改。上报令牌可在设置页轮换。
 6. 上报响应不返回 Key。管理 API 返回完整 Key，仅限已认证管理员。管理台默认遮罩，用户点击后显示。
 7. 所有 API 响应增加 `Cache-Control: no-store`。所有响应增加安全头：
    - CSP：`default-src 'self'`，禁止内联脚本、内联样式、外部资源。

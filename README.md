@@ -1,4 +1,4 @@
-# Key Buddy
+# NewAPI KeyHub
 
 API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、CSS 和 JavaScript。
 
@@ -24,7 +24,7 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 
 ```bash
 cargo build --release
-./target/release/key-buddy
+./target/release/newapi-keyhub
 ```
 
 首次启动会生成管理员令牌，并写入可执行文件同级目录的 `admin_initial_credentials.txt`。如果该目录不可写，文件回退到当前工作目录。也可以用 `ADMIN_CREDENTIALS_PATH` 指定路径。文件权限为 `0600`，内容不写日志。启动日志会打印凭据文件路径，但不打印令牌。
@@ -35,7 +35,7 @@ cargo build --release
 cat target/release/admin_initial_credentials.txt
 ```
 
-如果把二进制复制到当前目录并运行 `./key-buddy`，文件为 `./admin_initial_credentials.txt`。
+如果把二进制复制到当前目录并运行 `./newapi-keyhub`，文件为 `./admin_initial_credentials.txt`。
 
 打开 `http://localhost:8080/`，输入文件中的管理员令牌。
 
@@ -45,7 +45,7 @@ cat target/release/admin_initial_credentials.txt
 
 ```bash
 docker compose up -d --build
-docker compose exec key-buddy cat /data/admin_initial_credentials.txt
+docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt
 ```
 
 管理台地址：`http://localhost:8080/`。
@@ -61,19 +61,19 @@ docker compose exec key-buddy cat /data/admin_initial_credentials.txt
 在设置页修改。也可以运行：
 
 ```bash
-./key-buddy passwd
+./newapi-keyhub passwd
 ```
 
 命令会提示输入新令牌。脚本方式：
 
 ```bash
-printf '%s\n' "$NEW_ADMIN_TOKEN" | ./key-buddy passwd
+printf '%s\n' "$NEW_ADMIN_TOKEN" | ./newapi-keyhub passwd
 ```
 
 修改后旧令牌立即失效，初始凭据文件会被删除。Docker 中运行：
 
 ```bash
-docker compose exec -it key-buddy key-buddy passwd
+docker compose exec -it newapi-keyhub newapi-keyhub passwd
 ```
 
 ## 打包构建产物
@@ -90,7 +90,7 @@ docker compose exec -it key-buddy key-buddy passwd
 cargo build --release --locked
 ```
 
-产物路径为 `target/release/key-buddy`，大小约 5.3 MB。直接运行该文件。
+产物路径为 `target/release/newapi-keyhub`，大小约 5.3 MB。直接运行该文件。
 
 ### macOS arm64
 
@@ -99,7 +99,7 @@ cargo build --release --locked
 ```bash
 cargo build --release --locked --target aarch64-apple-darwin
 mkdir -p dist
-cp target/aarch64-apple-darwin/release/key-buddy dist/key-buddy-macos-arm64
+cp target/aarch64-apple-darwin/release/newapi-keyhub dist/newapi-keyhub-macos-arm64
 ```
 
 ### Linux arm64
@@ -107,9 +107,9 @@ cp target/aarch64-apple-darwin/release/key-buddy dist/key-buddy-macos-arm64
 本机没有 musl 交叉链接器。使用 Docker 构建并提取产物：
 
 ```bash
-docker buildx build --platform linux/arm64 -t key-buddy:arm64 --load .
-id=$(docker create --platform linux/arm64 key-buddy:arm64)
-docker cp "$id:/usr/local/bin/key-buddy" dist/key-buddy-linux-arm64
+docker buildx build --platform linux/arm64 -t newapi-keyhub:arm64 --load .
+id=$(docker create --platform linux/arm64 newapi-keyhub:arm64)
+docker cp "$id:/usr/local/bin/newapi-keyhub" dist/newapi-keyhub-linux-arm64
 docker rm "$id"
 ```
 
@@ -126,7 +126,7 @@ docker compose up -d --build
 或运行：
 
 ```bash
-docker build -t key-buddy:local .
+docker build -t newapi-keyhub:local .
 ```
 
 镜像架构跟随构建机。要指定架构，加 `--platform` 参数。
@@ -146,7 +146,7 @@ docker build -t key-buddy:local .
 1. 启动新版本。数据库自动迁移到版本 3。迁移支持 v1 和 v2 直接升级。
 2. 读取新的管理员令牌：
    - 本机：可执行文件目录或 `ADMIN_CREDENTIALS_PATH` 的 `admin_initial_credentials.txt`。
-   - Docker：`docker compose exec key-buddy cat /data/admin_initial_credentials.txt`。
+   - Docker：`docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt`。
 3. 登录设置页，重新填写 NewAPI Host 和推送令牌。
 4. 在设置页查看新的上报令牌，并更新上报客户端。
 5. 确认旧环境变量已从部署配置中删除。
@@ -175,7 +175,7 @@ docker build -t key-buddy:local .
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `BIND_ADDR` | 否 | `0.0.0.0:8080` | HTTP 监听地址。 |
-| `DATABASE_PATH` | 否 | `data/keybuddy.db` | SQLite 文件路径。 |
+| `DATABASE_PATH` | 否 | `data/newapi-keyhub.db` | SQLite 文件路径。 |
 | `ADMIN_CREDENTIALS_PATH` | 否 | 可执行文件目录 | 首次管理员凭据文件路径。 |
 | `PUSH_SCHEDULES` | 否 | `00:00:00` | 仅首次初始化数据库时使用。之后以管理台配置为准。 |
 | `NEWAPI_TIMEOUT_SECS` | 否 | `15` | 单次 NewAPI 请求超时。 |
@@ -533,7 +533,7 @@ cargo test
   - 临时单 Key 渠道：追加在预检被拒绝，没有写入，渠道 Key 哈希不变。无匹配 Key 时授权返回 409。
   - 渠道 #2 的 Key SHA-256 与可见字段在测试前后一致。临时渠道全部删除。
 - UI headless Chrome 实测：真实 Rust 服务和真实 NewAPI 下 39 项检查通过。覆盖渠道授权页、规则编辑器写入方式、单 Key 追加禁用、推送预览分组、令牌三态、刷新、静态页头、390px 布局。无控制台错误。
-- Docker 实测：`docker compose build` 成功。临时容器使用 18080 端口和临时卷启动。`/healthz` 正常。容器以 uid 10001 运行。`/data` 权限为 `700`，凭据文件和数据库权限为 `600`。测试后删除临时容器和卷。现有 `key-buddy` 容器未重建。
+- Docker 实测：`docker compose build` 成功。临时容器使用 18080 端口和临时卷启动。`/healthz` 正常。容器以 uid 10001 运行。`/data` 权限为 `700`，凭据文件和数据库权限为 `600`。测试后删除临时容器和卷。现有 `newapi-keyhub` 容器未重建。
 
 ## 架构
 

@@ -1,6 +1,6 @@
 'use strict';
 
-/* Key Buddy admin console. Vanilla JS, no build step, no external requests. */
+/* NewAPI KeyHub admin console. Vanilla JS, no build step, no external requests. */
 
 const TOKEN_KEY = 'kb_admin_token';
 const THEME_KEY = 'kb_theme';
@@ -325,7 +325,7 @@ async function switchView(view) {
   const meta = VIEWS[view];
   $('#page-title').textContent = meta.title;
   $('#page-subtitle').textContent = meta.subtitle;
-  document.title = `${meta.title} · Key Buddy`;
+  document.title = `${meta.title} · NewAPI KeyHub`;
 
   $$('.nav-link').forEach((link) => {
     if (link.dataset.view === view) {
