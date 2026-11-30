@@ -59,6 +59,7 @@ const state = {
   channels: [],
   channelMeta: new Map(),
   channelMetaLoaded: false,
+  channelMetaStale: false,
   channelAuth: new Map(),
   channelAuthSummary: null,
   channelAuthHost: '',
@@ -190,6 +191,7 @@ function logout(message = '') {
   state.channelsLoaded = false;
   state.channelMeta.clear();
   state.channelMetaLoaded = false;
+  state.channelMetaStale = false;
   state.channelAuth.clear();
   state.channelAuthSummary = null;
   state.channelAuthHost = '';
@@ -858,8 +860,7 @@ function ruleChip(value) {
 }
 
 function channelLabel(channelId) {
-  const channel = state.channels.find((item) => item.id === channelId);
-  const name = channel ? channel.name : '';
+  const name = channelDisplayName(channelId);
   return `<strong>#${channelId}${name ? ` · ${esc(name)}` : ''}</strong>`;
 }
 
@@ -949,9 +950,20 @@ const RULE_MODE_WARNING = [
   '保存规则不会授权渠道。请到“渠道授权”页完成授权。',
 ];
 
+function channelMetadataFresh() {
+  return state.channelMetaLoaded && !state.channelMetaStale;
+}
+
+function channelDisplayName(channelId) {
+  if (!state.channelMetaLoaded) return '';
+  const channel = state.channelMeta.get(channelId);
+  return channel && channel.name ? channel.name : '';
+}
+
 function channelById(channelId) {
+  if (!channelMetadataFresh()) return null;
   if (!Number.isFinite(channelId) || channelId <= 0) return null;
-  return state.channels.find((channel) => channel.id === channelId) || null;
+  return state.channelMeta.get(channelId) || null;
 }
 
 function appendModeAvailability(channelId) {
@@ -968,15 +980,22 @@ function appendModeAvailability(channelId) {
 function openRuleModal(rule = null) {
   const editing = Boolean(rule);
   const initialMode = rule && rule.key_mode === 'append' ? 'append' : 'replace';
-  const channelOptions = state.channels
-    .map(
-      (channel) =>
-        `<option value="${channel.id}" ${rule && rule.channel_id === channel.id ? 'selected' : ''}>#${channel.id} · ${esc(channel.name)}</option>`,
-    )
-    .join('');
-  const channelNotice = state.channelsLoaded
+  const metadataFresh = channelMetadataFresh();
+  const channelOptions = metadataFresh
+    ? state.channels
+        .map(
+          (channel) =>
+            `<option value="${channel.id}" ${rule && rule.channel_id === channel.id ? 'selected' : ''}>#${channel.id} · ${esc(channel.name)}</option>`,
+        )
+        .join('')
+    : '';
+  const channelNotice = metadataFresh
     ? ''
-    : '<p class="field-hint">无法从 NewAPI 读取渠道列表。请手动输入渠道 ID。</p>';
+    : `<p class="field-hint">${
+        state.channelMetaStale
+          ? '渠道列表可能不是最新。请手动输入渠道 ID。'
+          : '无法从 NewAPI 读取渠道列表。请手动输入渠道 ID。'
+      }</p>`;
 
   const body = `<form id="rule-form" class="modal-form" novalidate>
     ${editing ? `<input type="hidden" id="rule-id" value="${rule.id}">` : ''}
@@ -995,7 +1014,7 @@ function openRuleModal(rule = null) {
     <div class="form-row">
       <div class="field">
         <label for="rule-channel-select">从 NewAPI 选择渠道</label>
-        <select id="rule-channel-select" ${state.channels.length ? '' : 'disabled'}>
+        <select id="rule-channel-select" ${metadataFresh && state.channels.length ? '' : 'disabled'}>
           <option value="">手动输入渠道 ID</option>
           ${channelOptions}
         </select>
@@ -1004,6 +1023,7 @@ function openRuleModal(rule = null) {
       <div class="field">
         <label for="rule-channel">渠道 ID <span class="required">*</span></label>
         <input id="rule-channel" name="channel_id" type="number" min="1" step="1" inputmode="numeric" value="${rule ? rule.channel_id : ''}" placeholder="例如 2" required>
+        <p class="field-hint" id="rule-channel-capability">模式未知</p>
       </div>
     </div>
     <fieldset class="mode-fieldset" id="rule-mode-fieldset">
@@ -1136,6 +1156,12 @@ function openRuleModal(rule = null) {
     const channelId = Number(channelInput.value);
     const validChannel = Number.isInteger(channelId) && channelId > 0;
     const availability = appendModeAvailability(validChannel ? channelId : 0);
+    const capability = $('#rule-channel-capability');
+    if (capability) {
+      capability.textContent = channelCapabilityLabel(
+        validChannel ? channelById(channelId) : null,
+      );
+    }
     const sameOriginalChannel = editing && rule && channelId === rule.channel_id;
     const preserveAppend =
       editing && initialMode === 'append' && sameOriginalChannel;
@@ -1148,8 +1174,8 @@ function openRuleModal(rule = null) {
       selected = 'replace';
     }
 
-    appendInput.disabled = !appendEnabled;
-    appendOption.classList.toggle('is-disabled', !appendEnabled);
+    appendInput.disabled = !availability.allowed;
+    appendOption.classList.toggle('is-disabled', appendInput.disabled);
 
     const note = $('#rule-mode-append-note');
     if (!availability.allowed && validChannel) {
@@ -1803,8 +1829,13 @@ async function loadAuthorizations(seq = state.viewSeq, refresh = false) {
   if (channelsResult.status === 'rejected') {
     const error = channelsResult.reason;
     if (error instanceof ApiError && error.status === 401) throw error;
-    if (!keepOldChannels) {
+    if (keepOldChannels) {
+      state.channelMetaStale = true;
+    } else {
+      state.channelMeta.clear();
+      state.channels = [];
       state.channelMetaLoaded = false;
+      state.channelMetaStale = false;
       state.channelsLoaded = false;
     }
     if (refresh) refreshError = refreshError || error;
@@ -1812,6 +1843,7 @@ async function loadAuthorizations(seq = state.viewSeq, refresh = false) {
     const items = (channelsResult.value && channelsResult.value.items) || [];
     state.channelMeta = new Map(items.map((item) => [item.id, item]));
     state.channelMetaLoaded = true;
+    state.channelMetaStale = false;
     state.channels = items;
     state.channelsLoaded = true;
   }
@@ -1881,7 +1913,7 @@ function renderAuthorizations() {
   const summary = state.channelAuthSummary || {};
   countLabel.textContent = `共 ${formatNumber(items.length)} 个渠道，${formatNumber(summary.actionable_total || 0)} 个待处理${
     filter === 'all' ? '' : `，当前筛选 ${formatNumber(filtered.length)} 个`
-  }。`;
+  }${state.channelMetaStale ? ' · 渠道模式数据可能不是最新' : ''}。`;
 
   if (!filtered.length) {
     body.innerHTML = '';
@@ -1918,6 +1950,12 @@ function authorizationRow(item) {
 
 function authorizationActions(item) {
   if (item.state === 'ready_to_authorize' || item.state === 'requires_reauthorization') {
+    if (!state.channelAuthConfigured) {
+      return `<div class="auth-actions">
+        <span class="auth-reason">先配置 NewAPI</span>
+        <a class="btn btn-sm btn-secondary" href="#/settings">前往设置</a>
+      </div>`;
+    }
     const pushability = authorizationPushability(item);
     if (pushability.pushable) {
       const label = item.state === 'requires_reauthorization' ? '重新授权' : '预览并授权';
@@ -1944,19 +1982,18 @@ function authorizationActions(item) {
   return '<a class="btn btn-sm btn-ghost" href="#/rules">查看规则</a>';
 }
 
-function authorizationPushability(item) {
-  const meta = state.channelMetaLoaded ? state.channelMeta.get(item.channel_id) : null;
+function channelPushability(keyMode, matchingKeyCount, meta) {
   const isMultiKey = meta ? meta.is_multi_key : null;
 
-  if (item.key_mode === 'append') {
+  if (keyMode === 'append') {
     if (isMultiKey === true) return { pushable: true, reason: '' };
     return {
       pushable: false,
       reason: isMultiKey === false ? '单 Key 渠道不支持追加' : '无法确认渠道模式',
     };
   }
-  if (item.key_mode === 'replace') {
-    if (isMultiKey === false && Number(item.matching_key_count) > 1) {
+  if (keyMode === 'replace') {
+    if (isMultiKey === false && Number(matchingKeyCount) > 1) {
       return { pushable: false, reason: '单 Key 渠道不能写入多个 Key' };
     }
     return { pushable: true, reason: '' };
@@ -1964,8 +2001,20 @@ function authorizationPushability(item) {
   return { pushable: false, reason: '' };
 }
 
+function authorizationPushability(item) {
+  const meta = channelById(item.channel_id);
+  return channelPushability(item.key_mode, item.matching_key_count, meta);
+}
+
+function previewChannelPushability(channel) {
+  const count = Number.isFinite(Number(channel.matching_key_count))
+    ? Number(channel.matching_key_count)
+    : (channel.keys || []).length;
+  return channelPushability(channel.key_mode, count, channelById(channel.channel_id));
+}
+
 function channelCapabilityLabel(meta) {
-  if (!state.channelMetaLoaded || !meta) return '模式未知';
+  if (!channelMetadataFresh() || !meta) return '模式未知';
   if (meta.is_multi_key === true) {
     const size = Number(meta.multi_key_size);
     return Number.isFinite(size) && size > 0 ? `多 Key · ${formatNumber(size)} 个 Key` : '多 Key';
@@ -2020,7 +2069,7 @@ function updateChannelAuthBadge() {
   let count = 0;
   if (state.channelAuthLoaded && !state.channelAuthError && summary) {
     count = Number(summary.actionable_total) || 0;
-    if (state.channelMetaLoaded) {
+    if (channelMetadataFresh()) {
       for (const item of state.channelAuth.values()) {
         if (
           item.state !== 'ready_to_authorize' &&
@@ -2066,12 +2115,25 @@ async function revokeChannelAuth(channelId) {
   if (!confirmed) return;
   try {
     await adminApi(`/channels/${channelId}/approval`, { method: 'DELETE' });
-    toast(`渠道 #${channelId} 的授权已撤销。`, 'warning');
-    await loadAuthorizations();
-    await loadStatsQuietly();
   } catch (err) {
     toast(err.message, 'error');
+    return;
   }
+
+  let refreshFailed = false;
+  try {
+    await loadAuthorizations(state.viewSeq, true);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) return;
+    refreshFailed = true;
+  }
+  await loadStatsQuietly();
+  if (state.view === 'rules') renderRules();
+  const revoked = `渠道 #${channelId} 的授权已撤销。`;
+  toast(
+    refreshFailed ? `${revoked} 但刷新失败，页面可能不是最新。请手动刷新。` : revoked,
+    'warning',
+  );
 }
 
 async function openChannelAuth(channelId) {
@@ -2095,7 +2157,7 @@ async function openChannelAuth(channelId) {
   const item = state.channelAuth.get(channelId) || null;
   const meta = state.channelMetaLoaded ? state.channelMeta.get(channelId) : null;
   const host = (preview.host || '').trim();
-  const hostMissing = !host;
+  const hostMissing = !state.channelAuthConfigured || !host;
   const mode = previewChannel.key_mode;
   const enabledRules = (item ? item.rules || [] : []).filter((rule) => rule.enabled);
   const warningBlocks = [];
@@ -2177,14 +2239,6 @@ async function openChannelAuth(channelId) {
             method: 'PUT',
             body: { expected_host: host, expected_key_mode: mode },
           });
-          await loadAuthorizations();
-          await loadStatsQuietly();
-          toast(
-            previewChannel.requires_reauthorization
-              ? `渠道 #${channelId} 已重新授权。`
-              : `渠道 #${channelId} 已授权。`,
-          );
-          return true;
         } catch (err) {
           const stale =
             err instanceof ApiError &&
@@ -2197,11 +2251,30 @@ async function openChannelAuth(channelId) {
             toast('渠道状态已变化，请重新预览并授权。', 'warning');
             await loadAuthorizations().catch(() => {});
             await loadStatsQuietly();
+            if (state.view === 'rules') renderRules();
             return false;
           }
           toast(err.message, 'error');
           return false;
         }
+
+        let refreshFailed = false;
+        try {
+          await loadAuthorizations(state.viewSeq, true);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) return true;
+          refreshFailed = true;
+        }
+        await loadStatsQuietly();
+        if (state.view === 'rules') renderRules();
+        const saved = previewChannel.requires_reauthorization
+          ? `渠道 #${channelId} 已重新授权。`
+          : `渠道 #${channelId} 已授权。`;
+        toast(
+          refreshFailed ? `${saved} 但刷新失败，页面可能不是最新。请手动刷新。` : saved,
+          refreshFailed ? 'warning' : 'success',
+        );
+        return true;
       },
     });
   }
@@ -2230,14 +2303,17 @@ function previewKeyCount(channels) {
   return channels.reduce((sum, channel) => sum + ((channel.keys || []).length), 0);
 }
 
-function previewChannelCard(channel, authLabel = '') {
+function previewChannelCard(channel, authLabel = '', reason = '') {
   const keys = channel.keys || [];
   const visible = keys.slice(0, 5);
   const more = keys.length - visible.length;
-  const meta = channelById(channel.channel_id);
-  const name = meta && meta.name ? ` · ${esc(meta.name)}` : '';
+  const name = channelDisplayName(channel.channel_id);
+  const nameSuffix = name ? ` · ${esc(name)}` : '';
   const reauthNote = channel.requires_reauthorization
     ? `<span class="preview-mode-note">当前${keyModeText(channel.key_mode)}，已授权${keyModeText(channel.approved_key_mode)}</span>`
+    : '';
+  const reasonNote = reason
+    ? `<span class="preview-mode-note">${esc(reason)}</span>`
     : '';
   const authAction = authLabel
     ? `<button type="button" class="btn btn-sm btn-secondary" data-preview-auth="${channel.channel_id}">${authLabel}</button>`
@@ -2245,9 +2321,10 @@ function previewChannelCard(channel, authLabel = '') {
   return `<div class="preview-channel">
     <div class="preview-channel-head">
       <div class="preview-channel-title">
-        <strong>#${channel.channel_id}${name}</strong>
+        <strong>#${channel.channel_id}${nameSuffix}</strong>
         ${keyModeChip(channel.key_mode)}
         ${reauthNote}
+        ${reasonNote}
       </div>
       <div class="preview-channel-actions">
         <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
@@ -2270,7 +2347,7 @@ function previewChannelCard(channel, authLabel = '') {
   </div>`;
 }
 
-function previewGroup(title, hint, channels, authLabel = '') {
+function previewGroup(title, hint, channels, authLabel = '', reasonFor = null) {
   return `<section class="preview-group" aria-label="${escAttr(title)}">
     <div class="preview-group-head">
       <strong>${title}</strong>
@@ -2279,7 +2356,13 @@ function previewGroup(title, hint, channels, authLabel = '') {
     ${
       channels.length
         ? `<div class="preview-group-list">${channels
-            .map((channel) => previewChannelCard(channel, authLabel))
+            .map((channel) =>
+              previewChannelCard(
+                channel,
+                authLabel,
+                reasonFor ? reasonFor(channel) : '',
+              ),
+            )
             .join('')}</div>`
         : '<p class="preview-group-empty">没有渠道。</p>'
     }
@@ -2346,13 +2429,21 @@ async function startPushFlow() {
     return;
   }
 
-  const pushChannels = channels.filter(
-    (channel) => channel.approved && !channel.requires_reauthorization,
-  );
-  const skipChannels = channels.filter(
-    (channel) => !channel.approved && !channel.requires_reauthorization,
-  );
-  const reauthChannels = channels.filter((channel) => channel.requires_reauthorization);
+  const pushChannels = [];
+  const skipChannels = [];
+  const reauthChannels = [];
+  const unpushableChannels = [];
+  for (const channel of channels) {
+    if (!previewChannelPushability(channel).pushable) {
+      unpushableChannels.push(channel);
+    } else if (channel.requires_reauthorization) {
+      reauthChannels.push(channel);
+    } else if (channel.approved) {
+      pushChannels.push(channel);
+    } else {
+      skipChannels.push(channel);
+    }
+  }
 
   const pushReplace = pushChannels.some((channel) => channel.key_mode === 'replace');
   const pushAppend = pushChannels.some((channel) => channel.key_mode === 'append');
@@ -2370,7 +2461,7 @@ async function startPushFlow() {
     ${
       pushChannels.length
         ? ''
-        : '<div class="notice notice-info"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><p>没有已授权渠道可推送。请先处理“将跳过”或“需要重新授权”中的渠道。</p></div>'
+        : '<div class="notice notice-info"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><p>没有可推送渠道。请先处理“不可推送”“将跳过”或“需要重新授权”中的渠道。</p></div>'
     }
     ${warningBlocks.map(warningNotice).join('')}
     <div class="preview-groups">
@@ -2378,6 +2469,13 @@ async function startPushFlow() {
         '将推送',
         `${formatNumber(pushChannels.length)} 个渠道，${formatNumber(previewKeyCount(pushChannels))} 个 Key`,
         pushChannels,
+      )}
+      ${previewGroup(
+        '不可推送',
+        `${formatNumber(unpushableChannels.length)} 个渠道，${formatNumber(previewKeyCount(unpushableChannels))} 个 Key，不会写入`,
+        unpushableChannels,
+        '',
+        (channel) => previewChannelPushability(channel).reason,
       )}
       ${previewGroup(
         '将跳过',
