@@ -25,6 +25,8 @@ pub struct PreviewChannel {
     pub requires_reauthorization: bool,
     pub keys: Vec<GroupedKey>,
     pub matching_key_count: i64,
+    pub replace_key_count: i64,
+    pub append_key_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +118,8 @@ pub fn preview(db: &Db) -> Result<PushPreview> {
                 key_mode: channel.key_mode,
                 requires_reauthorization: state == PushAuthorizationState::RequiresReauthorization,
                 matching_key_count: channel.keys.len() as i64,
+                replace_key_count: channel.replace_key_count,
+                append_key_count: channel.append_key_count,
                 keys: channel.keys,
             }
         })
@@ -160,6 +164,8 @@ pub struct AuthorizationItem {
     pub approved_key_mode: Option<KeyMode>,
     pub key_mode: Option<KeyMode>,
     pub matching_key_count: i64,
+    pub replace_key_count: i64,
+    pub append_key_count: i64,
     pub enabled_rule_count: i64,
     pub disabled_rule_count: i64,
     pub state: AuthorizationState,
@@ -222,13 +228,18 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
     let snapshot = db.plan_snapshot()?;
     let plan = build_plan(&snapshot.keys, &snapshot.rules);
 
-    let plan_channels: HashMap<i64, (KeyMode, i64)> = plan
+    let plan_channels: HashMap<i64, (KeyMode, i64, i64, i64)> = plan
         .channels
         .iter()
         .map(|channel| {
             (
                 channel.channel_id,
-                (channel.key_mode, channel.keys.len() as i64),
+                (
+                    channel.key_mode,
+                    channel.keys.len() as i64,
+                    channel.replace_key_count,
+                    channel.append_key_count,
+                ),
             )
         })
         .collect();
@@ -257,10 +268,12 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
             .unwrap_or_default();
         let enabled_rule_count = rules.iter().filter(|rule| rule.enabled).count() as i64;
         let disabled_rule_count = rules.len() as i64 - enabled_rule_count;
-        let (key_mode, matching_key_count) = plan_channels
+        let (key_mode, matching_key_count, replace_key_count, append_key_count) = plan_channels
             .get(&channel_id)
-            .map(|(mode, count)| (Some(*mode), *count))
-            .unwrap_or((None, 0));
+            .map(|(mode, count, replace_count, append_count)| {
+                (Some(*mode), *count, *replace_count, *append_count)
+            })
+            .unwrap_or((None, 0, 0, 0));
         let approval = approvals.get(&channel_id).copied();
         let approved = approval.is_some();
         let approved_key_mode = approval.map(|approval| approval.approved_key_mode);
@@ -283,6 +296,8 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
             approved_key_mode,
             key_mode,
             matching_key_count,
+            replace_key_count,
+            append_key_count,
             enabled_rule_count,
             disabled_rule_count,
             state,
@@ -1170,10 +1185,34 @@ mod tests {
         assert_eq!(channel.key_mode, KeyMode::Replace);
         assert!(!channel.requires_reauthorization);
         assert_eq!(channel.matching_key_count, 1);
+        assert_eq!(channel.replace_key_count, 1);
+        assert_eq!(channel.append_key_count, 0);
         assert_eq!(preview.unapproved_channel_ids, vec![2]);
         assert!(preview.requires_reauthorization_channel_ids.is_empty());
         assert_eq!(preview.unmatched.len(), 1);
         assert_eq!(preview.total_active_keys, 2);
+    }
+
+    #[test]
+    fn preview_and_authorization_expose_replace_and_append_counts() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        ingest(&db, "sk-b", "src-b", "m1", 2_000);
+        rule_with_mode(&db, "src-*", "m1", 2, KeyMode::Replace);
+        rule_with_mode(&db, "*-a", "m1", 2, KeyMode::Append);
+
+        let preview = preview(&db).unwrap();
+        let channel = &preview.channels[0];
+        assert_eq!(channel.key_mode, KeyMode::Replace);
+        assert_eq!(channel.matching_key_count, 2);
+        assert_eq!(channel.replace_key_count, 2);
+        assert_eq!(channel.append_key_count, 1);
+
+        let overview = authorization_overview(&db).unwrap();
+        let item = &overview.items[0];
+        assert_eq!(item.matching_key_count, 2);
+        assert_eq!(item.replace_key_count, 2);
+        assert_eq!(item.append_key_count, 1);
     }
 
     #[test]

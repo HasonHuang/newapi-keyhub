@@ -416,6 +416,11 @@ a {
   font-size: 12px;
 }
 
+.field-success {
+  color: var(--success);
+  font-size: 12px;
+}
+
 .form-error {
   margin: 0;
   padding: 10px 12px;
@@ -1840,6 +1845,11 @@ textarea:disabled {
   flex-wrap: wrap;
 }
 
+.form-actions .field-hint {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 .setting-row {
   display: flex;
   align-items: center;
@@ -2222,6 +2232,64 @@ textarea:disabled {
   font-weight: 650;
 }
 
+.preview-summary-secondary {
+  margin-top: -6px;
+}
+
+.preview-rollup {
+  margin: -6px 0 14px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.preview-rollup strong {
+  color: var(--text);
+}
+
+.preview-more {
+  border-top: 1px solid var(--border);
+}
+
+.preview-more > summary,
+.preview-unmatched > summary {
+  padding: 9px 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.preview-more > summary:hover,
+.preview-unmatched > summary:hover {
+  color: var(--text);
+}
+
+.preview-more .preview-keys {
+  border-top: 1px solid var(--border);
+}
+
+.preview-unmatched {
+  margin-top: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.preview-unmatched .preview-channel {
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.preview-unmatched .preview-keys {
+  max-height: 260px;
+}
+
 .preview-list {
   display: grid;
   gap: 8px;
@@ -2460,6 +2528,15 @@ textarea:disabled {
 .preview-mode-note {
   color: var(--text-muted);
   font-size: 12px;
+}
+
+.channel-ledger {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .panel-note-warning {

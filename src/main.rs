@@ -131,7 +131,7 @@ fn read_new_admin_token() -> anyhow::Result<String> {
         return Ok(token);
     }
     if std::io::stdin().is_terminal() {
-        let first = rpassword::prompt_password("新管理员令牌（至少 32 字符）: ")?;
+        let first = rpassword::prompt_password("新管理员令牌（至少 6 字符，建议 32 位以上）: ")?;
         let second = rpassword::prompt_password("再次输入: ")?;
         if first != second {
             anyhow::bail!("两次输入不一致");

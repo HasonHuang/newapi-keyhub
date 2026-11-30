@@ -110,7 +110,7 @@
           <button type="button" class="btn btn-icon btn-ghost" id="logout-btn" aria-label="退出登录" title="退出登录">
             <svg class="icon" aria-hidden="true"><use href="#i-logout"></use></svg>
           </button>
-          <span id="version-label" class="version-label">v0.3.0</span>
+          <span id="version-label" class="version-label">v0.4.0</span>
         </div>
       </div>
     </aside>
@@ -190,7 +190,8 @@
             <p class="panel-note" id="ingest-auth-note">上报接口要求 Bearer Token。请登录后在设置页查看上报令牌。</p>
             <div class="quick-actions">
               <button type="button" class="btn btn-secondary btn-sm" id="quick-add-key"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加 Key</button>
-              <button type="button" class="btn btn-primary btn-sm" id="quick-push"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>立即推送</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="preview-push" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>预览推送</button>
+              <button type="button" class="btn btn-primary btn-sm" id="quick-push" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>立即推送</button>
             </div>
           </section>
         </div>
@@ -248,11 +249,12 @@
       <section id="view-rules" class="view" data-view-panel="rules" hidden aria-labelledby="page-title">
         <div class="notice notice-info">
           <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送按渠道汇总：同一渠道存在覆盖规则时覆盖优先，追加规则的 Key 并入。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。</p>
+          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送按渠道汇总：任一启用覆盖规则命中 Key 时，整个渠道按覆盖写入，追加命中的 Key 也写入；无覆盖命中时只追加。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。</p>
         </div>
         <div class="toolbar">
           <div class="toolbar-fields"><p class="muted" id="rules-count-label">加载中…</p></div>
           <div class="toolbar-actions">
+            <button type="button" class="btn btn-secondary" id="rules-preview-push" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>预览推送</button>
             <button type="button" class="btn btn-secondary" id="rules-refresh" aria-label="刷新列表"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
             <button type="button" class="btn btn-primary" id="rules-add-btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>新增规则</button>
           </div>
@@ -308,7 +310,7 @@
           <div class="table-scroll">
             <table class="data-table">
               <caption class="sr-only">渠道授权状态</caption>
-              <thead><tr><th scope="col">渠道</th><th scope="col">规则</th><th scope="col">匹配 Key</th><th scope="col">当前方式</th><th scope="col">授权方式</th><th scope="col">状态</th><th scope="col" class="cell-actions">操作</th></tr></thead>
+              <thead><tr><th scope="col">渠道</th><th scope="col">规则</th><th scope="col">写入 Key</th><th scope="col">当前方式</th><th scope="col">授权方式</th><th scope="col">状态</th><th scope="col" class="cell-actions">操作</th></tr></thead>
               <tbody id="channels-tbody"><tr><td colspan="7" class="table-placeholder"><span class="spinner"></span> 加载中…</td></tr></tbody>
             </table>
           </div>
@@ -401,8 +403,8 @@
                 <div class="field">
                   <label for="newapi-token">NewAPI 推送令牌</label>
                   <div class="input-group">
-                    <input id="newapi-token" name="newapi_token" type="&#112;assword" autocomplete="new-&#112;assword" spellcheck="false" placeholder="未保存令牌" aria-describedby="newapi-token-state newapi-token-error" disabled>
-                    <button type="button" class="btn btn-icon btn-ghost" id="newapi-token-toggle" aria-label="显示令牌" aria-pressed="false" disabled>
+                    <input id="newapi-token" name="newapi_token" type="&#112;assword" autocomplete="new-&#112;assword" spellcheck="false" placeholder="粘贴 NewAPI 令牌" aria-describedby="newapi-token-state newapi-token-error">
+                    <button type="button" class="btn btn-icon btn-ghost" id="newapi-token-toggle" aria-label="显示令牌" aria-pressed="false">
                       <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
                     </button>
                   </div>
@@ -410,34 +412,10 @@
                   <p class="field-error" id="newapi-token-error" role="alert" hidden></p>
                 </div>
               </div>
-              <fieldset class="mode-fieldset" id="newapi-token-mode">
-                <legend>令牌保存方式</legend>
-                <div class="mode-options">
-                  <label class="mode-option" id="newapi-token-mode-keep-option">
-                    <input type="radio" name="newapi_token_mode" id="newapi-token-mode-keep" value="keep" checked>
-                    <span class="mode-option-copy">
-                      <span class="mode-option-title"><strong>保留已保存令牌（不修改）</strong></span>
-                      <small class="mode-option-note">保存时只更新 Host，不发送令牌。</small>
-                    </span>
-                  </label>
-                  <label class="mode-option" id="newapi-token-mode-replace-option">
-                    <input type="radio" name="newapi_token_mode" id="newapi-token-mode-replace" value="replace">
-                    <span class="mode-option-copy">
-                      <span class="mode-option-title"><strong>替换为新令牌</strong></span>
-                      <small class="mode-option-note">输入新令牌后保存，旧令牌立即失效。</small>
-                    </span>
-                  </label>
-                  <label class="mode-option is-disabled" id="newapi-token-mode-delete-option">
-                    <input type="radio" name="newapi_token_mode" id="newapi-token-mode-delete" value="delete" disabled>
-                    <span class="mode-option-copy">
-                      <span class="mode-option-title"><strong>清除已保存令牌</strong></span>
-                      <small class="mode-option-note">保存前需要确认。渠道列表和推送将不可用，直到重新填写。</small>
-                    </span>
-                  </label>
-                </div>
-              </fieldset>
               <div class="form-actions">
-                <button type="button" class="btn btn-primary" id="newapi-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span id="newapi-save-label">保存连接</span></button>
+                <button type="button" class="btn btn-secondary" id="newapi-test"><svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg><span>测试连接</span></button>
+                <button type="button" class="btn btn-primary" id="newapi-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>保存连接</span></button>
+                <p class="field-hint" id="newapi-test-result" role="status" aria-live="polite"></p>
               </div>
               <div class="notice notice-warning">
                 <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
@@ -491,7 +469,7 @@
               <div class="form-row">
                 <div class="field">
                   <label for="admin-new-token">新令牌</label>
-                  <input id="admin-new-token" name="new_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="至少 32 个字符">
+                  <input id="admin-new-token" name="new_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="至少 6 个字符，建议 32 位以上">
                 </div>
                 <div class="field">
                   <label for="admin-confirm-token">再次输入</label>

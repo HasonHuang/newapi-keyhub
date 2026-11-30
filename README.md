@@ -10,8 +10,10 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 - 同一来源只保留最新 Key。旧 Key 自动作废，并保留历史。
 - 推送规则：来源 + 模型 → NewAPI 渠道 ID。支持通配符 `*`。
 - 每条规则必选写入方式：覆盖（`replace`）或追加（`append`）。
-- 按渠道汇总规则：先计算覆盖 Key 集合 R 和追加 Key 集合 A，再每渠道写入一次。
+- 按渠道汇总规则：先计算覆盖 Key 集合 R 和追加 Key 集合 A，再每渠道写入一次。界面显示“覆盖命中 + 追加命中 → 写入”结果账本。
+- 推送前核对：概览和规则页提供只读预览。汇总可推送、待授权、需重新授权、不可推送渠道，并列出未匹配 Key。
 - 渠道授权页：按 NewAPI Host + 渠道授权。支持撤销和重新授权。
+- NewAPI 连接测试：保存 Host 或新令牌前检查连通性。令牌留空保持不变，输入新令牌则替换。
 - 定时推送：支持多个 `HH:MM:SS` 或 cron。
 - 管理台：概览、Key、规则、渠道授权、调度、推送记录、设置。
 - 列表页刷新按钮：保留搜索、筛选和页码。刷新失败时保留旧数据。
@@ -39,7 +41,7 @@ cat target/release/admin_initial_credentials.txt
 
 打开 `http://localhost:8080/`，输入文件中的管理员令牌。
 
-登录后进入“设置”，填写 NewAPI Host 与推送令牌。保存后立即生效，不需要重启。上报令牌也在设置页查看或轮换。然后到“渠道授权”页预览并授权目标渠道。授权不会立即推送。
+登录后进入“设置”，填写 NewAPI Host 与推送令牌。保存后立即生效，不需要重启。上报令牌也在设置页查看或轮换。然后到“渠道授权”页预览并授权目标渠道。授权不会立即推送。推送前可在概览或规则页点击“预览推送”核对 Key 和渠道结果。
 
 ### 2. Docker 运行
 
@@ -296,20 +298,30 @@ final = R ∪ A
 ```
 
 - 一个渠道一次推送只发一个 `PUT /api/channel/`。多个规则不会产生多次写入。
-- 覆盖优先。R 非空时，渠道使用覆盖。追加规则的 Key 也并入 final，一起替换。
+- 有覆盖命中时，整渠道按覆盖写入。R 非空时，渠道使用覆盖。追加规则的 Key 也并入 final，一起替换。
 - 同一 Key 同时命中覆盖规则和追加规则时，只出现一次，并按覆盖处理。
 - R 为空、A 非空时，渠道使用追加。旧 Key 保留。
 - 覆盖规则没有匹配 Key 时，不触发覆盖。不能只靠追加 Key 去替换渠道。
 - 没有匹配 Key 的渠道不进入推送计划。
 
-规则编辑器显示当前规则的方式。它也会提示同渠道其他规则的方式。保存不会阻止混合方式。推送预览显示最终方式和最终 Key 列表。
+界面显示渠道结果账本：
+
+```text
+覆盖命中 3 + 追加命中 2 → 写入 5（去重 0）
+方式：覆盖。名单外的旧 Key 将删除。
+```
+
+“覆盖命中”是 R 的 Key 数。“追加命中”是 A 的 Key 数。“写入”是 final 的 Key 数。去重数是 `R + A - final`。
+
+规则编辑器显示当前渠道结果。它也会提示同渠道其他规则的方式。保存不会阻止混合方式。推送预览显示最终方式、结果账本和最终 Key 列表。
 
 ### 覆盖和追加
 
-- 覆盖（`replace`）：整体替换渠道的 Key 列表。未被本服务管理的 Key 会丢失。
-- 追加（`append`）：只添加 Key，不删除旧 Key。已作废的 Key、旧 Key 和人工添加的 Key 都会保留。
+- 覆盖（`replace`）：重置触发器。本渠道任一启用覆盖规则命中 Key 时，整渠道替换。未被本服务管理的 Key 会丢失。
+- 追加（`append`）：仅当本渠道无覆盖命中时保留旧 Key。有覆盖命中时，旧 Key 仍会丢失。
+- 追加只添加 Key。不删除旧 Key。已作废的 Key、旧 Key 和人工添加的 Key 都会保留。
 - 服务发送的 Key 列表内部去重。NewAPI 多 Key 渠道也会去重。
-- 需要清理追加留下的旧 Key 时，请改用覆盖，或在 NewAPI 中手动处理。
+- 需要清理追加留下的旧 Key 时，请让本渠道出现覆盖命中，或在 NewAPI 中手动处理。
 
 ### 渠道授权
 
@@ -329,7 +341,7 @@ final = R ∪ A
 | 已授权 · 无推送计划 | 授权仍有效，但当前没有启用规则。 |
 | 需要重新授权 | 当前计划使用覆盖，但原授权是追加。推送会跳过该渠道。 |
 
-授权弹窗显示 Host、渠道、启用规则、匹配 Key 和当前写入方式。授权请求提交 `expected_host` 和 `expected_key_mode`。服务重新计算计划。值不一致时返回 409。前端提示重新预览。
+授权弹窗显示 Host、渠道、启用规则、结果账本、写入 Key 和当前写入方式。授权请求提交 `expected_host` 和 `expected_key_mode`。服务重新计算计划。值不一致时返回 409。前端提示重新预览。
 
 授权模式单调不降级：
 
@@ -438,7 +450,8 @@ final = R ∪ A
 | --- | --- |
 | `GET /api/admin/me` | 验证令牌。 |
 | `GET /api/admin/stats` | 概览、配置、渠道授权汇总、下次推送。 |
-| `GET/PUT /api/admin/settings` | 读取或保存 NewAPI Host 与令牌。GET 同时返回上报令牌。令牌支持保留、替换、删除。设置 `newapi_token` 和 `clear_newapi_token: true` 不能同时提交；同时提交返回 400。Host 变更清除全部渠道授权。删除令牌保留授权。 |
+| `GET/PUT /api/admin/settings` | 读取或保存 NewAPI Host 与令牌。GET 同时返回上报令牌。空 `newapi_token` 保留已保存令牌；非空值替换令牌。`clear_newapi_token: true` 仍可用于 API 清除。设置 `newapi_token` 和 `clear_newapi_token: true` 不能同时提交；同时提交返回 400。Host 变更清除全部渠道授权。清除令牌保留授权。 |
+| `POST /api/admin/newapi/test` | 测试 NewAPI 连接。body 可带 `newapi_host` 和 `newapi_token`；缺省值使用已保存设置。返回渠道数，不保存设置。连接失败返回 502。 |
 | `POST /api/admin/admin-token` | 修改管理员令牌。body `{"new_token":"..."}`。 |
 | `POST /api/admin/ingest-token/rotate` | 轮换上报令牌。旧令牌立即失效。 |
 | `GET /api/admin/keys?status=active&q=&limit=50&offset=0` | Key 列表。 |
@@ -450,9 +463,9 @@ final = R ∪ A
 | `GET/PUT /api/admin/schedules` | 读取/保存调度。 |
 | `GET /api/admin/runs` | 推送记录。 |
 | `GET /api/admin/runs/{id}` | 推送详情与渠道结果。 |
-| `GET /api/admin/push/preview` | 推送预览。含授权状态、当前写入方式、匹配 Key 数、重新授权标记。 |
+| `GET /api/admin/push/preview` | 推送预览。含授权状态、当前写入方式、`replace_key_count`、`append_key_count`、`matching_key_count`、重新授权标记。 |
 | `POST /api/admin/push` | 推送。body 为空或 `{"confirm_channels":[]}`。非空 `confirm_channels` 返回 400 `confirm_channels_removed`。 |
-| `GET /api/admin/channels/authorizations` | 渠道授权列表与互斥状态汇总。 |
+| `GET /api/admin/channels/authorizations` | 渠道授权列表与互斥状态汇总。含 `replace_key_count`、`append_key_count`、`matching_key_count`。 |
 | `PUT /api/admin/channels/{id}/approval` | 授权指定渠道。body `{"expected_host":"...","expected_key_mode":"replace"}`。两个字段必填。 |
 | `DELETE /api/admin/channels/{id}/approval` | 撤销授权。 |
 
@@ -469,7 +482,7 @@ final = R ∪ A
 
 ## 发布
 
-- 推送 `v*` 标签（例如 `v0.3.0`）会触发 `.github/workflows/release.yml`。
+- 推送 `v*` 标签（例如 `v0.4.0`）会触发 `.github/workflows/release.yml`。
 - 工作流检查标签与 `Cargo.toml` 版本一致，然后执行格式检查、Clippy、测试和发布构建。
 - 工作流把 `x86_64-unknown-linux-gnu`（glibc）二进制归档和 `SHA256SUMS` 发布到 GitHub Release。Docker 镜像和本地 Docker 构建的 Linux 产物是 musl。
 - 打标签前，先更新 `Cargo.toml` 版本和侧边栏回退版本 `src/assets/index.html` 的 `#version-label`，再运行 `cargo check` 更新 `Cargo.lock`。工作流只校验 `Cargo.toml` 与标签，不校验侧边栏版本。
@@ -479,14 +492,15 @@ final = R ∪ A
 - 首次启动自动生成管理员令牌和上报令牌。管理员令牌写入 `admin_initial_credentials.txt`，权限 `0600`。服务不把令牌写入日志。
 - 管理员令牌只保存 SHA-256 哈希，比较使用常量时间。修改后旧令牌立即失效。
 - 上报令牌保存在数据库，设置页可以查看和轮换。轮换后旧令牌立即失效。
-- NewAPI 推送令牌保存在数据库，设置页不回显。设置页提供三种操作：保留、替换、删除。删除前要求确认。
+- NewAPI 推送令牌保存在数据库，设置页不回显。令牌留空表示保留；输入新令牌表示替换。
+- 保存新 Host 或新令牌前，服务测试 NewAPI 连接。测试失败时不保存。
 - 渠道授权按 `Host + 渠道` 保存。授权是长期许可，不是每次推送确认。
 - 授权前必须预览匹配 Key。没有匹配 Key 不能授权。
 - 覆盖授权可用于覆盖和追加。追加授权不能用于覆盖。当前覆盖、授权追加时，推送跳过并记录失败。
 - 推送不能授权。`confirm_channels` 已移除。
 - 修改 NewAPI Host 会清空全部渠道授权，防止把授权用到另一个 NewAPI 实例。规则和写入方式保留。
-- 删除 NewAPI 令牌保留渠道授权。重新保存同一 Host 的令牌后继续使用。
-- 追加不删除旧 Key。覆盖优先时，追加规则不能保护旧 Key。
+- 清除 NewAPI 令牌（API）保留渠道授权。重新保存同一 Host 的令牌后继续使用。
+- 追加不删除旧 Key。有覆盖命中时，追加规则不能保护旧 Key。
 - 上报响应不返回 Key。管理 API 返回完整 Key，仅限已认证管理员。
 - 所有 API 响应 `Cache-Control: no-store`。
 - 严格 CSP，禁止内联脚本、内联样式和外部资源。
@@ -495,7 +509,7 @@ final = R ∪ A
 - SQLite 数据库、WAL、SHM 文件权限为 `0600`。
 - 默认监听 `0.0.0.0:8080`。生产环境必须使用防火墙、专用网络或 TLS 反向代理。明文 HTTP 不适合不可信网络。
 - 数据库包含明文 NewAPI 令牌、上报令牌和 API Key。备份必须加密并限制访问。恢复旧备份会恢复旧凭据，恢复后应轮换全部令牌。
-- 自定义管理员令牌请使用 32 个以上随机字符。短口令或重复字符会降低离线攻击成本。
+- 自定义管理员令牌至少 6 个字符；建议使用 32 个以上随机字符。短口令或重复字符会降低离线攻击成本。
 
 ## 测试
 
@@ -516,11 +530,16 @@ cargo test
 - 调度解析与下一次执行时间。
 - NewAPI 请求契约、分页、严格成功、重试分类、重定向拒绝、追加请求体。
 - 推送编排、预检、重新授权矩阵、部分失败、skipped 限频。
-- HTTP 认证、CRUD、设置三态、预览、授权、推送。
+- HTTP 认证、CRUD、设置更新、连接测试、预览、授权、推送。
 
 真实 NewAPI 验收使用 Docker 和临时渠道。验收不修改现有渠道。`.env` 只由测试脚本读取，应用不读取。详见 `docs/adr/0007-testing-strategy.md`。
 
 ## 验收记录
+
+2026-12-01：
+
+- `cargo fmt --check`、`cargo test`、`cargo clippy --all-targets -- -D warnings`、`node --check src/assets/app.js`：全部通过。`cargo test` 145 个测试通过。
+- UI headless Chrome 实测：临时 Rust 服务、临时 mock NewAPI、7 个 Key、2 条混合规则。只读预览显示“有效 Key 7、未匹配 1、涉及渠道 1、将写入 Key 6”，合计为“覆盖命中 6 + 追加命中 1 → 写入 6（去重 1）”。可展开其余 Key，可展开未匹配 Key。手动推送仍显示“推送已授权渠道”。无控制台错误。
 
 2026-11-30：
 
@@ -532,7 +551,7 @@ cargo test
   - 重新授权：授权追加后改计划为覆盖。预览显示“需要重新授权”。推送不写入该渠道，run 为 `failed`，attempt 的 `attempts=0`。重新授权覆盖后推送成功。
   - 临时单 Key 渠道：追加在预检被拒绝，没有写入，渠道 Key 哈希不变。无匹配 Key 时授权返回 409。
   - 渠道 #2 的 Key SHA-256 与可见字段在测试前后一致。临时渠道全部删除。
-- UI headless Chrome 实测：真实 Rust 服务和真实 NewAPI 下 39 项检查通过。覆盖渠道授权页、规则编辑器写入方式、单 Key 追加禁用、推送预览分组、令牌三态、刷新、静态页头、390px 布局。无控制台错误。
+- UI headless Chrome 实测：真实 Rust 服务和真实 NewAPI 下 39 项检查通过。覆盖渠道授权页、规则编辑器写入方式、单 Key 追加禁用、推送预览分组、令牌更新、刷新、静态页头、390px 布局。无控制台错误。
 - Docker 实测：`docker compose build` 成功。临时容器使用 18080 端口和临时卷启动。`/healthz` 正常。容器以 uid 10001 运行。`/data` 权限为 `700`，凭据文件和数据库权限为 `600`。测试后删除临时容器和卷。现有 `newapi-keyhub` 容器未重建。
 
 ## 架构
@@ -582,7 +601,7 @@ POST /api/v1/keys
 - 不支持多用户、角色或 per-source Token。
 - 无自动数据保留策略。推送记录和 Key 历史会持续增长。
 - 追加不删除旧 Key、已作废 Key 或人工添加的 Key。需要清理时，请改用覆盖，或在 NewAPI 中手动处理。
-- 覆盖优先。同一渠道有匹配的覆盖规则时，追加规则不能保护旧 Key 或未由本服务管理的 Key。
+- 有覆盖命中时，整渠道按覆盖写入。追加规则不能保护旧 Key 或未由本服务管理的 Key。
 - 单 Key 渠道不支持追加。模式未知的渠道不支持追加。单 Key 渠道不能写入多个 Key。
 - 当前方式从追加变为覆盖时，必须重新授权。正在运行的推送继续使用开始时的计划。
 - 作废 Key 不会立即从 NewAPI 移除。下一次覆盖推送会移除它；如果没有任何有效 Key，需要在 NewAPI 侧处理残留。

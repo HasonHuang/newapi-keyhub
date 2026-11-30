@@ -12,7 +12,7 @@ pub const SETTING_INGEST_TOKEN: &str = "ingest_token";
 pub const SETTING_CREDENTIALS_PATH: &str = "admin_credentials_path";
 pub const CREDENTIALS_FILENAME: &str = "admin_initial_credentials.txt";
 pub const CREDENTIALS_PATH_ENV: &str = "ADMIN_CREDENTIALS_PATH";
-pub const MIN_TOKEN_LEN: usize = 32;
+pub const MIN_TOKEN_LEN: usize = 6;
 const CREDENTIALS_MARKER: &str = "# NewAPI KeyHub initial admin credentials";
 
 #[derive(Debug, Default)]
@@ -329,6 +329,14 @@ mod tests {
         set_admin_token(&db, "short").unwrap_err();
         set_admin_token(&db, "has space 012345678901234567890123456789").unwrap_err();
         set_admin_token(&db, &ingest).unwrap_err();
+    }
+
+    #[test]
+    fn six_character_admin_tokens_are_accepted() {
+        let db = db();
+        set_admin_token(&db, "abcdef").unwrap();
+        assert!(db.get_setting(SETTING_ADMIN_TOKEN_HASH).unwrap().is_some());
+        assert!(validate_admin_token("abcde").is_err());
     }
 
     #[test]

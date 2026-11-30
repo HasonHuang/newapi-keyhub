@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::assets;
 use crate::credentials;
 use crate::model::{IngestOutcome, KeyMode, PushAttempt, PushRun};
-use crate::newapi::{ChannelInfo, NewApiError};
+use crate::newapi::{ChannelInfo, NewApiClient, NewApiError};
 use crate::push::{self, PushPreview, PushSummary};
 use crate::schedule::ScheduleSpec;
 use crate::state::AppState;
@@ -36,6 +36,7 @@ pub fn router(state: AppState) -> Router {
         .route("/rules", get(list_rules).post(create_rule))
         .route("/rules/{id}", put(update_rule).delete(delete_rule))
         .route("/newapi/channels", get(list_channels))
+        .route("/newapi/test", post(test_newapi_connection))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/admin-token", post(change_admin_token))
         .route("/ingest-token/rotate", post(rotate_ingest_token))
@@ -446,6 +447,52 @@ async fn list_channels(State(state): State<AppState>) -> ApiResult<serde_json::V
         .map(ChannelView::from_channel)
         .collect();
     Ok(ok(json!({"items": items})))
+}
+
+#[derive(Debug, Deserialize)]
+struct NewApiTestRequest {
+    #[serde(default)]
+    newapi_host: Option<String>,
+    #[serde(default)]
+    newapi_token: Option<String>,
+}
+
+async fn test_newapi_connection(
+    State(state): State<AppState>,
+    body: Result<Json<NewApiTestRequest>, JsonRejection>,
+) -> ApiResult<serde_json::Value> {
+    let request = json_body(body)?;
+    let host = match request.newapi_host.as_deref() {
+        Some(raw) => normalize_newapi_host(raw)?,
+        None => state.newapi_host().trim().trim_end_matches('/').to_string(),
+    };
+    if host.is_empty() {
+        return Err(ApiError::bad_request("NewAPI host is required.").with_field("newapi_host"));
+    }
+    let token = match request
+        .newapi_token
+        .as_deref()
+        .map(clean_newapi_token)
+        .transpose()?
+        .filter(|token| !token.is_empty())
+    {
+        Some(token) => token,
+        None => state
+            .db
+            .get_setting(SETTING_NEWAPI_TOKEN)
+            .map_err(ApiError::internal)?
+            .unwrap_or_default(),
+    };
+    if token.trim().is_empty() {
+        return Err(ApiError::bad_request("NewAPI token is required.").with_field("newapi_token"));
+    }
+    let client =
+        NewApiClient::new(&host, &token, state.config.newapi_timeout_secs).map_err(newapi_error)?;
+    let channels = client.list_channels().await.map_err(newapi_error)?;
+    Ok(ok(json!({
+        "connected": true,
+        "channel_count": channels.len(),
+    })))
 }
 
 fn newapi_error(error: NewApiError) -> ApiError {
@@ -1447,6 +1494,8 @@ mod tests {
             false
         );
         assert_eq!(body["data"]["channels"][0]["matching_key_count"], 1);
+        assert_eq!(body["data"]["channels"][0]["replace_key_count"], 1);
+        assert_eq!(body["data"]["channels"][0]["append_key_count"], 0);
         assert_eq!(body["data"]["unapproved_channel_ids"], json!([2]));
         assert_eq!(
             body["data"]["requires_reauthorization_channel_ids"],
@@ -1622,6 +1671,8 @@ mod tests {
         assert_eq!(ready["approved_key_mode"], Value::Null);
         assert_eq!(ready["key_mode"], "replace");
         assert_eq!(ready["matching_key_count"], 1);
+        assert_eq!(ready["replace_key_count"], 1);
+        assert_eq!(ready["append_key_count"], 0);
         assert_eq!(ready["enabled_rule_count"], 1);
         assert_eq!(ready["disabled_rule_count"], 0);
         assert_eq!(ready["state"], "ready_to_authorize");
@@ -1637,6 +1688,8 @@ mod tests {
         assert_eq!(waiting["state"], "waiting_for_keys");
         assert_eq!(waiting["key_mode"], Value::Null);
         assert_eq!(waiting["matching_key_count"], 0);
+        assert_eq!(waiting["replace_key_count"], 0);
+        assert_eq!(waiting["append_key_count"], 0);
         assert_eq!(waiting["enabled_rule_count"], 1);
 
         let disabled = item_by_channel(&body, 4);
@@ -2386,6 +2439,53 @@ mod tests {
         assert_eq!(body["data"]["items"][1]["is_multi_key"], Value::Null);
         assert_eq!(body["data"]["items"][1]["multi_key_size"], Value::Null);
         assert_eq!(body["data"]["items"][1]["multi_key_mode"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn newapi_test_uses_form_values_without_saving() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let app = router(state);
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/newapi/test",
+            Some(ADMIN),
+            Some(json!({
+                "newapi_host": mock.base_url(),
+                "newapi_token": "form-token"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"], json!({"connected": true, "channel_count": 2}));
+        let requests = mock.requests();
+        assert_eq!(
+            requests[0].headers.get(AUTHORIZATION).unwrap(),
+            "Bearer form-token"
+        );
+        assert_eq!(
+            db.get_setting(SETTING_NEWAPI_TOKEN).unwrap().as_deref(),
+            Some("newapi-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn newapi_test_reports_connection_failure() {
+        let mock = MockNewApi::start().await;
+        mock.queue_list(MockReply::status(StatusCode::UNAUTHORIZED));
+        let app = router(test_state(&mock));
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/newapi/test",
+            Some(ADMIN),
+            Some(json!({"newapi_host": mock.base_url()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["code"], "newapi_error");
     }
 
     #[tokio::test]

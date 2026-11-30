@@ -827,9 +827,12 @@ function renderRules() {
 
   body.innerHTML = rules
     .map((rule) => {
+      const ledger = state.channelAuthLoaded
+        ? channelLedgerText(state.channelAuth.get(rule.channel_id), true)
+        : '';
       return `<tr>
         <td><div class="rule-mapping">${ruleChip(rule.source)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model)}</div></td>
-        <td><span class="nowrap">${channelLabel(rule.channel_id)}</span></td>
+        <td><div class="row-primary"><span class="nowrap">${channelLabel(rule.channel_id)}</span>${ledger ? `<small>${esc(ledger)}</small>` : ''}</div></td>
         <td>${keyModeChip(rule.key_mode)}</td>
         <td>${ruleAuthStatus(rule.channel_id)}</td>
         <td>
@@ -943,10 +946,9 @@ function handleRulesTableClick(event) {
 }
 
 const RULE_MODE_WARNING = [
-  '写入方式只影响这条规则的 Key 归类。',
-  '推送会先汇总全部启用规则，再按渠道写入一次。',
-  '同一渠道存在命中的覆盖规则时，覆盖优先；追加规则的 Key 会并入覆盖列表。',
-  '旧 Key 和未被本服务管理的 Key 会丢失。',
+  '推送按渠道汇总全部启用规则，然后写入一次。',
+  '覆盖是重置触发器：本渠道任一覆盖规则命中 Key 时，整渠道按覆盖写入；追加命中的 Key 也写入。',
+  '追加只在没有覆盖命中时保留旧 Key。有覆盖命中时，旧 Key 仍会丢失。',
   '保存规则不会授权渠道。请到“渠道授权”页完成授权。',
 ];
 
@@ -1032,13 +1034,13 @@ function openRuleModal(rule = null) {
         <label class="mode-option" id="rule-mode-replace-option">
           <input type="radio" name="key_mode" value="replace" ${initialMode === 'replace' ? 'checked' : ''} required>
           <span class="mode-option-copy">
-            <span class="mode-option-title"><strong>覆盖</strong>：本次用这条规则的 Key 触发渠道替换</span>
+            <span class="mode-option-title"><strong>覆盖</strong>：本渠道任一启用覆盖规则命中 Key，就整渠道替换；追加命中的 Key 也写入</span>
           </span>
         </label>
         <label class="mode-option" id="rule-mode-append-option">
           <input type="radio" name="key_mode" value="append" ${initialMode === 'append' ? 'checked' : ''} required>
           <span class="mode-option-copy">
-            <span class="mode-option-title"><strong>追加</strong>：只添加 Key；没有覆盖规则匹配时保留旧 Key</span>
+            <span class="mode-option-title"><strong>追加</strong>：仅当本渠道无覆盖规则命中时保留旧 Key；有覆盖命中时旧 Key 仍会丢失</span>
             <small class="mode-option-note">单 Key 渠道不可选</small>
             <small class="mode-option-note" id="rule-mode-append-note" hidden></small>
           </span>
@@ -1067,6 +1069,13 @@ function openRuleModal(rule = null) {
         </div>
       </div>
     </fieldset>
+    <div id="rule-channel-result" class="notice notice-info" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+      <div class="notice-lines">
+        <p><strong>本渠道当前结果（已保存规则）</strong></p>
+        <p id="rule-channel-result-text"></p>
+      </div>
+    </div>
     <label class="check-row">
       <input type="checkbox" id="rule-enabled" ${!rule || rule.enabled ? 'checked' : ''}>
       <span><strong>启用这条规则</strong><small>停用的规则不参与推送。</small></span>
@@ -1213,13 +1222,29 @@ function openRuleModal(rule = null) {
         const parts = [];
         if (replaceCount) parts.push(`覆盖 ${formatNumber(replaceCount)} 条`);
         if (appendCount) parts.push(`追加 ${formatNumber(appendCount)} 条`);
-        $('#rule-mode-conflict-text').textContent = `该渠道还有其他启用的规则使用不同写入方式（${parts.join('、')}）。推送会先汇总全部启用规则，再按渠道写入一次；同一渠道存在命中的覆盖规则时，覆盖优先。保存不会被阻止。`;
+        $('#rule-mode-conflict-text').textContent = `该渠道还有其他启用的规则使用不同写入方式（${parts.join('、')}）。本渠道是否覆盖，取决于是否有覆盖规则命中 Key；一条覆盖规则都没命中时只追加。保存不会被阻止。`;
         conflict.hidden = false;
       } else {
         conflict.hidden = true;
       }
     } else {
       conflict.hidden = true;
+    }
+
+    const resultBlock = $('#rule-channel-result');
+    const resultText = $('#rule-channel-result-text');
+    if (resultBlock && resultText) {
+      if (!validChannel || !state.channelAuthLoaded) {
+        resultBlock.hidden = true;
+      } else {
+        const channelResult = state.channelAuth.get(channelId);
+        if (channelResult && channelResult.key_mode) {
+          resultText.textContent = channelLedgerText(channelResult);
+        } else {
+          resultText.textContent = '当前没有已保存的渠道结果。上报 Key 后显示。';
+        }
+        resultBlock.hidden = false;
+      }
     }
 
     const confirming = editing && initialMode === 'append' && selected === 'replace';
@@ -1479,17 +1504,6 @@ async function loadSettings(seq = state.viewSeq) {
   renderSettings(stats, settings);
 }
 
-const NEWAPI_TOKEN_MODE_LABELS = {
-  keep: { saveLabel: '保存连接' },
-  replace: { saveLabel: '保存并替换令牌' },
-  delete: { saveLabel: '保存并清除令牌' },
-};
-
-function selectedNewapiTokenMode() {
-  const checked = document.querySelector('input[name="newapi_token_mode"]:checked');
-  return checked ? checked.value : 'keep';
-}
-
 function clearNewapiTokenError() {
   const error = $('#newapi-token-error');
   const input = $('#newapi-token');
@@ -1522,44 +1536,31 @@ function setNewapiTokenVisible(visible) {
   button.querySelector('use').setAttribute('href', visible ? '#i-eye-off' : '#i-eye');
 }
 
-function applyNewapiTokenMode(mode = selectedNewapiTokenMode()) {
-  const labels = NEWAPI_TOKEN_MODE_LABELS[mode] || NEWAPI_TOKEN_MODE_LABELS.keep;
-  const input = $('#newapi-token');
-  const toggle = $('#newapi-token-toggle');
-  const saveLabel = $('#newapi-save-label');
-  const tokenSet = Boolean(state.settings && state.settings.newapi_token_set);
-  const replacing = mode === 'replace';
-
-  input.disabled = !replacing;
-  toggle.disabled = !replacing;
-  if (!replacing) {
-    input.value = '';
-    setNewapiTokenVisible(false);
-  }
-  if (replacing) {
-    input.placeholder = '粘贴新令牌';
-  } else if (mode === 'delete') {
-    input.placeholder = '清除后不可用';
-  } else {
-    input.placeholder = tokenSet ? '已保存，不修改' : '未保存令牌';
-  }
-  if (saveLabel) saveLabel.textContent = labels.saveLabel;
-  clearNewapiTokenError();
+function setNewapiTestResult(message, tone = 'hint') {
+  const result = $('#newapi-test-result');
+  if (!result) return;
+  result.textContent = message;
+  result.className =
+    tone === 'success'
+      ? 'field-hint field-success'
+      : tone === 'error'
+        ? 'field-hint field-error'
+        : 'field-hint';
 }
 
 function renderSettings(stats, settings = state.settings) {
   if (!settings) return;
   $('#newapi-host').value = settings.newapi_host || '';
   const tokenSet = Boolean(settings.newapi_token_set);
-  const deleteRadio = $('#newapi-token-mode-delete');
-  deleteRadio.disabled = !tokenSet;
-  $('#newapi-token-mode-delete-option').classList.toggle('is-disabled', !tokenSet);
-  $('#newapi-token-mode-keep').checked = true;
-  $('#newapi-token').value = '';
+  const tokenInput = $('#newapi-token');
+  tokenInput.value = '';
+  tokenInput.placeholder = tokenSet ? '已保存，留空保持不变' : '粘贴 NewAPI 令牌';
   $('#newapi-token-state').textContent = tokenSet
-    ? '已保存 NewAPI 令牌，不会回显。需要修改时选择“替换为新令牌”。'
-    : '未保存 NewAPI 令牌。选择“替换为新令牌”后填写。';
-  applyNewapiTokenMode('keep');
+    ? '已保存 NewAPI 令牌，不会回显。留空保持不变；输入新令牌后保存会替换旧令牌。'
+    : '未保存 NewAPI 令牌。填写令牌后保存。';
+  setNewapiTokenVisible(false);
+  clearNewapiTokenError();
+  setNewapiTestResult('');
   const newapiState = $('#setting-newapi-state');
   newapiState.textContent = settings.newapi_configured ? '已配置' : '未配置';
   newapiState.className = `pill ${settings.newapi_configured ? 'pill-success' : 'pill-warning'}`;
@@ -1591,55 +1592,85 @@ function normalizeNewapiHostForCompare(value) {
   return String(value || '').trim().replace(/\/+$/, '');
 }
 
+async function testNewapiConnection({ quiet = false } = {}) {
+  const hostInput = $('#newapi-host');
+  const tokenInput = $('#newapi-token');
+  const button = $('#newapi-test');
+  const host = hostInput.value.trim();
+  const token = tokenInput.value.trim();
+  const tokenSet = Boolean(state.settings && state.settings.newapi_token_set);
+
+  clearNewapiTokenError();
+  if (!host) {
+    setNewapiTestResult('请先填写 NewAPI 地址。', 'error');
+    hostInput.focus();
+    return false;
+  }
+  if (!token && !tokenSet) {
+    setNewapiTestResult('请填写 NewAPI 令牌。', 'error');
+    tokenInput.focus();
+    return false;
+  }
+
+  const body = { newapi_host: host };
+  if (token) body.newapi_token = token;
+  setBusy(button, true);
+  setNewapiTestResult('正在测试连接…');
+  try {
+    const data = await adminApi('/newapi/test', { method: 'POST', body });
+    setNewapiTestResult(`连接成功，读取到 ${data.channel_count} 个渠道。`, 'success');
+    return true;
+  } catch (err) {
+    setNewapiTestResult(`连接失败：${err.message}`, 'error');
+    if (!quiet) toast(err.message, 'error');
+    if (err.field === 'newapi_token') {
+      showNewapiTokenError(err.message);
+    } else if (err.field === 'newapi_host') {
+      hostInput.focus();
+    }
+    return false;
+  } finally {
+    setBusy(button, false);
+  }
+}
+
 async function saveNewapiSettings() {
-  const mode = selectedNewapiTokenMode();
   const hostInput = $('#newapi-host');
   const tokenInput = $('#newapi-token');
   const host = hostInput.value.trim();
+  const token = tokenInput.value.trim();
   const savedHost = state.settings ? state.settings.newapi_host : '';
   const hostChanged =
     normalizeNewapiHostForCompare(host) !== normalizeNewapiHostForCompare(savedHost);
 
   clearNewapiTokenError();
-
-  const body = { newapi_host: host };
-  if (mode === 'replace') {
-    const token = tokenInput.value.trim();
-    if (!token) {
-      showNewapiTokenError('请填写新令牌。');
-      return;
-    }
-    body.newapi_token = token;
-  } else if (mode === 'delete') {
-    body.clear_newapi_token = true;
+  if (!host && token) {
+    setNewapiTestResult('请先填写 NewAPI 地址。', 'error');
+    hostInput.focus();
+    return;
   }
 
-  // The modal helper has one dialog. Combine the warnings so two confirms never overlap.
-  const confirmDelete = mode === 'delete';
-  if (hostChanged || confirmDelete) {
-    const both = hostChanged && confirmDelete;
+  if (host && (hostChanged || token)) {
+    const connected = await testNewapiConnection({ quiet: true });
+    if (!connected) return;
+  }
+
+  if (hostChanged) {
     const confirmed = await confirmAction({
-      title: both ? '修改 Host 并清除令牌？' : hostChanged ? '修改 NewAPI Host？' : '清除令牌？',
-      message: both
-        ? '修改 NewAPI Host 会清除全部渠道授权，并删除已保存的 NewAPI 令牌。渠道列表和推送将不可用，直到重新填写。是否继续？'
-        : hostChanged
-          ? '修改 NewAPI Host 会清除全部渠道授权。是否继续？'
-          : '清除已保存的 NewAPI 令牌？渠道列表和推送将不可用，直到重新填写。',
-      confirmLabel: confirmDelete && !hostChanged ? '清除令牌' : '继续保存',
+      title: '修改 NewAPI Host？',
+      message: '修改 NewAPI Host 会清除全部渠道授权。是否继续？',
+      confirmLabel: '继续保存',
       danger: true,
     });
     if (!confirmed) return;
   }
 
+  const body = { newapi_host: host };
+  if (token) body.newapi_token = token;
+
   try {
     state.settings = await adminApi('/settings', { method: 'PUT', body });
-    if (mode === 'delete') {
-      toast('NewAPI 令牌已清除。渠道列表和推送暂不可用。', 'warning');
-    } else if (mode === 'replace') {
-      toast('NewAPI 令牌已替换。');
-    } else {
-      toast('NewAPI 连接设置已保存。');
-    }
+    toast(token ? 'NewAPI 令牌已替换。' : 'NewAPI 连接设置已保存。');
     await loadSettings(state.viewSeq);
     loadStatsQuietly();
     loadAuthorizations().catch(() => {});
@@ -1655,7 +1686,6 @@ async function saveNewapiSettings() {
 
 function toggleNewapiToken() {
   const input = $('#newapi-token');
-  if (input.disabled) return;
   setNewapiTokenVisible(input.type !== 'text');
 }
 
@@ -1686,8 +1716,8 @@ async function saveAdminToken() {
   const error = $('#admin-token-error');
   const token = input.value.trim();
   error.hidden = true;
-  if (token.length < 32) {
-    error.textContent = '管理员令牌至少需要 32 个字符。';
+  if (token.length < 6) {
+    error.textContent = '管理员令牌至少需要 6 个字符，建议使用 32 位以上随机字符。';
     error.hidden = false;
     input.focus();
     return;
@@ -1743,23 +1773,21 @@ const AUTH_STATES = {
 const AUTH_WARNINGS = {
   replace: ['覆盖会整体替换渠道的 Key 列表。没有被本服务管理的 Key 会丢失。'],
   coverPriority: [
-    '当前写入方式：覆盖',
-    '有覆盖规则匹配到 Key，本次会替换整个渠道。',
-    '追加规则的 Key 会并入替换列表。',
-    '旧 Key 和未被本服务管理的 Key 会丢失。',
+    '本渠道有覆盖命中，按覆盖写入。',
+    '写入名单 = 覆盖命中 + 追加命中。',
+    '名单外的旧 Key 和未被本服务管理的 Key 将删除。',
   ],
   append: [
     '当前写入方式：追加',
-    '没有覆盖规则匹配到 Key，本次只追加。',
-    '追加只添加 Key，不删除旧 Key。已经作废的 Key 仍会保留。',
-    '追加只添加 Key，不删除旧 Key。',
-    '已经作废的 Key 仍会保留在渠道中。',
-    '需要清理时，请切换到覆盖方式，或在 NewAPI 中手动处理。',
+    '本渠道没有覆盖规则命中，本次只追加。',
+    '只添加 Key，不删除旧 Key。',
+    '已作废的 Key 仍会保留在渠道中。',
+    '需要清理时，请让本渠道出现覆盖命中，或在 NewAPI 中手动处理。',
   ],
   appendCleanup: [
-    '追加只添加 Key，不删除旧 Key。',
-    '已经作废的 Key 仍会保留在渠道中。',
-    '需要清理时，请切换到覆盖方式，或在 NewAPI 中手动处理。',
+    '追加写入不会删除旧 Key。',
+    '已作废的 Key 会保留在渠道中。',
+    '需要清理时，请让本渠道出现覆盖命中，或在 NewAPI 中手动处理。',
   ],
   reauthorization: [
     '当前计划使用覆盖，但原授权是追加。',
@@ -1940,7 +1968,7 @@ function authorizationRow(item) {
   return `<tr>
     <td><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${esc(channelCapabilityLabel(meta))}</small></div></td>
     <td><div class="row-primary"><strong>${formatNumber(item.enabled_rule_count)} 启用</strong>${disabledRules}</div></td>
-    <td class="nowrap">${formatNumber(item.matching_key_count)}</td>
+    <td><div class="row-primary"><strong>${formatNumber(item.matching_key_count)}</strong>${item.key_mode ? `<small>${esc(channelSourceCounts(item))}</small>` : ''}</div></td>
     <td>${keyModeChip(item.key_mode)}</td>
     <td>${keyModeChip(item.approved_key_mode)}</td>
     <td>${authStatusChip(item.state)}</td>
@@ -2205,6 +2233,7 @@ async function openChannelAuth(channelId) {
       ${item && item.approved_key_mode ? `<div><dt>已授权方式</dt><dd>${keyModeChip(item.approved_key_mode)}</dd></div>` : ''}
       <div><dt>授权范围</dt><dd class="mono">${esc(host || '未配置')} + 渠道 #${esc(channelId)}</dd></div>
     </dl>
+    <p class="modal-help">${esc(channelLedgerText(previewChannel))}</p>
     ${warningBlocks.map(warningNotice).join('')}
     <h3 class="section-title">启用规则</h3>
     ${
@@ -2212,7 +2241,7 @@ async function openChannelAuth(channelId) {
         ? `<ul class="auth-rule-list">${ruleItems}</ul>`
         : '<p class="modal-help">没有启用的规则。</p>'
     }
-    <h3 class="section-title">匹配 Key（${formatNumber(previewChannel.matching_key_count)} 个）</h3>
+    <h3 class="section-title">写入 Key（${formatNumber(previewChannel.matching_key_count)} 个）</h3>
     ${
       keys.length
         ? `<div class="preview-channel">
@@ -2291,22 +2320,68 @@ function keyModeText(mode) {
   return '未知';
 }
 
+function channelSourceCounts(item) {
+  const replace = Number(item.replace_key_count) || 0;
+  const append = Number(item.append_key_count) || 0;
+  return `覆盖 ${formatNumber(replace)} + 追加 ${formatNumber(append)}`;
+}
+
+function channelLedgerText(item, compact = false) {
+  if (!item || !item.key_mode) return '';
+  const replace = Number(item.replace_key_count) || 0;
+  const append = Number(item.append_key_count) || 0;
+  const matching = Number.isFinite(Number(item.matching_key_count))
+    ? Number(item.matching_key_count)
+    : 0;
+  const duplicate = Math.max(0, replace + append - matching);
+  const equation = `覆盖命中 ${formatNumber(replace)} + 追加命中 ${formatNumber(append)} → 写入 ${formatNumber(matching)}`;
+  if (compact) return equation;
+  const duplicateNote = duplicate > 0 ? `（去重 ${formatNumber(duplicate)}）` : '';
+  const outcome =
+    item.key_mode === 'replace'
+      ? '方式：覆盖。名单外的旧 Key 将删除。'
+      : '方式：追加。旧 Key 保留。';
+  return `${equation}${duplicateNote}。${outcome}`;
+}
+
 const PUSH_APPEND_WARNING = [
   '当前写入方式：追加',
-  '没有覆盖规则匹配到 Key，本次只追加。',
-  '追加只添加 Key，不删除旧 Key。',
-  '已经作废的 Key 仍会保留在渠道中。',
-  '需要清理时，请切换到覆盖方式，或在 NewAPI 中手动处理。',
+  '本渠道没有覆盖规则命中，本次只追加。',
+  '只添加 Key，不删除旧 Key。',
+  '已作废的 Key 仍会保留在渠道中。',
+  '需要清理时，请让本渠道出现覆盖命中，或在 NewAPI 中手动处理。',
 ];
 
 function previewKeyCount(channels) {
   return channels.reduce((sum, channel) => sum + ((channel.keys || []).length), 0);
 }
 
+function previewTotals(channels) {
+  return channels.reduce(
+    (totals, channel) => {
+      const replace = Number(channel.replace_key_count) || 0;
+      const append = Number(channel.append_key_count) || 0;
+      const write = Number.isFinite(Number(channel.matching_key_count))
+        ? Number(channel.matching_key_count)
+        : (channel.keys || []).length;
+      totals.replace += replace;
+      totals.append += append;
+      totals.write += write;
+      totals.duplicate += Math.max(0, replace + append - write);
+      return totals;
+    },
+    { replace: 0, append: 0, write: 0, duplicate: 0 },
+  );
+}
+
+function previewKeyItem(key) {
+  return `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`;
+}
+
 function previewChannelCard(channel, authLabel = '', reason = '') {
   const keys = channel.keys || [];
   const visible = keys.slice(0, 5);
-  const more = keys.length - visible.length;
+  const remaining = keys.slice(visible.length);
   const name = channelDisplayName(channel.channel_id);
   const nameSuffix = name ? ` · ${esc(name)}` : '';
   const reauthNote = channel.requires_reauthorization
@@ -2318,6 +2393,7 @@ function previewChannelCard(channel, authLabel = '', reason = '') {
   const authAction = authLabel
     ? `<button type="button" class="btn btn-sm btn-secondary" data-preview-auth="${channel.channel_id}">${authLabel}</button>`
     : '';
+  const ledger = channelLedgerText(channel);
   return `<div class="preview-channel">
     <div class="preview-channel-head">
       <div class="preview-channel-title">
@@ -2331,17 +2407,18 @@ function previewChannelCard(channel, authLabel = '', reason = '') {
         ${authAction}
       </div>
     </div>
+    ${ledger ? `<p class="channel-ledger">${esc(ledger)}</p>` : ''}
     ${
       keys.length
-        ? `<ul class="preview-keys">
-            ${visible
-              .map(
-                (key) =>
-                  `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
-              )
-              .join('')}
-            ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
-          </ul>`
+        ? `<ul class="preview-keys">${visible.map(previewKeyItem).join('')}</ul>
+          ${
+            remaining.length
+              ? `<details class="preview-more">
+                  <summary>展开其余 ${formatNumber(remaining.length)} 个 Key，共 ${formatNumber(keys.length)} 个</summary>
+                  <ul class="preview-keys">${remaining.map(previewKeyItem).join('')}</ul>
+                </details>`
+              : ''
+          }`
         : '<p class="preview-group-empty">没有匹配 Key。</p>'
     }
   </div>`;
@@ -2407,7 +2484,7 @@ function pushResultToast(run, unapprovedCount) {
   }
 }
 
-async function startPushFlow() {
+async function openPushPreview({ allowPush = true } = {}) {
   let preview;
   try {
     preview = await adminApi('/push/preview');
@@ -2453,15 +2530,38 @@ async function startPushFlow() {
     warningBlocks.push(pushReplace ? AUTH_WARNINGS.appendCleanup : PUSH_APPEND_WARNING);
   }
 
-  const body = `<div class="preview-summary">
+  const pushTotals = previewTotals(pushChannels);
+  const unmatched = preview.unmatched || [];
+
+  const body = `${
+    allowPush
+      ? ''
+      : `<div class="notice notice-info">
+          <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+          <p><strong>只读预览。</strong>此操作不会写入 NewAPI。核对 Key 和渠道结果后，请使用“立即推送”执行写入。</p>
+        </div>`
+  }
+    <div class="preview-summary">
       <span>有效 Key：<strong>${formatNumber(preview.total_active_keys)}</strong></span>
-      <span>预览渠道：<strong>${formatNumber(channels.length)}</strong></span>
-      <span>未匹配：<strong>${formatNumber((preview.unmatched || []).length)}</strong></span>
+      <span>未匹配：<strong>${formatNumber(unmatched.length)}</strong></span>
+      <span>涉及渠道：<strong>${formatNumber(channels.length)}</strong></span>
+      <span>将写入 Key（按渠道）：<strong>${formatNumber(pushTotals.write)}</strong></span>
+    </div>
+    <div class="preview-summary preview-summary-secondary">
+      <span>可推送渠道：<strong>${formatNumber(pushChannels.length)}</strong></span>
+      <span>待授权：<strong>${formatNumber(skipChannels.length)}</strong></span>
+      <span>需重新授权：<strong>${formatNumber(reauthChannels.length)}</strong></span>
+      <span>不可推送：<strong>${formatNumber(unpushableChannels.length)}</strong></span>
     </div>
     ${
       pushChannels.length
+        ? `<p class="preview-rollup">将推送渠道合计：覆盖命中 ${formatNumber(pushTotals.replace)} + 追加命中 ${formatNumber(pushTotals.append)} → 写入 ${formatNumber(pushTotals.write)}（去重 ${formatNumber(pushTotals.duplicate)}）。</p>`
+        : ''
+    }
+    ${
+      pushChannels.length
         ? ''
-        : '<div class="notice notice-info"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><p>没有可推送渠道。请先处理“不可推送”“将跳过”或“需要重新授权”中的渠道。</p></div>'
+        : '<div class="notice notice-info"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><p>没有可推送渠道。请先处理“不可推送”“待授权”或“需要重新授权”中的渠道。</p></div>'
     }
     ${warningBlocks.map(warningNotice).join('')}
     <div class="preview-groups">
@@ -2478,8 +2578,8 @@ async function startPushFlow() {
         (channel) => previewChannelPushability(channel).reason,
       )}
       ${previewGroup(
-        '将跳过',
-        `${formatNumber(skipChannels.length)} 个未授权渠道，${formatNumber(previewKeyCount(skipChannels))} 个 Key`,
+        '待授权',
+        `${formatNumber(skipChannels.length)} 个渠道，${formatNumber(previewKeyCount(skipChannels))} 个 Key`,
         skipChannels,
         '去授权',
       )}
@@ -2489,36 +2589,58 @@ async function startPushFlow() {
         reauthChannels,
         '重新授权',
       )}
-    </div>`;
+    </div>
+    ${
+      unmatched.length
+        ? `<details class="preview-unmatched">
+            <summary>未匹配 Key（${formatNumber(unmatched.length)} 个），不会写入</summary>
+            <div class="preview-channel">
+              <ul class="preview-keys">${unmatched.map(previewKeyItem).join('')}</ul>
+            </div>
+          </details>`
+        : ''
+    }`;
+
+  const actions = [
+    { label: allowPush ? '取消' : '关闭', variant: allowPush ? 'ghost' : 'secondary' },
+  ];
+  if (allowPush) {
+    actions.push({
+      label: '推送已授权渠道',
+      variant: 'primary',
+      disabled: pushChannels.length === 0,
+      onClick: async () => {
+        try {
+          const result = await adminApi('/push', { method: 'POST' });
+          const run = result.run || {};
+          const unapprovedCount = (result.unapproved_channel_ids || []).length;
+          pushResultToast(run, unapprovedCount);
+          await refreshAfterPush();
+          if (run.status === 'partial' || run.status === 'failed') {
+            window.setTimeout(() => openRunDetail(run.id), 250);
+          }
+          return true;
+        } catch (err) {
+          toast(err.message, 'error');
+          return false;
+        }
+      },
+    });
+  }
 
   openModal({
-    title: '推送预览',
+    title: allowPush ? '推送预览' : '推送前核对',
     body,
-    actions: [
-      { label: '取消', variant: 'ghost' },
-      {
-        label: '推送已授权渠道',
-        variant: 'primary',
-        disabled: pushChannels.length === 0,
-        onClick: async () => {
-          try {
-            const result = await adminApi('/push', { method: 'POST' });
-            const run = result.run || {};
-            const unapprovedCount = (result.unapproved_channel_ids || []).length;
-            pushResultToast(run, unapprovedCount);
-            await refreshAfterPush();
-            if (run.status === 'partial' || run.status === 'failed') {
-              window.setTimeout(() => openRunDetail(run.id), 250);
-            }
-            return true;
-          } catch (err) {
-            toast(err.message, 'error');
-            return false;
-          }
-        },
-      },
-    ],
+    actions,
   });
+}
+
+function startPushFlow() {
+  return openPushPreview({ allowPush: true });
+}
+
+function previewPush() {
+  return openPushPreview({ allowPush: false });
 }
 
 /* ---------- Modal, confirm, toast ---------- */
@@ -2824,10 +2946,12 @@ function bindStaticEvents() {
   );
   $('#settings-logout').addEventListener('click', () => logout());
   $('#newapi-save').addEventListener('click', saveNewapiSettings);
+  $('#newapi-test').addEventListener('click', () => testNewapiConnection());
   $('#newapi-token-toggle').addEventListener('click', toggleNewapiToken);
-  $$('input[name="newapi_token_mode"]').forEach((radio) => {
-    radio.addEventListener('change', () => {
-      if (radio.checked) applyNewapiTokenMode(radio.value);
+  ['#newapi-host', '#newapi-token'].forEach((selector) => {
+    $(selector).addEventListener('input', () => {
+      clearNewapiTokenError();
+      setNewapiTestResult('');
     });
   });
   $('#ingest-token-reveal').addEventListener('click', () => {
@@ -2848,6 +2972,8 @@ function bindStaticEvents() {
   });
 
   $('#quick-push').addEventListener('click', startPushFlow);
+  $('#preview-push').addEventListener('click', previewPush);
+  $('#rules-preview-push').addEventListener('click', previewPush);
   $('#quick-add-key').addEventListener('click', openAddKeyModal);
   $('#copy-curl-btn').addEventListener('click', () =>
     copyText(state.ingestCommand || $('#ingest-curl').textContent, '上报命令已复制。'),
