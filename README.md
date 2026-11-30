@@ -469,7 +469,7 @@ final = R ∪ A
 
 ## 发布
 
-- 推送 `v*` 标签（例如 `v0.2.0`）会触发 `.github/workflows/release.yml`。
+- 推送 `v*` 标签（例如 `v0.3.0`）会触发 `.github/workflows/release.yml`。
 - 工作流检查标签与 `Cargo.toml` 版本一致，然后执行格式检查、Clippy、测试和发布构建。
 - 工作流把 `x86_64-unknown-linux-gnu`（glibc）二进制归档和 `SHA256SUMS` 发布到 GitHub Release。Docker 镜像和本地 Docker 构建的 Linux 产物是 musl。
 - 打标签前，先更新 `Cargo.toml` 版本和侧边栏回退版本 `src/assets/index.html` 的 `#version-label`，再运行 `cargo check` 更新 `Cargo.lock`。工作流只校验 `Cargo.toml` 与标签，不校验侧边栏版本。
