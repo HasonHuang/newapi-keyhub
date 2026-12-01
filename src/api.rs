@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -250,8 +251,17 @@ async fn require_ingest(State(state): State<AppState>, request: Request, next: N
 
 /* ---------- Static and health ---------- */
 
+/// Render the console page with the crate version.
+///
+/// The version comes from `Cargo.toml`. This function replaces the
+/// `__APP_VERSION__` placeholder one time and caches the result.
+fn index_html() -> &'static str {
+    static HTML: OnceLock<String> = OnceLock::new();
+    HTML.get_or_init(|| assets::INDEX_HTML.replace("__APP_VERSION__", env!("CARGO_PKG_VERSION")))
+}
+
 async fn index() -> Response {
-    asset_response("text/html; charset=utf-8", assets::INDEX_HTML)
+    asset_response("text/html; charset=utf-8", index_html())
 }
 
 async fn style() -> Response {
@@ -1285,6 +1295,8 @@ mod tests {
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(html.contains("NewAPI KeyHub"));
         assert!(html.contains("/static/app.js"));
+        assert!(html.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(!html.contains("__APP_VERSION__"));
     }
 
     #[tokio::test]
