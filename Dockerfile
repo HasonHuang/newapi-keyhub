@@ -1,9 +1,26 @@
+# Normalize the crate version. This keeps the dependency layers cached when
+# a release changes the version in Cargo.toml and Cargo.lock.
+FROM rust:1-alpine AS manifests
+WORKDIR /manifests
+COPY Cargo.toml Cargo.lock ./
+RUN sed -i 's/^version = ".*"/version = "0.0.0"/' Cargo.toml \
+    && sed -i '/^name = "newapi-keyhub"$/{n;s/^version = ".*"/version = "0.0.0"/}' Cargo.lock
+
 # Build stage
 FROM rust:1-alpine AS builder
 WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
+
+# Build dependencies with a dummy crate. A source change rebuilds only the application.
+COPY --from=manifests /manifests/Cargo.toml /manifests/Cargo.lock ./
+RUN mkdir -p src \
+    && : > src/lib.rs \
+    && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked
+
 COPY src ./src
-RUN cargo build --release --locked
+COPY Cargo.toml Cargo.lock ./
+RUN find src -type f -exec touch {} + \
+    && cargo build --release --locked
 
 # Runtime stage
 FROM alpine:3.21

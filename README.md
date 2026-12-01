@@ -516,9 +516,9 @@ final = R ∪ A
 ## 发布
 
 - 推送 `v*` 标签（例如 `v0.4.1`）会触发 `.github/workflows/release.yml`。
-- 工作流检查标签与 `Cargo.toml` 版本一致，然后执行格式检查、Clippy、测试和发布构建。
+- 工作流先校验标签与 `Cargo.toml` 版本，再执行格式检查、Clippy 和测试。通过后，发布构建与 Docker 镜像构建并行执行。
 - 工作流把 `x86_64-unknown-linux-gnu`（glibc）二进制归档和 `SHA256SUMS` 发布到 GitHub Release。Docker 镜像和本地 Docker 构建的 Linux 产物是 musl。
-- 工作流构建 `linux/amd64` 和 `linux/arm64` 镜像，推送到 Docker Hub 的 `hason666/newapi-keyhub`。标签为 `latest`、`<version>`、`<major>.<minor>` 和 `v<version>`（例如 `0.4.1`、`0.4`、`v0.4.1`）。需要在仓库 secrets 中配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。令牌需要读写权限。
+- 工作流在原生 amd64 和 arm64 runner 上并行构建镜像，合并两个架构的 digest 后推送 Docker Hub 的 `hason666/newapi-keyhub`。标签为 `latest`、`<version>`、`<major>.<minor>` 和 `v<version>`（例如 `0.4.1`、`0.4`、`v0.4.1`）。需要在仓库 secrets 中配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。令牌需要读写权限。
 - 打标签前，先更新 `Cargo.toml` 版本和侧边栏回退版本 `src/assets/index.html` 的 `#version-label`，再运行 `cargo check` 更新 `Cargo.lock`。工作流只校验 `Cargo.toml` 与标签，不校验侧边栏版本。
 
 ## 安全
