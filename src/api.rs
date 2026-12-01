@@ -1564,7 +1564,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approving_a_channel_requires_a_matching_key() {
+    async fn approving_a_channel_without_enabled_rules_is_rejected() {
         let mock = MockNewApi::start().await;
         let app = router(test_state(&mock));
         call(
@@ -1628,6 +1628,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_allows_preauthorization_without_matching_keys() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        create_rule_for_authorization(&db, "missing", "*", 3, true, KeyMode::Replace);
+
+        let app = router(state);
+        let (_, authorizations) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/authorizations",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        let waiting = item_by_channel(&authorizations, 3);
+        assert_eq!(waiting["state"], "waiting_for_keys");
+        assert_eq!(waiting["key_mode"], Value::Null);
+        assert_eq!(waiting["preauthorize_key_mode"], "replace");
+        assert_eq!(waiting["matching_key_count"], 0);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/3/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["approved"], true);
+
+        let (_, authorizations) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/authorizations",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        let approved = item_by_channel(&authorizations, 3);
+        assert_eq!(approved["state"], "approved_waiting_for_keys");
+        assert_eq!(approved["approved_key_mode"], "replace");
+    }
+
+    #[tokio::test]
     async fn authorization_list_reports_waiting_and_requires_reauth() {
         let mock = MockNewApi::start().await;
         let state = test_state(&mock);
@@ -1687,6 +1736,7 @@ mod tests {
         let waiting = item_by_channel(&body, 3);
         assert_eq!(waiting["state"], "waiting_for_keys");
         assert_eq!(waiting["key_mode"], Value::Null);
+        assert_eq!(waiting["preauthorize_key_mode"], "replace");
         assert_eq!(waiting["matching_key_count"], 0);
         assert_eq!(waiting["replace_key_count"], 0);
         assert_eq!(waiting["append_key_count"], 0);
@@ -1694,6 +1744,7 @@ mod tests {
 
         let disabled = item_by_channel(&body, 4);
         assert_eq!(disabled["state"], "rules_disabled");
+        assert_eq!(disabled["preauthorize_key_mode"], Value::Null);
         assert_eq!(disabled["enabled_rule_count"], 0);
         assert_eq!(disabled["disabled_rule_count"], 1);
         assert_eq!(disabled["key_mode"], Value::Null);

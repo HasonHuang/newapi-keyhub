@@ -11,6 +11,11 @@
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
 
+  <div id="boot-screen" class="boot-screen" role="status" aria-live="polite">
+    <span class="spinner" aria-hidden="true"></span>
+    <span>正在验证会话…</span>
+  </div>
+
   <svg class="svg-sprite" aria-hidden="true" focusable="false">
     <symbol id="i-logo" viewBox="0 0 24 24"><circle cx="8" cy="16" r="3.2"/><path d="m10.3 13.7 7.4-7.4"/><path d="m14.8 7 2.6 2.6"/><path d="m17 9.2 2.2-2.2"/></symbol>
     <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/></symbol>
@@ -44,7 +49,7 @@
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1L10.6 5.3"/><path d="M14 11a5 5 0 0 0-7.1 0l-2 2a5 5 0 0 0 7.1 7.1l1.4-1.4"/></symbol>
   </svg>
 
-  <section id="login-view" class="login-view" aria-labelledby="login-title">
+  <section id="login-view" class="login-view" aria-labelledby="login-title" hidden>
     <div class="login-panel">
       <div class="login-brand">
         <span class="brand-mark brand-mark-lg" aria-hidden="true"><svg class="icon"><use href="#i-logo"></use></svg></span>
@@ -110,7 +115,7 @@
           <button type="button" class="btn btn-icon btn-ghost" id="logout-btn" aria-label="退出登录" title="退出登录">
             <svg class="icon" aria-hidden="true"><use href="#i-logout"></use></svg>
           </button>
-          <span id="version-label" class="version-label">v0.4.0</span>
+          <span id="version-label" class="version-label">v0.4.1</span>
         </div>
       </div>
     </aside>

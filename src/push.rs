@@ -163,6 +163,7 @@ pub struct AuthorizationItem {
     pub approved_at_ms: Option<i64>,
     pub approved_key_mode: Option<KeyMode>,
     pub key_mode: Option<KeyMode>,
+    pub preauthorize_key_mode: Option<KeyMode>,
     pub matching_key_count: i64,
     pub replace_key_count: i64,
     pub append_key_count: i64,
@@ -268,6 +269,16 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
             .unwrap_or_default();
         let enabled_rule_count = rules.iter().filter(|rule| rule.enabled).count() as i64;
         let disabled_rule_count = rules.len() as i64 - enabled_rule_count;
+        let preauthorize_key_mode = if rules
+            .iter()
+            .any(|rule| rule.enabled && rule.key_mode == KeyMode::Replace)
+        {
+            Some(KeyMode::Replace)
+        } else if rules.iter().any(|rule| rule.enabled) {
+            Some(KeyMode::Append)
+        } else {
+            None
+        };
         let (key_mode, matching_key_count, replace_key_count, append_key_count) = plan_channels
             .get(&channel_id)
             .map(|(mode, count, replace_count, append_count)| {
@@ -295,6 +306,7 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
             approved_at_ms,
             approved_key_mode,
             key_mode,
+            preauthorize_key_mode,
             matching_key_count,
             replace_key_count,
             append_key_count,

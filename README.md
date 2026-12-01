@@ -12,8 +12,8 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 - 每条规则必选写入方式：覆盖（`replace`）或追加（`append`）。
 - 按渠道汇总规则：先计算覆盖 Key 集合 R 和追加 Key 集合 A，再每渠道写入一次。界面显示“覆盖命中 + 追加命中 → 写入”结果账本。
 - 推送前核对：概览和规则页提供只读预览。汇总可推送、待授权、需重新授权、不可推送渠道，并列出未匹配 Key。
-- 渠道授权页：按 NewAPI Host + 渠道授权。支持撤销和重新授权。
-- NewAPI 连接测试：保存 Host 或新令牌前检查连通性。令牌留空保持不变，输入新令牌则替换。
+- 渠道授权页：按 NewAPI Host + 渠道授权。支持撤销、重新授权和无匹配 Key 提前授权。
+- NewAPI 连接测试：可手动检查当前 Host 与令牌。测试不影响保存。令牌留空保持不变，输入新令牌则替换。
 - 定时推送：支持多个 `HH:MM:SS` 或 cron。
 - 管理台：概览、Key、规则、渠道授权、调度、推送记录、设置。
 - 列表页刷新按钮：保留搜索、筛选和页码。刷新失败时保留旧数据。
@@ -327,21 +327,21 @@ final = R ∪ A
 
 授权是渠道级长期许可，不是每次推送确认。授权单位是 `NewAPI Host + 渠道 ID`。一个渠道授权一次，所有指向它的规则共用。授权不会立即推送。
 
-没有匹配 Key 时不能授权。渠道页显示“等待匹配 Key”，不显示授权按钮。
+没有匹配 Key 时也可以提前授权。渠道页显示“等待匹配 Key”和“提前授权”。预授权方式取启用规则的最强方式：有启用覆盖规则时用覆盖，否则用追加。提前授权不会立即推送。
 
 授权页状态：
 
 | 状态 | 含义 |
 | --- | --- |
 | 待授权 | 有启用规则和匹配 Key，可以预览并授权。 |
-| 等待匹配 Key | 有启用规则，但没有匹配 Key。 |
+| 等待匹配 Key | 有启用规则，但没有匹配 Key。可以提前授权。 |
 | 规则已停用 | 渠道只有停用规则，没有推送计划。 |
 | 已授权 | 授权覆盖当前写入方式。 |
 | 已授权 · 等待 Key | 授权仍有效，但当前没有匹配 Key。新 Key 到达后自动参与推送。 |
 | 已授权 · 无推送计划 | 授权仍有效，但当前没有启用规则。 |
 | 需要重新授权 | 当前计划使用覆盖，但原授权是追加。推送会跳过该渠道。 |
 
-授权弹窗显示 Host、渠道、启用规则、结果账本、写入 Key 和当前写入方式。授权请求提交 `expected_host` 和 `expected_key_mode`。服务重新计算计划。值不一致时返回 409。前端提示重新预览。
+授权弹窗显示 Host、渠道、启用规则、结果账本、写入 Key 和当前写入方式。没有匹配 Key 时显示预授权方式，并允许提前授权。授权请求提交 `expected_host` 和 `expected_key_mode`。服务重新计算计划。值不一致时返回 409。前端提示重新预览。
 
 授权模式单调不降级：
 
@@ -465,8 +465,8 @@ final = R ∪ A
 | `GET /api/admin/runs/{id}` | 推送详情与渠道结果。 |
 | `GET /api/admin/push/preview` | 推送预览。含授权状态、当前写入方式、`replace_key_count`、`append_key_count`、`matching_key_count`、重新授权标记。 |
 | `POST /api/admin/push` | 推送。body 为空或 `{"confirm_channels":[]}`。非空 `confirm_channels` 返回 400 `confirm_channels_removed`。 |
-| `GET /api/admin/channels/authorizations` | 渠道授权列表与互斥状态汇总。含 `replace_key_count`、`append_key_count`、`matching_key_count`。 |
-| `PUT /api/admin/channels/{id}/approval` | 授权指定渠道。body `{"expected_host":"...","expected_key_mode":"replace"}`。两个字段必填。 |
+| `GET /api/admin/channels/authorizations` | 渠道授权列表与互斥状态汇总。含 `replace_key_count`、`append_key_count`、`matching_key_count`、`preauthorize_key_mode`。 |
+| `PUT /api/admin/channels/{id}/approval` | 授权指定渠道。body `{"expected_host":"...","expected_key_mode":"replace"}`。两个字段必填。没有匹配 Key 时也可提前授权；方式由启用规则推导。 |
 | `DELETE /api/admin/channels/{id}/approval` | 撤销授权。 |
 
 授权接口错误码：
@@ -474,7 +474,7 @@ final = R ∪ A
 - 400 `invalid_expected_key_mode`：`expected_key_mode` 缺失、空值或非法。
 - 409 `host_changed`：Host 已变化。
 - 409 `key_mode_changed`：当前写入方式已变化。响应包含当前模式。
-- 409 `channel_not_in_plan`：渠道没有匹配 Key。
+- 409 `channel_not_in_plan`：渠道没有启用规则。
 
 规则 `key_mode` 缺失或非法时返回 400。推送不再自动授权。
 
@@ -482,7 +482,7 @@ final = R ∪ A
 
 ## 发布
 
-- 推送 `v*` 标签（例如 `v0.4.0`）会触发 `.github/workflows/release.yml`。
+- 推送 `v*` 标签（例如 `v0.4.1`）会触发 `.github/workflows/release.yml`。
 - 工作流检查标签与 `Cargo.toml` 版本一致，然后执行格式检查、Clippy、测试和发布构建。
 - 工作流把 `x86_64-unknown-linux-gnu`（glibc）二进制归档和 `SHA256SUMS` 发布到 GitHub Release。Docker 镜像和本地 Docker 构建的 Linux 产物是 musl。
 - 打标签前，先更新 `Cargo.toml` 版本和侧边栏回退版本 `src/assets/index.html` 的 `#version-label`，再运行 `cargo check` 更新 `Cargo.lock`。工作流只校验 `Cargo.toml` 与标签，不校验侧边栏版本。
@@ -493,9 +493,9 @@ final = R ∪ A
 - 管理员令牌只保存 SHA-256 哈希，比较使用常量时间。修改后旧令牌立即失效。
 - 上报令牌保存在数据库，设置页可以查看和轮换。轮换后旧令牌立即失效。
 - NewAPI 推送令牌保存在数据库，设置页不回显。令牌留空表示保留；输入新令牌表示替换。
-- 保存新 Host 或新令牌前，服务测试 NewAPI 连接。测试失败时不保存。
+- 设置页提供 NewAPI 连接测试。测试只检查连通性，不会保存设置，也不阻止保存。
 - 渠道授权按 `Host + 渠道` 保存。授权是长期许可，不是每次推送确认。
-- 授权前必须预览匹配 Key。没有匹配 Key 不能授权。
+- 授权前必须预览匹配 Key。没有匹配 Key 时可以提前授权，使用启用规则推导的预授权方式。
 - 覆盖授权可用于覆盖和追加。追加授权不能用于覆盖。当前覆盖、授权追加时，推送跳过并记录失败。
 - 推送不能授权。`confirm_channels` 已移除。
 - 修改 NewAPI Host 会清空全部渠道授权，防止把授权用到另一个 NewAPI 实例。规则和写入方式保留。
@@ -525,7 +525,7 @@ cargo test
 - 规则精确匹配、`*` 与文本组合、任意模型匹配、去重、分组。
 - 规则 `key_mode` 必填、非法值拒绝、单 Key 和未知模式保留追加。
 - 计划快照并发、R/A 聚合、同一 Key 同时命中两种规则、R∪A 去重、Key 顺序。
-- 渠道授权、撤销、重新授权、Host 和模式变化 409、模式不降级、无匹配 Key 拒绝。
+- 渠道授权、撤销、重新授权、Host 和模式变化 409、模式不降级、无匹配 Key 提前授权。
 - 管理员令牌修改、上报令牌轮换、首次凭据文件。
 - 调度解析与下一次执行时间。
 - NewAPI 请求契约、分页、严格成功、重试分类、重定向拒绝、追加请求体。
@@ -538,8 +538,10 @@ cargo test
 
 2026-12-01：
 
-- `cargo fmt --check`、`cargo test`、`cargo clippy --all-targets -- -D warnings`、`node --check src/assets/app.js`：全部通过。`cargo test` 145 个测试通过。
+- `cargo fmt --check`、`cargo test`、`cargo clippy --all-targets -- -D warnings`、`node --check src/assets/app.js`：全部通过。`cargo test` 147 个测试通过。
+- 后续修复：保存连接与测试解耦；登录前显示启动态，避免登录页闪现；无匹配 Key 的渠道支持提前授权。
 - UI headless Chrome 实测：临时 Rust 服务、临时 mock NewAPI、7 个 Key、2 条混合规则。只读预览显示“有效 Key 7、未匹配 1、涉及渠道 1、将写入 Key 6”，合计为“覆盖命中 6 + 追加命中 1 → 写入 6（去重 1）”。可展开其余 Key，可展开未匹配 Key。手动推送仍显示“推送已授权渠道”。无控制台错误。
+- UI headless Chrome 提前授权实测：初始登录页隐藏，启动态可见；两个无 Key 渠道显示“预授权 覆盖”和“预授权 追加”。点击“提前授权”后状态变为“已授权 · 等待 Key”。
 
 2026-11-30：
 

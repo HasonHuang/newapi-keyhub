@@ -96,7 +96,6 @@ document.addEventListener('DOMContentLoaded', init);
 function init() {
   initTheme();
   bindStaticEvents();
-  routeFromHash();
   window.addEventListener('hashchange', routeFromHash);
 
   if (state.token) {
@@ -154,6 +153,8 @@ async function verifySession() {
 function showLogin(message = '') {
   const app = $('#app');
   const login = $('#login-view');
+  const boot = $('#boot-screen');
+  if (boot) boot.hidden = true;
   app.hidden = true;
   login.hidden = false;
   const error = $('#login-error');
@@ -167,6 +168,8 @@ function showLogin(message = '') {
 }
 
 function showApp() {
+  const boot = $('#boot-screen');
+  if (boot) boot.hidden = true;
   $('#login-view').hidden = true;
   $('#app').hidden = false;
   if (!location.hash.startsWith('#/')) {
@@ -1548,6 +1551,8 @@ function setNewapiTestResult(message, tone = 'hint') {
         : 'field-hint';
 }
 
+const NEWAPI_TEST_HINT = '测试连接只检查当前输入，不会保存，也不会阻止保存。';
+
 function renderSettings(stats, settings = state.settings) {
   if (!settings) return;
   $('#newapi-host').value = settings.newapi_host || '';
@@ -1560,7 +1565,7 @@ function renderSettings(stats, settings = state.settings) {
     : '未保存 NewAPI 令牌。填写令牌后保存。';
   setNewapiTokenVisible(false);
   clearNewapiTokenError();
-  setNewapiTestResult('');
+  setNewapiTestResult(NEWAPI_TEST_HINT);
   const newapiState = $('#setting-newapi-state');
   newapiState.textContent = settings.newapi_configured ? '已配置' : '未配置';
   newapiState.className = `pill ${settings.newapi_configured ? 'pill-success' : 'pill-warning'}`;
@@ -1592,7 +1597,7 @@ function normalizeNewapiHostForCompare(value) {
   return String(value || '').trim().replace(/\/+$/, '');
 }
 
-async function testNewapiConnection({ quiet = false } = {}) {
+async function testNewapiConnection() {
   const hostInput = $('#newapi-host');
   const tokenInput = $('#newapi-token');
   const button = $('#newapi-test');
@@ -1622,7 +1627,7 @@ async function testNewapiConnection({ quiet = false } = {}) {
     return true;
   } catch (err) {
     setNewapiTestResult(`连接失败：${err.message}`, 'error');
-    if (!quiet) toast(err.message, 'error');
+    toast(err.message, 'error');
     if (err.field === 'newapi_token') {
       showNewapiTokenError(err.message);
     } else if (err.field === 'newapi_host') {
@@ -1648,11 +1653,6 @@ async function saveNewapiSettings() {
     setNewapiTestResult('请先填写 NewAPI 地址。', 'error');
     hostInput.focus();
     return;
-  }
-
-  if (host && (hostChanged || token)) {
-    const connected = await testNewapiConnection({ quiet: true });
-    if (!connected) return;
   }
 
   if (hostChanged) {
@@ -1793,6 +1793,19 @@ const AUTH_WARNINGS = {
     '当前计划使用覆盖，但原授权是追加。',
     '为避免未经确认的覆盖，推送会跳过这个渠道。',
     '请重新预览并授权覆盖。',
+  ],
+};
+
+const PREAUTH_WARNINGS = {
+  replace: [
+    '预授权方式：覆盖。',
+    '后续推送命中覆盖时，整渠道替换。',
+    '名单外的旧 Key 将删除。',
+  ],
+  append: [
+    '预授权方式：追加。',
+    '后续推送没有覆盖命中时，保留旧 Key。',
+    '后续出现覆盖命中时，渠道需要重新授权。',
   ],
 };
 
@@ -1969,7 +1982,7 @@ function authorizationRow(item) {
     <td><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${esc(channelCapabilityLabel(meta))}</small></div></td>
     <td><div class="row-primary"><strong>${formatNumber(item.enabled_rule_count)} 启用</strong>${disabledRules}</div></td>
     <td><div class="row-primary"><strong>${formatNumber(item.matching_key_count)}</strong>${item.key_mode ? `<small>${esc(channelSourceCounts(item))}</small>` : ''}</div></td>
-    <td>${keyModeChip(item.key_mode)}</td>
+    <td><div class="row-primary">${keyModeChip(item.key_mode)}${!item.key_mode && item.preauthorize_key_mode ? `<small>预授权 ${keyModeText(item.preauthorize_key_mode)}</small>` : ''}</div></td>
     <td>${keyModeChip(item.approved_key_mode)}</td>
     <td>${authStatusChip(item.state)}</td>
     <td class="cell-actions">${authorizationActions(item)}</td>
@@ -1977,6 +1990,26 @@ function authorizationRow(item) {
 }
 
 function authorizationActions(item) {
+  if (item.state === 'waiting_for_keys') {
+    if (!state.channelAuthConfigured) {
+      return `<div class="auth-actions">
+        <span class="auth-reason">先配置 NewAPI</span>
+        <a class="btn btn-sm btn-secondary" href="#/settings">前往设置</a>
+      </div>`;
+    }
+    if (!item.preauthorize_key_mode) {
+      return '<a class="btn btn-sm btn-ghost" href="#/rules">查看规则</a>';
+    }
+    const pushability = preauthorizationPushability(item);
+    if (pushability.pushable) {
+      return `<button type="button" class="btn btn-sm btn-secondary" data-action="authorize" data-id="${escAttr(item.channel_id)}">提前授权</button>`;
+    }
+    return `<div class="auth-actions">
+      <span class="auth-reason">${esc(pushability.reason || '当前不可提前授权')}</span>
+      <a class="btn btn-sm btn-secondary" href="#/rules">查看规则</a>
+    </div>`;
+  }
+
   if (item.state === 'ready_to_authorize' || item.state === 'requires_reauthorization') {
     if (!state.channelAuthConfigured) {
       return `<div class="auth-actions">
@@ -2032,6 +2065,11 @@ function channelPushability(keyMode, matchingKeyCount, meta) {
 function authorizationPushability(item) {
   const meta = channelById(item.channel_id);
   return channelPushability(item.key_mode, item.matching_key_count, meta);
+}
+
+function preauthorizationPushability(item) {
+  const meta = channelById(item.channel_id);
+  return channelPushability(item.preauthorize_key_mode, 0, meta);
 }
 
 function previewChannelPushability(channel) {
@@ -2172,32 +2210,47 @@ async function openChannelAuth(channelId) {
     toast(err.message, 'error');
     return;
   }
-  const previewChannel = (preview.channels || []).find((item) => item.channel_id === channelId);
-  if (!previewChannel) {
+  const item = state.channelAuth.get(channelId) || null;
+  const previewChannel = (preview.channels || []).find((entry) => entry.channel_id === channelId);
+  const preauthorization = !previewChannel;
+  const mode = previewChannel ? previewChannel.key_mode : item && item.preauthorize_key_mode;
+  if (!mode) {
     openModal({
-      title: `渠道 #${channelId} 没有可授权的 Key`,
-      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><h3>没有可推送的 Key</h3><p>当前没有有效 Key 匹配这个渠道。请先上报 Key，或检查规则匹配。</p></div>`,
-      actions: [{ label: '关闭', variant: 'secondary' }],
+      title: `渠道 #${channelId} 没有启用规则`,
+      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><h3>没有启用规则</h3><p>请先添加并启用指向这个渠道的规则，然后授权。</p></div>`,
+      actions: [
+        { label: '关闭', variant: 'ghost' },
+        {
+          label: '查看规则',
+          variant: 'secondary',
+          onClick: () => {
+            location.hash = '#/rules';
+            return true;
+          },
+        },
+      ],
     });
     return;
   }
 
-  const item = state.channelAuth.get(channelId) || null;
   const meta = state.channelMetaLoaded ? state.channelMeta.get(channelId) : null;
   const host = (preview.host || '').trim();
   const hostMissing = !state.channelAuthConfigured || !host;
-  const mode = previewChannel.key_mode;
   const enabledRules = (item ? item.rules || [] : []).filter((rule) => rule.enabled);
   const warningBlocks = [];
-  if (mode === 'replace') {
-    warningBlocks.push(AUTH_WARNINGS.replace);
-    if (enabledRules.some((rule) => rule.key_mode === 'append')) {
-      warningBlocks.push(AUTH_WARNINGS.coverPriority);
+  if (preauthorization) {
+    warningBlocks.push(PREAUTH_WARNINGS[mode] || PREAUTH_WARNINGS.replace);
+  } else {
+    if (mode === 'replace') {
+      warningBlocks.push(AUTH_WARNINGS.replace);
+      if (enabledRules.some((rule) => rule.key_mode === 'append')) {
+        warningBlocks.push(AUTH_WARNINGS.coverPriority);
+      }
     }
-  }
-  if (mode === 'append') warningBlocks.push(AUTH_WARNINGS.append);
-  if (previewChannel.requires_reauthorization) {
-    warningBlocks.push(AUTH_WARNINGS.reauthorization);
+    if (mode === 'append') warningBlocks.push(AUTH_WARNINGS.append);
+    if (previewChannel.requires_reauthorization) {
+      warningBlocks.push(AUTH_WARNINGS.reauthorization);
+    }
   }
 
   const ruleItems = enabledRules
@@ -2206,7 +2259,7 @@ async function openChannelAuth(channelId) {
         `<li><span class="mono">${esc(rule.source)} / ${esc(rule.model)}</span>${keyModeChip(rule.key_mode)}</li>`,
     )
     .join('');
-  const keys = previewChannel.keys || [];
+  const keys = previewChannel ? previewChannel.keys || [] : [];
   const visible = keys.slice(0, 5);
   const more = keys.length - visible.length;
   const keyItems = visible
@@ -2218,7 +2271,11 @@ async function openChannelAuth(channelId) {
 
   const body = `<div class="notice notice-info">
       <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
-      <p><strong>授权后，服务可以在推送中写入这个渠道的 Key。</strong>授权按 Host + 渠道记录，长期有效，直到撤销或 Host 变更。授权不会立即推送。</p>
+      <p><strong>${
+        preauthorization
+          ? '提前授权后，服务可以在后续推送中写入这个渠道的 Key。'
+          : '授权后，服务可以在推送中写入这个渠道的 Key。'
+      }</strong>授权按 Host + 渠道记录，长期有效，直到撤销或 Host 变更。授权不会立即推送。</p>
     </div>
     ${
       hostMissing
@@ -2229,11 +2286,15 @@ async function openChannelAuth(channelId) {
         : ''
     }
     <dl class="mini-list auth-scope-list">
-      <div><dt>当前写入方式</dt><dd>${keyModeChip(mode)}</dd></div>
+      <div><dt>${preauthorization ? '预授权方式' : '当前写入方式'}</dt><dd>${keyModeChip(mode)}</dd></div>
       ${item && item.approved_key_mode ? `<div><dt>已授权方式</dt><dd>${keyModeChip(item.approved_key_mode)}</dd></div>` : ''}
       <div><dt>授权范围</dt><dd class="mono">${esc(host || '未配置')} + 渠道 #${esc(channelId)}</dd></div>
     </dl>
-    <p class="modal-help">${esc(channelLedgerText(previewChannel))}</p>
+    ${
+      previewChannel
+        ? `<p class="modal-help">${esc(channelLedgerText(previewChannel))}</p>`
+        : '<p class="modal-help">当前没有匹配 Key。提前授权不会立即推送；后续匹配 Key 到达后，按预授权方式参与推送。</p>'
+    }
     ${warningBlocks.map(warningNotice).join('')}
     <h3 class="section-title">启用规则</h3>
     ${
@@ -2241,7 +2302,7 @@ async function openChannelAuth(channelId) {
         ? `<ul class="auth-rule-list">${ruleItems}</ul>`
         : '<p class="modal-help">没有启用的规则。</p>'
     }
-    <h3 class="section-title">写入 Key（${formatNumber(previewChannel.matching_key_count)} 个）</h3>
+    <h3 class="section-title">${preauthorization ? '匹配 Key' : '写入 Key'}（${formatNumber(keys.length)} 个）</h3>
     ${
       keys.length
         ? `<div class="preview-channel">
@@ -2254,13 +2315,17 @@ async function openChannelAuth(channelId) {
               ${more > 0 ? `<li class="muted">另有 ${formatNumber(more)} 个 Key…</li>` : ''}
             </ul>
           </div>`
-        : '<p class="modal-help">没有匹配 Key。</p>'
+        : '<p class="modal-help">没有匹配 Key。可以提前授权，Key 到达后自动参与推送。</p>'
     }`;
 
   const actions = [{ label: '取消', variant: 'ghost' }];
   if (!hostMissing) {
     actions.push({
-      label: previewChannel.requires_reauthorization ? '重新授权' : '授权渠道',
+      label: preauthorization
+        ? '提前授权'
+        : previewChannel.requires_reauthorization
+          ? '重新授权'
+          : '授权渠道',
       variant: 'primary',
       onClick: async () => {
         try {
@@ -2296,9 +2361,11 @@ async function openChannelAuth(channelId) {
         }
         await loadStatsQuietly();
         if (state.view === 'rules') renderRules();
-        const saved = previewChannel.requires_reauthorization
-          ? `渠道 #${channelId} 已重新授权。`
-          : `渠道 #${channelId} 已授权。`;
+        const saved = preauthorization
+          ? `渠道 #${channelId} 已提前授权。`
+          : previewChannel.requires_reauthorization
+            ? `渠道 #${channelId} 已重新授权。`
+            : `渠道 #${channelId} 已授权。`;
         toast(
           refreshFailed ? `${saved} 但刷新失败，页面可能不是最新。请手动刷新。` : saved,
           refreshFailed ? 'warning' : 'success',
@@ -2309,7 +2376,13 @@ async function openChannelAuth(channelId) {
   }
 
   const channelName = meta && meta.name ? ` · ${meta.name}` : '';
-  openModal({ title: `渠道 #${channelId}${channelName} 授权`, body, actions });
+  openModal({
+    title: preauthorization
+      ? `渠道 #${channelId} 提前授权`
+      : `渠道 #${channelId}${channelName} 授权`,
+    body,
+    actions,
+  });
 }
 
 /* ---------- Push preview and trigger ---------- */
@@ -2951,7 +3024,7 @@ function bindStaticEvents() {
   ['#newapi-host', '#newapi-token'].forEach((selector) => {
     $(selector).addEventListener('input', () => {
       clearNewapiTokenError();
-      setNewapiTestResult('');
+      setNewapiTestResult(NEWAPI_TEST_HINT);
     });
   });
   $('#ingest-token-reveal').addEventListener('click', () => {

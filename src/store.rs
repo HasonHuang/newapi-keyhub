@@ -763,20 +763,39 @@ impl Db {
 
         let snapshot = plan_snapshot_conn(&tx)?;
         let plan = build_plan(&snapshot.keys, &snapshot.rules);
-        let Some(channel) = plan
+        let mode = match plan
             .channels
             .iter()
             .find(|channel| channel.channel_id == channel_id)
-        else {
-            return Err(anyhow::Error::new(ApprovalConflict::ChannelNotInPlan));
+        {
+            Some(channel) => channel.key_mode,
+            None => {
+                let mut has_append = false;
+                let mut has_replace = false;
+                for rule in snapshot
+                    .rules
+                    .iter()
+                    .filter(|rule| rule.channel_id == channel_id && rule.enabled)
+                {
+                    match rule.key_mode {
+                        KeyMode::Replace => {
+                            has_replace = true;
+                            break;
+                        }
+                        KeyMode::Append => has_append = true,
+                    }
+                }
+                if has_replace {
+                    KeyMode::Replace
+                } else if has_append {
+                    KeyMode::Append
+                } else {
+                    return Err(anyhow::Error::new(ApprovalConflict::ChannelNotInPlan));
+                }
+            }
         };
-        if channel.keys.is_empty() {
-            return Err(anyhow::Error::new(ApprovalConflict::ChannelNotInPlan));
-        }
-        if channel.key_mode != expected_mode {
-            return Err(anyhow::Error::new(ApprovalConflict::KeyModeChanged(
-                channel.key_mode,
-            )));
+        if mode != expected_mode {
+            return Err(anyhow::Error::new(ApprovalConflict::KeyModeChanged(mode)));
         }
 
         let existing_mode: Option<String> = tx
@@ -789,7 +808,7 @@ impl Db {
         let existing_mode =
             existing_mode.map(|mode| KeyMode::parse(&mode).unwrap_or(KeyMode::Replace));
         // Replace is stronger than append. An approval never downgrades.
-        let effective_mode = match (existing_mode, channel.key_mode) {
+        let effective_mode = match (existing_mode, mode) {
             (Some(KeyMode::Replace), _) => KeyMode::Replace,
             (Some(KeyMode::Append), KeyMode::Replace) => KeyMode::Replace,
             (_, current) => current,
@@ -1753,6 +1772,36 @@ mod tests {
     }
 
     #[test]
+    fn approve_channel_checked_allows_preauthorization_without_keys() {
+        let db = db();
+        db.set_setting(SETTING_NEWAPI_HOST, "https://newapi.example")
+            .unwrap();
+        db.create_rule(rule("src", "m1", 2), 1_000).unwrap();
+
+        let approval = db
+            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, 2_000)
+            .unwrap();
+        assert_eq!(approval.approved_key_mode, KeyMode::Replace);
+
+        let mut append_rule = rule("src", "m1", 3);
+        append_rule.key_mode = KeyMode::Append;
+        db.create_rule(append_rule, 1_000).unwrap();
+
+        let error = db
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Replace, 3_000)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ApprovalConflict>(),
+            Some(&ApprovalConflict::KeyModeChanged(KeyMode::Append))
+        );
+
+        let approval = db
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Append, 4_000)
+            .unwrap();
+        assert_eq!(approval.approved_key_mode, KeyMode::Append);
+    }
+
+    #[test]
     fn approve_channel_checked_is_atomic_and_monotonic() {
         let db = db();
         db.set_setting(SETTING_NEWAPI_HOST, "https://newapi.example/")
@@ -1777,7 +1826,7 @@ mod tests {
         );
         assert_eq!(db.approved_channels().unwrap()[0].approved_at_ms, 2_000);
 
-        // A channel without matching keys is rejected and not stored.
+        // A channel without enabled rules is rejected and not stored.
         let error = db
             .approve_channel_checked(9, "https://newapi.example", KeyMode::Replace, 3_000)
             .unwrap_err();
