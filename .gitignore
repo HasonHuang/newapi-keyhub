@@ -7,3 +7,6 @@ admin_initial_credentials.txt
 *.db-shm
 *.db-wal
 .DS_Store
+.claude/worktrees/
+docker-compose-std.yml
+.codegraph/
