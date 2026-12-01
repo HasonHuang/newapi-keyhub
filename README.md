@@ -1,5 +1,9 @@
 # NewAPI KeyHub
 
+[![Docker Pulls](https://img.shields.io/docker/pulls/hason666/newapi-keyhub?logo=docker&logoColor=white)](https://hub.docker.com/r/hason666/newapi-keyhub)
+[![Docker Image Version](https://img.shields.io/docker/v/hason666/newapi-keyhub?sort=semver&logo=docker&logoColor=white)](https://hub.docker.com/r/hason666/newapi-keyhub)
+[![Platforms](https://img.shields.io/badge/platforms-linux%2Famd64%20%7C%20linux%2Farm64-informational)](https://hub.docker.com/r/hason666/newapi-keyhub)
+
 API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、CSS 和 JavaScript。
 
 管理员操作手册见 [docs/usage.md](docs/usage.md)。
@@ -45,12 +49,41 @@ cat target/release/admin_initial_credentials.txt
 
 ### 2. Docker 运行
 
+#### 从 Docker Hub 拉取
+
+发布镜像：`hason666/newapi-keyhub`，Docker Hub 页面见 [hub.docker.com/r/hason666/newapi-keyhub](https://hub.docker.com/r/hason666/newapi-keyhub)。
+
+```bash
+docker pull hason666/newapi-keyhub:latest
+docker run -d --name newapi-keyhub \
+  -p 8080:8080 \
+  -v newapi-keyhub-data:/data \
+  -e TZ=Asia/Shanghai \
+  --restart unless-stopped \
+  hason666/newapi-keyhub:latest
+docker exec newapi-keyhub cat /data/admin_initial_credentials.txt
+```
+
+管理台地址：`http://localhost:8080/`。
+
+镜像标签：
+
+| 标签 | 说明 |
+| --- | --- |
+| `latest` | 最新发布版本 |
+| `0.4.1`、`v0.4.1` | 固定版本 |
+| `0.4` | 该次版本的最新补丁 |
+
+镜像支持 `linux/amd64` 和 `linux/arm64`。拉取时 Docker 自动选择匹配的架构。
+
+要在 `docker-compose.yml` 中使用发布镜像，删除 `build: .`，并把 `image` 改为 `hason666/newapi-keyhub:latest`，然后运行 `docker compose up -d`。
+
+#### 本地构建镜像
+
 ```bash
 docker compose up -d --build
 docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt
 ```
-
-管理台地址：`http://localhost:8080/`。
 
 镜像使用构建机的 CPU 架构。Apple Silicon 生成 `linux/arm64`，x86 主机生成 `linux/amd64`。已有旧架构容器时，执行 `docker compose up -d --force-recreate` 替换。
 
@@ -485,6 +518,7 @@ final = R ∪ A
 - 推送 `v*` 标签（例如 `v0.4.1`）会触发 `.github/workflows/release.yml`。
 - 工作流检查标签与 `Cargo.toml` 版本一致，然后执行格式检查、Clippy、测试和发布构建。
 - 工作流把 `x86_64-unknown-linux-gnu`（glibc）二进制归档和 `SHA256SUMS` 发布到 GitHub Release。Docker 镜像和本地 Docker 构建的 Linux 产物是 musl。
+- 工作流构建 `linux/amd64` 和 `linux/arm64` 镜像，推送到 Docker Hub 的 `hason666/newapi-keyhub`。标签为 `latest`、`<version>`、`<major>.<minor>` 和 `v<version>`（例如 `0.4.1`、`0.4`、`v0.4.1`）。需要在仓库 secrets 中配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。令牌需要读写权限。
 - 打标签前，先更新 `Cargo.toml` 版本和侧边栏回退版本 `src/assets/index.html` 的 `#version-label`，再运行 `cargo check` 更新 `Cargo.lock`。工作流只校验 `Cargo.toml` 与标签，不校验侧边栏版本。
 
 ## 安全
