@@ -63,6 +63,28 @@ fn app_js_route_regex_accepts_collect_views() {
 }
 
 #[test]
+fn app_js_route_regex_has_view_and_id_groups() {
+    assert!(assets::APP_JS.contains("([a-z0-9-]+)"));
+    assert!(assets::APP_JS.contains(r"(\d+)"));
+    assert!(assets::APP_JS.contains(r"(?:\/(\d+))?"));
+}
+
+#[test]
+fn collect_js_keeps_revoked_clients_revoked() {
+    assert!(assets::COLLECT_JS.contains("client.status === 'revoked'"));
+    assert!(assets::COLLECT_JS.contains("revokedOption"));
+    assert!(assets::COLLECT_JS.contains("if (client.status !== 'revoked')"));
+    assert!(assets::COLLECT_JS.contains("body.status = statusSelect.value;"));
+}
+
+#[test]
+fn collect_js_does_not_probe_modal_open_for_token_handoff() {
+    assert!(!assets::COLLECT_JS.contains("$('#modal').open"));
+    assert!(assets::COLLECT_JS.contains("createModalClosed"));
+    assert!(assets::COLLECT_JS.contains("showPendingToken"));
+}
+
+#[test]
 fn index_loads_app_js_before_collect_js_with_defer() {
     let app_tag = "<script src=\"/static/app.js\" defer></script>";
     let collect_tag = "<script src=\"/static/collect.js\" defer></script>";

@@ -257,51 +257,65 @@ function renderClientRow(client, root, refresh) {
     collectButton('详情', 'btn-ghost btn-sm', null, () => {
       showClientDetail(root, client.id);
     }),
-    collectButton('轮换令牌', 'btn-ghost btn-sm', null, async () => {
-      const confirmed = await collectConfirm({
-        title: '轮换令牌',
-        message: `确定轮换客户端 “${client.name}” 的令牌吗？旧令牌立即失效。`,
-        confirmLabel: '轮换',
-      });
-      if (!confirmed) return;
-      try {
-        const data = await adminApi(`/collect/clients/${client.id}/rotate-token`, {
-          method: 'POST',
-        });
-        collectTokenDialog(data.token, data.notice);
-        await refresh();
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) return;
-        toast(err.message || '轮换失败。', 'error');
-      }
-    }),
-    collectButton('吊销', 'btn-danger-ghost btn-sm', null, async () => {
-      const confirmed = await collectConfirm({
-        title: '吊销客户端',
-        message: `确定吊销客户端 “${client.name}” 吗？吊销后该客户端不能再上报。`,
-        confirmLabel: '吊销',
-        danger: true,
-      });
-      if (!confirmed) return;
-      try {
-        await adminApi(`/collect/clients/${client.id}/revoke`, { method: 'POST' });
-        toast('客户端已吊销。');
-        await refresh();
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) return;
-        toast(err.message || '吊销失败。', 'error');
-      }
-    }),
   );
+
+  if (client.status !== 'revoked') {
+    actions.append(
+      collectButton('轮换令牌', 'btn-ghost btn-sm', null, async () => {
+        const confirmed = await collectConfirm({
+          title: '轮换令牌',
+          message: `确定轮换客户端 “${client.name}” 的令牌吗？旧令牌立即失效。`,
+          confirmLabel: '轮换',
+        });
+        if (!confirmed) return;
+        try {
+          const data = await adminApi(`/collect/clients/${client.id}/rotate-token`, {
+            method: 'POST',
+          });
+          collectTokenDialog(data.token, data.notice);
+          await refresh();
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) return;
+          toast(err.message || '轮换失败。', 'error');
+        }
+      }),
+      collectButton('吊销', 'btn-danger-ghost btn-sm', null, async () => {
+        const confirmed = await collectConfirm({
+          title: '吊销客户端',
+          message: `确定吊销客户端 “${client.name}” 吗？吊销后该客户端不能再上报。`,
+          confirmLabel: '吊销',
+          danger: true,
+        });
+        if (!confirmed) return;
+        try {
+          await adminApi(`/collect/clients/${client.id}/revoke`, { method: 'POST' });
+          toast('客户端已吊销。');
+          await refresh();
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) return;
+          toast(err.message || '吊销失败。', 'error');
+        }
+      }),
+    );
+  }
   row.append(actions);
   return row;
 }
 
 function collectCreateDialog(refresh) {
   let pendingToken = null;
+  let createModalClosed = false;
+
+  function showPendingToken() {
+    if (!pendingToken) return;
+    const data = pendingToken;
+    pendingToken = null;
+    collectTokenDialog(data.token, data.notice);
+  }
+
   openModal({
     title: '新增采集客户端',
-    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">slug</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：mac-mini"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-client-name">名称</label><input id="collect-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Mac mini"></div></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
+    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">slug</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：mac-mini"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-new-client-name">名称</label><input id="collect-new-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Mac mini"></div></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
     actions: [
       { label: '取消', variant: 'ghost' },
       {
@@ -309,7 +323,7 @@ function collectCreateDialog(refresh) {
         variant: 'primary',
         onClick: async () => {
           const slugInput = $('#collect-client-slug');
-          const nameInput = $('#collect-client-name');
+          const nameInput = $('#collect-new-client-name');
           const errorNode = $('#collect-create-error');
           const payload = {
             slug: slugInput ? slugInput.value.trim() : '',
@@ -329,18 +343,17 @@ function collectCreateDialog(refresh) {
           pendingToken = { token: created.token, notice: created.notice };
           toast('客户端已创建。');
           await refresh();
-          if ($('#modal').open) return true;
-          pendingToken = null;
-          collectTokenDialog(created.token, created.notice);
-          return false;
+          if (createModalClosed) {
+            showPendingToken();
+            return false;
+          }
+          return true;
         },
       },
     ],
     onClose: () => {
-      if (!pendingToken) return;
-      const data = pendingToken;
-      pendingToken = null;
-      collectTokenDialog(data.token, data.notice);
+      createModalClosed = true;
+      showPendingToken();
     },
   });
 }
@@ -469,8 +482,23 @@ function collectClientEditForm(root, client) {
   disabledOption.value = 'disabled';
   disabledOption.textContent = '停用';
   statusSelect.append(activeOption, disabledOption);
-  statusSelect.value = client.status === 'disabled' ? 'disabled' : 'active';
-  statusField.append(statusLabel, statusSelect);
+
+  if (client.status === 'revoked') {
+    const revokedOption = document.createElement('option');
+    revokedOption.value = 'revoked';
+    revokedOption.textContent = '已吊销';
+    revokedOption.disabled = true;
+    statusSelect.append(revokedOption);
+    statusSelect.value = 'revoked';
+    statusSelect.disabled = true;
+    statusField.append(statusLabel, statusSelect);
+    statusField.append(
+      collectEl('p', 'field-hint', '已吊销的客户端不能改为启用或停用。'),
+    );
+  } else {
+    statusSelect.value = client.status === 'disabled' ? 'disabled' : 'active';
+    statusField.append(statusLabel, statusSelect);
+  }
 
   row.append(nameField, pollField, statusField);
 
@@ -489,14 +517,17 @@ function collectClientEditForm(root, client) {
     const interval = Number.parseInt(pollInput.value, 10);
     errorNode.hidden = true;
     setBusy(submitButton, true);
+    const body = {
+      name: nameInput.value.trim(),
+      poll_interval_secs: Number.isFinite(interval) ? interval : 0,
+    };
+    if (client.status !== 'revoked') {
+      body.status = statusSelect.value;
+    }
     try {
       await adminApi(`/collect/clients/${client.id}`, {
         method: 'PATCH',
-        body: {
-          name: nameInput.value.trim(),
-          poll_interval_secs: Number.isFinite(interval) ? interval : 0,
-          status: statusSelect.value,
-        },
+        body,
       });
       toast('客户端已保存。');
       await showClientDetail(root, client.id);
