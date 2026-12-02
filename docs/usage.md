@@ -17,6 +17,7 @@
 11. [设置与安全](#11-设置与安全)
 12. [常见问题](#12-常见问题)
 13. [状态说明](#13-状态说明)
+14. [主动采集](#14-主动采集)
 
 ## 1. 快速上手
 
@@ -796,3 +797,204 @@ docker compose exec -it newapi-keyhub newapi-keyhub passwd
 | 部分完成 | 有渠道成功，同时有渠道失败、需要重新授权或未授权。 |
 | 失败 | 可写渠道全部失败，或没有可写渠道（S 为空）且有需要重新授权的渠道（R 非空）。即使同时存在未授权渠道（U），状态也是失败。 |
 | 已跳过 | 没有启用的规则、没有匹配 Key，或全部匹配渠道未授权。 |
+
+## 14. 主动采集
+
+主动采集由管理员发起。KeyHub 不能连接客户端。客户端向服务端发起长轮询。服务端在响应中下发任务。所有请求都由客户端发起。
+
+传输方案是 B30。一次调度只发一次长轮询。客户端等待 25 秒。服务端最多持有请求 25 秒。客户端 curl 总超时 35 秒。建议调度间隔 30 秒。
+
+### 14.1 启用功能
+
+当前版本的管理台没有主动采集开关。请用管理 API 启用功能：
+
+```sh
+curl -X PUT http://localhost:8080/api/admin/collect/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "enabled": true,
+    "poll_timeout_ms": 25000,
+    "source_timeout_ms": 5000,
+    "budget_ms": 60000,
+    "max_sources_per_job": 8,
+    "job_deadline_secs": 180,
+    "offline_after_secs": 180,
+    "redeliver_after_secs": 120,
+    "result_grace_secs": 60
+  }'
+```
+
+功能关闭时，agent 接口返回 404。启用后，客户端才能认证和领取任务。
+
+启用后，按以下顺序操作：
+
+1. 打开“采集客户端”，创建客户端。保存显示的令牌。令牌只显示一次。
+2. 让客户端运行 `check` 或 `run`。客户端会上报本地来源。
+3. 在客户端来源列表中启用来源，并设置模型。只有启用的来源参与批次。
+4. 打开“采集批次”，选择客户端，点击创建批次。
+
+来源列表由客户端上报。客户端第一次上报来源时，来源处于禁用状态。
+
+批次显示每个客户端、每个任务和每个来源的结果。任务失败时可以重试整个批次。批次部分成功时，推送前必须确认。
+
+### 14.2 安装客户端
+
+1. 复制 `client/` 到客户端主机。
+2. 安装主脚本，并创建配置目录：
+
+```sh
+install -m 0755 client/keyhub-collect.sh /usr/local/bin/keyhub-collect.sh
+mkdir -p /etc/keyhub/sources.d
+chmod 700 /etc/keyhub /etc/keyhub/sources.d
+```
+
+3. 复制配置，并设置 `KEYHUB_URL`：
+
+```sh
+install -m 0600 client/agent.env.example /etc/keyhub/agent.env
+```
+
+4. 写入客户端令牌。令牌来自管理台。文件权限必须为 `0600`：
+
+```sh
+printf '%s\n' 'THE_TOKEN' > /etc/keyhub/agent.token
+chmod 600 /etc/keyhub/agent.token
+```
+
+5. 检查配置：
+
+```sh
+/usr/local/bin/keyhub-collect.sh check
+```
+
+`check` 只做本地检查和 `CHECK` 请求。它不领取任务。
+
+### 14.3 来源脚本
+
+来源脚本放在 `$SOURCES_DIR`。默认目录是 `/etc/keyhub/sources.d`。文件名是 `<source_key>.sh`。`source_key` 必须匹配 `[A-Za-z0-9._-]{1,64}`。
+
+环境变量来源放在 `ENV_SOURCES` 中。客户端用 `printenv` 读取变量。变量为空时上报 `not_found`。
+
+脚本必须满足以下条件：
+
+- 脚本属于运行客户端的用户。
+- 脚本权限为 `0700`。组和其他用户不能有权限。
+- 所有者必须有执行权限。
+- 第一行输出 Key。脚本去掉行尾空白。行首空格属于 Key。
+- 第二个非空行输出模型，用逗号分隔。这一行可以省略。
+- 标准输出上限为 4 KiB。
+- 标准错误只写日志。日志不能包含 Key。
+
+退出码：
+
+| 退出码 | 含义 | 上报结果 |
+| --- | --- | --- |
+| `0` | 成功 | 读取标准输出 |
+| `1` | 命令失败 | `command_failed` |
+| `2` | 输出格式错误 | `bad_format` |
+| `124` | 超时 | `timeout` |
+| `126` | 无权限 | `permission_denied` |
+| `127` | 找不到命令 | `not_found` |
+
+来源脚本的完整说明见 [client/README.md](../client/README.md)。
+
+### 14.4 定时运行
+
+cron 的最小粒度是 1 分钟。要每 30 秒运行一次，使用两条：
+
+```cron
+* * * * * /usr/local/bin/keyhub-collect.sh run >/dev/null 2>&1
+* * * * * sleep 30; /usr/local/bin/keyhub-collect.sh run >/dev/null 2>&1
+```
+
+systemd timer 示例：
+
+```ini
+# /etc/systemd/system/keyhub-collect.service
+[Unit]
+Description=KeyHub collect agent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/keyhub-collect.sh run
+EnvironmentFile=-/etc/keyhub/agent.env
+RuntimeDirectory=keyhub-agent
+```
+
+```ini
+# /etc/systemd/system/keyhub-collect.timer
+[Unit]
+Description=Run KeyHub collect agent every 30 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+```
+
+启用 timer：
+
+```sh
+systemctl daemon-reload
+systemctl enable --now keyhub-collect.timer
+```
+
+使用 `RuntimeDirectory=keyhub-agent` 时，把 `LOCK_DIR` 设为 `/run/keyhub-agent/lock`。
+
+launchd 使用 `StartInterval`：
+
+```xml
+<key>StartInterval</key>
+<integer>30</integer>
+```
+
+### 14.5 反向代理
+
+长轮询的请求最长持续 35 秒。反向代理的读超时必须大于 35 秒。建议至少 40 秒。
+
+nginx 示例：
+
+```nginx
+proxy_read_timeout 40s;
+proxy_send_timeout 40s;
+```
+
+代理超时小于客户端超时时，客户端会收到网络错误。客户端退出码为 5。
+
+### 14.6 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功、`IDLE` 或 `check` 成功。 |
+| `2` | 配置错误、参数错误或服务端 404。 |
+| `3` | 认证失败，或客户端被禁用、吊销。 |
+| `4` | 结果已上报，但至少一个来源失败。 |
+| `5` | 网络、服务端或协议错误。结果未确认。 |
+| `6` | 另一个实例持有锁，或服务端返回 `already_polling`。 |
+
+### 14.7 故障排查
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| HTTP 401，退出码 `3` | 令牌错误或已吊销。 | 在管理台复制当前令牌，更新令牌文件。 |
+| HTTP 403，退出码 `3` | 客户端已禁用。 | 在“采集客户端”中启用客户端。 |
+| HTTP 404，退出码 `2` | 功能未启用，或服务地址错误。 | 在“设置 → 主动采集”中启用功能。检查 `KEYHUB_URL`。 |
+| HTTP 409 `already_polling`，退出码 `6` | 同一客户端已有轮询。 | 检查是否叠加了 cron 或 systemd 任务。只能有一个实例。 |
+| HTTP 429 | 轮询超过每分钟 20 次。 | 降低调度频率。检查是否多个任务同时运行。 |
+| 收到 `IDLE` | 当前没有任务。 | 正常。等待下一次批次或下一次调度。 |
+| 收到 `COLLECT` | 客户端收到任务。 | 客户端执行来源脚本，然后调用 `/send` 上报。 |
+| 锁目录残留 | 上次运行被 `SIGKILL` 或断电。 | 脚本会自动清理死进程的锁。不要手动删除正在使用的锁。 |
+| 来源结果为 `permission_denied` | 脚本所有者或权限错误。 | 把脚本所有者改为运行用户，执行 `chmod 700`。 |
+| 来源结果为 `timeout` | 脚本超过 `SOURCE_TIMEOUT_SECS`。 | 优化脚本，或减小来源范围。 |
+| 来源结果为 `bad_format` | 输出不是“Key + 可选模型”。 | 检查标准输出。删除控制字符和多余行。 |
+| 来源结果为 `multiple_keys` | 输出多于两行非空内容。 | 每个来源只输出一个 Key。 |
+
+查看客户端状态和来源状态：
+
+```sh
+/usr/local/bin/keyhub-collect.sh check
+```

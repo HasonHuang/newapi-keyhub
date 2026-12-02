@@ -11,6 +11,7 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 ## 功能
 
 - 上报接口：接收 API Key、来源、模型。
+- 主动采集：登记客户端，人工创建批次。客户端用长轮询领取任务，执行本地来源脚本并上报结果。结果复用现有上报流程。
 - 同一来源只保留最新 Key。旧 Key 自动作废，并保留历史。
 - 推送规则：来源 + 模型 → NewAPI 渠道 ID。支持通配符 `*`。
 - 每条规则必选写入方式：覆盖（`replace`）或追加（`append`）。
@@ -23,6 +24,10 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 - 列表页刷新按钮：保留搜索、筛选和页码。刷新失败时保留旧数据。
 - 静态页头、深色/浅色主题、响应式布局、键盘可达。
 - 单一可执行文件。前端资源嵌入二进制。数据库为本地 SQLite 文件。
+
+## 主动采集
+
+主动采集是客户端拉取模式。KeyHub 不能连接客户端。管理员先通过管理 API `PUT /api/admin/collect/settings` 启用功能。然后在管理台登记采集客户端，保存一次性令牌，并创建采集批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端执行本地 `sources.d` 脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
 
 ## 快速开始
 
@@ -630,6 +635,7 @@ POST /api/v1/keys
 - [ADR 0009：运行时设置与凭据引导](docs/adr/0009-runtime-settings-and-credentials.md)
 - [ADR 0010：多模型上报与通配符规则](docs/adr/0010-multi-model-and-wildcards.md)
 - [ADR 0011：规则写入方式与渠道授权](docs/adr/0011-rule-key-mode-and-channel-authorization.md)
+- [ADR 0012：客户端拉取式主动采集](docs/adr/0012-client-pull-collection.md)
 
 ## 已知限制
 

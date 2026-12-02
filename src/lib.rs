@@ -11,7 +11,7 @@ pub mod schedule;
 pub mod scheduler;
 pub mod state;
 pub mod store;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod validation;
 

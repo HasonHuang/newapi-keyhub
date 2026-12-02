@@ -20,7 +20,7 @@
 
 ```sh
 mkdir -p /etc/keyhub/sources.d
-chmod 700 /etc/keyhub
+chmod 700 /etc/keyhub /etc/keyhub/sources.d
 ```
 
 3. 复制配置示例。
@@ -131,6 +131,15 @@ source openai: missing (local: env)
 token file: ok
 config: ok
 ```
+
+## 运行方式
+
+每次运行只做一轮。脚本先加锁，再发一次长轮询。`POLL_TIMEOUT_MS` 默认为 `25000`。服务端最多持有请求 25 秒。`HTTP_TIMEOUT_SECS` 默认为 `35`。它必须大于轮询时间。
+
+- `IDLE`：当前没有任务。脚本退出 `0`。
+- `COLLECT`：收到任务。脚本执行来源脚本，然后调用 `/send` 上报结果。
+
+`run` 需要锁。`check` 不需要锁。它不领取任务，也不执行来源。
 
 ## 退出码
 

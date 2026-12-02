@@ -5,6 +5,14 @@ edition = "2024"
 description = "API key collection and NewAPI distribution service"
 license = "MIT"
 
+[features]
+test-support = []
+
+[[test]]
+name = "collect_flow"
+path = "tests/collect_flow.rs"
+required-features = ["test-support"]
+
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
