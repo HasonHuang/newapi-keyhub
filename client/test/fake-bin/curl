@@ -1,0 +1,75 @@
+#!/bin/sh
+# Fake curl for the KeyHub collect client tests.
+set -eu
+
+out_file=
+data_file=
+url=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o)
+            out_file=$2
+            shift 2
+            ;;
+        -w)
+            shift 2
+            ;;
+        --max-time)
+            shift 2
+            ;;
+        -H)
+            shift 2
+            ;;
+        --data-binary)
+            data_file=${2#@}
+            shift 2
+            ;;
+        -sS | -s | -S)
+            shift
+            ;;
+        *)
+            url=$1
+            shift
+            ;;
+    esac
+done
+
+kind=other
+case "$url" in
+    */events) kind=events ;;
+    */send) kind=send ;;
+esac
+
+code=${FAKE_HTTP_CODE:-200}
+case "$kind" in
+    events)
+        if [ -n "${FAKE_POLL_HTTP_CODE:-}" ]; then
+            code=$FAKE_POLL_HTTP_CODE
+        fi
+        if [ -n "$out_file" ]; then
+            printf '%s' "${FAKE_POLL_RESPONSE:-}" > "$out_file"
+        fi
+        if [ -n "${FAKE_CAPTURE_DIR:-}" ] && [ -n "$data_file" ] && [ -f "$data_file" ]; then
+            cp "$data_file" "$FAKE_CAPTURE_DIR/events.body"
+        fi
+        ;;
+    send)
+        if [ -n "${FAKE_SEND_HTTP_CODE:-}" ]; then
+            code=$FAKE_SEND_HTTP_CODE
+        fi
+        if [ -n "$out_file" ]; then
+            printf '%s' "${FAKE_SEND_RESPONSE:-}" > "$out_file"
+        fi
+        if [ -n "${FAKE_CAPTURE_DIR:-}" ] && [ -n "$data_file" ] && [ -f "$data_file" ]; then
+            cp "$data_file" "$FAKE_CAPTURE_DIR/send.body"
+        fi
+        ;;
+    *)
+        if [ -n "$out_file" ]; then
+            : > "$out_file"
+        fi
+        ;;
+esac
+
+printf '%s' "$code"
+exit "${FAKE_CURL_EXIT:-0}"

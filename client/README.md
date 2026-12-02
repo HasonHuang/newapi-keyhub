@@ -1,0 +1,204 @@
+# KeyHub 采集客户端
+
+`keyhub-collect.sh` 从 KeyHub 服务端领取采集任务。它在本机运行来源脚本，然后上报结果。脚本只使用 POSIX `sh`。它不需要 SQLite、`jq` 或 Node.js。
+
+每次 cron 运行只做一轮：长轮询、执行来源、上报结果。它不留常驻进程。
+
+## 文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `keyhub-collect.sh` | 客户端主脚本 |
+| `agent.env.example` | 配置示例 |
+| `sources.d.example/env.sh` | 来源脚本示例 |
+| `test/run.sh` | 本地测试 |
+
+## 安装
+
+1. 复制 `keyhub-collect.sh` 到 `/usr/local/bin/`。
+2. 创建配置目录和来源目录。
+
+```sh
+mkdir -p /etc/keyhub/sources.d
+chmod 700 /etc/keyhub
+```
+
+3. 复制配置示例。
+
+```sh
+cp client/agent.env.example /etc/keyhub/agent.env
+chmod 600 /etc/keyhub/agent.env
+```
+
+4. 写入客户端令牌。令牌来自管理台。文件的权限必须为 `0600`。
+
+```sh
+printf '%s\n' 'THE_TOKEN' > /etc/keyhub/agent.token
+chmod 600 /etc/keyhub/agent.token
+```
+
+5. 检查本地配置。
+
+```sh
+sh /usr/local/bin/keyhub-collect.sh check
+```
+
+## 配置
+
+脚本默认读取 `/etc/keyhub/agent.env`。设置 `KEYHUB_AGENT_ENV` 可以改用其他文件。
+
+必填项：
+
+| 键 | 说明 |
+| --- | --- |
+| `KEYHUB_URL` | 服务地址。以 `http://` 或 `https://` 开头。 |
+| `KEYHUB_TOKEN_FILE` | 令牌文件路径。权限必须为 `0600` 或更严格。 |
+
+可选项：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `POLL_TIMEOUT_MS` | `25000` | 长轮询等待时间，单位毫秒。 |
+| `HTTP_TIMEOUT_SECS` | `35` | curl 总超时，单位秒。 |
+| `SOURCE_TIMEOUT_SECS` | `5` | 单个来源的超时上限，单位秒。 |
+| `MAX_SOURCES_PER_JOB` | `8` | 每次上报的来源上限。服务端最多接受 8 个。 |
+| `LOCK_DIR` | 运行时目录下的锁目录 | 防止两个实例同时运行。 |
+| `SOURCES_DIR` | `/etc/keyhub/sources.d` | 来源脚本目录。 |
+| `ENV_SOURCES` | `ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY` | 从环境变量读取的来源 key。 |
+| `RUN_BUDGET_SECS` | `120` | 单次运行预算，单位秒。用于清理残留锁。 |
+
+配置是 shell 语法。脚本用 `.` 读取它。请只让受信用户写入该文件。
+
+## 来源
+
+来源有两类。脚本优先。
+
+### 脚本来源
+
+把可执行文件放在 `$SOURCES_DIR/<key>.sh`。`<key>` 必须匹配 `[A-Za-z0-9._-]{1,64}`。
+
+脚本的约定：
+
+- 退出码 `0` 表示成功。
+- 第一行输出 Key。脚本会去掉行尾空白。行首空格属于 Key。
+- 第二个非空行输出模型，用逗号分隔。这一行可以省略。
+- 退出码 `1` 表示命令失败。
+- 退出码 `2` 表示输出格式错误。
+- 退出码 `126`、`127` 分别表示无权限、找不到命令。
+
+脚本的标准错误写入临时日志。脚本不把 Key 写到标准错误。
+
+示例：
+
+```sh
+#!/bin/sh
+set -eu
+printf '%s\n' "$MY_API_KEY"
+printf '%s\n' "model-a,model-b"
+```
+
+### 环境变量来源
+
+把变量名加入 `ENV_SOURCES`。客户端用 `printenv` 读取它。变量为空时上报 `not_found`。
+
+环境变量来源适合 systemd 或 launchd 注入密钥的场景。
+
+## 命令
+
+```sh
+keyhub-collect.sh          # 同 run
+keyhub-collect.sh run      # 轮询一次。有任务就执行并上报。
+keyhub-collect.sh check    # 发送 CHECK。它执行本地检查，不执行来源。
+```
+
+`check` 输出示例：
+
+```text
+client: cli_ab12 active
+source claude-main: available (local: script)
+source openai: missing (local: env)
+token file: ok
+config: ok
+```
+
+## 退出码
+
+| 码 | 含义 |
+| --- | --- |
+| `0` | 成功、`IDLE` 或 `check` 成功。 |
+| `2` | 配置错误、参数错误或服务端 404。 |
+| `3` | 认证失败，或客户端被禁用、吊销。 |
+| `4` | 结果已上报，但至少一个来源失败。 |
+| `5` | 网络、服务端或协议错误。结果未确认。 |
+| `6` | 另一个实例持有锁，或服务端返回 `already_polling`。 |
+
+## 锁
+
+脚本用 `mkdir "$LOCK_DIR"` 获取锁。锁目录内的 `pid` 文件记录进程号。
+
+- 如果 `pid` 对应的进程存活，脚本退出 `6`。
+- 如果进程已死，脚本删除残留锁并重试一次。
+- 如果没有 `pid` 文件，脚本只在目录足够旧时删除它。
+- 脚本在 `EXIT`、`INT`、`TERM` 时删除自己的锁。
+
+`SIGKILL` 会留下残留锁。下一次运行会自动清理。
+
+## 定时运行
+
+cron 建议每 30 秒运行一次。轮询最多等待 25 秒，所以两次运行可以衔接。
+
+```cron
+* * * * * /usr/local/bin/keyhub-collect.sh run >/dev/null 2>&1
+* * * * * sleep 30; /usr/local/bin/keyhub-collect.sh run >/dev/null 2>&1
+```
+
+systemd timer 示例：
+
+```ini
+# /etc/systemd/system/keyhub-collect.service
+[Unit]
+Description=KeyHub collect agent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/keyhub-collect.sh run
+EnvironmentFile=-/etc/keyhub/agent.env
+```
+
+```ini
+# /etc/systemd/system/keyhub-collect.timer
+[Unit]
+Description=Run KeyHub collect agent every 30 seconds
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=30s
+
+[Install]
+WantedBy=timers.target
+```
+
+代理必须在客户端之前断开。代理读超时应大于 `HTTP_TIMEOUT_SECS`。否则客户端会把代理超时当成网络错误。
+
+## 安全
+
+- 令牌只放在权限为 `0600` 的文件中。
+- 客户端不把令牌写入日志、锁目录或 URL。
+- 客户端用 `Authorization: Bearer` 请求头发送令牌。
+- 结果临时文件的权限为 `0600`。脚本退出时删除它。
+- Key 只出现在发往服务端的正文中。
+- 来源脚本以运行客户端的用户身份执行。请限制该用户的权限。
+
+## 故障排查
+
+| 现象 | 检查 |
+| --- | --- |
+| 退出码 `2` | 配置文件、令牌文件或令牌权限。 |
+| 退出码 `3` | 令牌是否吊销。客户端是否禁用。 |
+| 退出码 `5` | 服务地址、网络、代理和协议版本。 |
+| 退出码 `6` | 是否有另一个实例。锁目录是否残留。 |
+| 来源为 `not_found` | 脚本文件是否存在。环境变量是否为空。 |
+| 来源为 `permission_denied` | 脚本是否有执行权限。 |
+| 来源为 `timeout` | 脚本是否超过 `SOURCE_TIMEOUT_SECS`。 |
+| 来源为 `bad_format` | 输出第一行是否为 Key。输出是否含控制字符。 |
+| 来源为 `multiple_keys` | 输出是否多于两行非空内容。 |
