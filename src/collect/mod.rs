@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod batch;
 pub mod hub;
+pub mod ingest;
 pub mod model;
 pub mod protocol;
 pub mod rate_limit;

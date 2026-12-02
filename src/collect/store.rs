@@ -10,6 +10,7 @@ use crate::collect::source::{
     CollectSourcePatch, default_ingest_source, validate_ingest_source, validate_source_key,
 };
 use crate::store::Db;
+use crate::validation::NormalizedIngest;
 
 /// Input values for one collect batch insert.
 pub(crate) struct NewCollectBatchRow {
@@ -744,6 +745,201 @@ impl Db {
         })
     }
 
+    /// Find one job by its public UID.
+    pub fn collect_job_by_uid(&self, job_uid: &str) -> Result<Option<CollectJob>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_jobs WHERE job_uid = ?1",
+                    params![job_uid],
+                    map_collect_job,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Insert one job item only when the source has no row yet.
+    ///
+    /// An existing row never changes. The function returns the stored row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_collect_job_item_if_absent(
+        &self,
+        job_id: i64,
+        source_key: &str,
+        ingest_source: Option<&str>,
+        status: ItemStatus,
+        models: &[String],
+        error_code: Option<&str>,
+        now_ms: i64,
+    ) -> Result<CollectJobItem> {
+        let models = serde_json::to_string(models)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO collect_job_items
+                    (job_id, source_key, ingest_source, status, models,
+                     error_code, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(job_id, source_key) DO NOTHING",
+                params![
+                    job_id,
+                    source_key,
+                    ingest_source,
+                    status.as_str(),
+                    models,
+                    error_code,
+                    now_ms
+                ],
+            )?;
+            conn.query_row(
+                "SELECT * FROM collect_job_items
+                  WHERE job_id = ?1 AND source_key = ?2",
+                params![job_id, source_key],
+                map_collect_job_item,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Store the models that one client reported for one source.
+    pub fn update_collect_source_reported_models(
+        &self,
+        client_id: i64,
+        source_key: &str,
+        models: &[String],
+        now_ms: i64,
+    ) -> Result<()> {
+        let models = serde_json::to_string(models)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_sources
+                    SET reported_models = ?3, updated_at_ms = ?4
+                  WHERE client_id = ?1 AND source_key = ?2",
+                params![client_id, source_key, models, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Set the final job status and finished time.
+    ///
+    /// The error code stays NULL.
+    pub fn finish_collect_job(
+        &self,
+        job_id: i64,
+        status: JobStatus,
+        now_ms: i64,
+    ) -> Result<CollectJob> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_jobs
+                    SET status = ?2, finished_at_ms = ?3
+                  WHERE id = ?1",
+                params![job_id, status.as_str(), now_ms],
+            )?;
+            conn.query_row(
+                "SELECT * FROM collect_jobs WHERE id = ?1",
+                params![job_id],
+                map_collect_job,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Record the last result of one client.
+    ///
+    /// A success clears the error fields and sets `last_success_ms`.
+    /// A failure stores the error code and clears `last_error`.
+    pub fn set_collect_client_result(
+        &self,
+        client_id: i64,
+        success: bool,
+        error_code: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            if success {
+                conn.execute(
+                    "UPDATE collect_clients
+                        SET last_success_ms = ?2,
+                            last_error_code = NULL,
+                            last_error = NULL
+                      WHERE id = ?1",
+                    params![client_id, now_ms],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE collect_clients
+                        SET last_error_code = ?2, last_error = NULL
+                      WHERE id = ?1",
+                    params![client_id, error_code],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Ingest one key and write the matching job item.
+    ///
+    /// The item uses the server snapshot source and models. An existing item
+    /// for the source returns unchanged and does not ingest again.
+    pub fn ingest_collect_item(
+        &self,
+        job_id: i64,
+        source_key: &str,
+        snapshot: &RequestedSource,
+        key: &str,
+        _reported_models: &[String],
+        now_ms: i64,
+    ) -> Result<CollectJobItem> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(existing) = tx
+                .query_row(
+                    "SELECT * FROM collect_job_items
+                      WHERE job_id = ?1 AND source_key = ?2",
+                    params![job_id, source_key],
+                    map_collect_job_item,
+                )
+                .optional()?
+            {
+                tx.commit()?;
+                return Ok(existing);
+            }
+
+            let input = NormalizedIngest {
+                key: key.to_string(),
+                source: snapshot.ingest_source.clone(),
+                models: snapshot.models.clone(),
+            };
+            let outcome = crate::store::ingest_key_tx(&tx, input, now_ms)?;
+            let models = serde_json::to_string(&snapshot.models)?;
+            tx.execute(
+                "INSERT INTO collect_job_items
+                    (job_id, source_key, ingest_source, status, key_fingerprint,
+                     api_key_id, replaced_api_key_id, models, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'success', ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    job_id,
+                    source_key,
+                    snapshot.ingest_source,
+                    fingerprint(key),
+                    outcome.record.id,
+                    outcome.replaced.as_ref().map(|replaced| replaced.id),
+                    models,
+                    now_ms,
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let row = tx.query_row(
+                "SELECT * FROM collect_job_items WHERE id = ?1",
+                params![id],
+                map_collect_job_item,
+            )?;
+            tx.commit()?;
+            Ok(row)
+        })
+    }
+
     /// Attach one push run to a batch. Status does not change.
     pub fn set_collect_batch_push_run(&self, batch_id: i64, push_run_id: i64) -> Result<()> {
         self.with_conn(|conn| {
@@ -804,6 +1000,17 @@ impl Db {
 /// The format is `job_` plus 16 lowercase hex characters.
 pub(crate) fn new_job_uid() -> String {
     format!("job_{:016x}", rand::random::<u64>())
+}
+
+/// Build a short key fingerprint.
+///
+/// The value is the first 8 hex characters of the SHA-256 token hash.
+/// Never store the full key in a collect table.
+fn fingerprint(key: &str) -> String {
+    crate::credentials::hash_token(key)
+        .chars()
+        .take(8)
+        .collect()
 }
 
 fn map_collect_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatch> {

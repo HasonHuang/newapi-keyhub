@@ -357,107 +357,121 @@ impl Db {
     pub fn ingest_key(&self, input: NormalizedIngest, now_ms: i64) -> Result<IngestOutcome> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let primary_model = input.models.first().cloned().unwrap_or_default();
-        let stored_models = serde_json::to_string(&input.models)?;
+        let outcome = ingest_key_tx(&tx, input, now_ms)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+}
 
-        let existing = tx
-            .query_row(
-                "SELECT * FROM api_keys WHERE source = ?1 AND status = 'active'",
-                params![input.source],
-                map_key,
-            )
-            .optional()?;
+/// Write one ingest inside an open transaction.
+///
+/// The caller commits the transaction.
+pub(crate) fn ingest_key_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: NormalizedIngest,
+    now_ms: i64,
+) -> anyhow::Result<IngestOutcome> {
+    let primary_model = input.models.first().cloned().unwrap_or_default();
+    let stored_models = serde_json::to_string(&input.models)?;
 
-        let (record, replaced, refreshed, model_changed, models_changed) = match existing {
-            Some(old) if old.key == input.key => {
-                let models_changed =
-                    (!same_model_set(&old.models, &input.models)).then(|| old.models.clone());
-                let model_changed = (models_changed.is_some() && old.model != primary_model)
-                    .then(|| old.model.clone());
-                if models_changed.is_some() {
-                    tx.execute(
-                        "UPDATE api_keys
-                            SET model = ?1, models = ?2, reported_at_ms = ?3
-                          WHERE id = ?4",
-                        params![primary_model, stored_models, now_ms, old.id],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE api_keys SET reported_at_ms = ?1 WHERE id = ?2",
-                        params![now_ms, old.id],
-                    )?;
-                }
-                let record = tx.query_row(
-                    "SELECT * FROM api_keys WHERE id = ?1",
-                    params![old.id],
-                    map_key,
-                )?;
-                (record, None, true, model_changed, models_changed)
-            }
-            Some(old) => {
+    let existing = tx
+        .query_row(
+            "SELECT * FROM api_keys WHERE source = ?1 AND status = 'active'",
+            params![input.source],
+            map_key,
+        )
+        .optional()?;
+
+    let (record, replaced, refreshed, model_changed, models_changed) = match existing {
+        Some(old) if old.key == input.key => {
+            let models_changed =
+                (!same_model_set(&old.models, &input.models)).then(|| old.models.clone());
+            let model_changed =
+                (models_changed.is_some() && old.model != primary_model).then(|| old.model.clone());
+            if models_changed.is_some() {
                 tx.execute(
                     "UPDATE api_keys
-                        SET status = 'invalidated', invalidated_at_ms = ?1, replaced_by_id = NULL
-                      WHERE id = ?2",
+                            SET model = ?1, models = ?2, reported_at_ms = ?3
+                          WHERE id = ?4",
+                    params![primary_model, stored_models, now_ms, old.id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE api_keys SET reported_at_ms = ?1 WHERE id = ?2",
                     params![now_ms, old.id],
                 )?;
-                tx.execute(
-                    "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
-                    params![
-                        input.source,
-                        primary_model,
-                        stored_models,
-                        input.key,
-                        now_ms
-                    ],
-                )?;
-                let new_id = tx.last_insert_rowid();
-                tx.execute(
-                    "UPDATE api_keys SET replaced_by_id = ?1 WHERE id = ?2",
-                    params![new_id, old.id],
-                )?;
-                let record = tx.query_row(
-                    "SELECT * FROM api_keys WHERE id = ?1",
-                    params![new_id],
-                    map_key,
-                )?;
-                let old = tx.query_row(
-                    "SELECT * FROM api_keys WHERE id = ?1",
-                    params![old.id],
-                    map_key,
-                )?;
-                (record, Some(old), false, None, None)
             }
-            None => {
-                tx.execute(
-                    "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+            let record = tx.query_row(
+                "SELECT * FROM api_keys WHERE id = ?1",
+                params![old.id],
+                map_key,
+            )?;
+            (record, None, true, model_changed, models_changed)
+        }
+        Some(old) => {
+            tx.execute(
+                "UPDATE api_keys
+                        SET status = 'invalidated', invalidated_at_ms = ?1, replaced_by_id = NULL
+                      WHERE id = ?2",
+                params![now_ms, old.id],
+            )?;
+            tx.execute(
+                "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
                      VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
-                    params![
-                        input.source,
-                        primary_model,
-                        stored_models,
-                        input.key,
-                        now_ms
-                    ],
-                )?;
-                let id = tx.last_insert_rowid();
-                let record =
-                    tx.query_row("SELECT * FROM api_keys WHERE id = ?1", params![id], map_key)?;
-                (record, None, false, None, None)
-            }
-        };
+                params![
+                    input.source,
+                    primary_model,
+                    stored_models,
+                    input.key,
+                    now_ms
+                ],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE api_keys SET replaced_by_id = ?1 WHERE id = ?2",
+                params![new_id, old.id],
+            )?;
+            let record = tx.query_row(
+                "SELECT * FROM api_keys WHERE id = ?1",
+                params![new_id],
+                map_key,
+            )?;
+            let old = tx.query_row(
+                "SELECT * FROM api_keys WHERE id = ?1",
+                params![old.id],
+                map_key,
+            )?;
+            (record, Some(old), false, None, None)
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+                params![
+                    input.source,
+                    primary_model,
+                    stored_models,
+                    input.key,
+                    now_ms
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let record =
+                tx.query_row("SELECT * FROM api_keys WHERE id = ?1", params![id], map_key)?;
+            (record, None, false, None, None)
+        }
+    };
 
-        tx.commit()?;
-        Ok(IngestOutcome {
-            record: KeySummary::from(&record),
-            replaced: replaced.as_ref().map(KeySummary::from),
-            refreshed,
-            model_changed,
-            models_changed,
-        })
-    }
+    Ok(IngestOutcome {
+        record: KeySummary::from(&record),
+        replaced: replaced.as_ref().map(KeySummary::from),
+        refreshed,
+        model_changed,
+        models_changed,
+    })
+}
 
+impl Db {
     pub fn get_key(&self, id: i64) -> Result<Option<ApiKey>> {
         let conn = self.lock();
         Ok(conn

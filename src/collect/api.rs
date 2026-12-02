@@ -12,9 +12,11 @@ use axum::routing::post;
 
 use crate::collect::auth::authenticate;
 use crate::collect::hub::{CollectHub, WaitError};
+use crate::collect::ingest::{ApplyError, apply_result};
 use crate::collect::model::{ClientStatus, CollectClient};
 use crate::collect::protocol::{
-    CheckSource, JobSource, PollMode, PollResponse, parse_poll_request, render_poll_response,
+    CheckSource, JobSource, PollMode, PollResponse, ResultResponse, parse_poll_request,
+    parse_result_request, render_poll_response, render_result_response,
 };
 use crate::collect::runner::{DeliverableJob, take_next_job};
 use crate::collect::settings::CollectSettings;
@@ -29,7 +31,7 @@ const POLL_RATE_WINDOW: Duration = Duration::from_secs(60);
 pub fn agent_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/events", post(events))
-        .route("/send", post(send_stub))
+        .route("/send", post(send))
         .layer(DefaultBodyLimit::max(ROUTER_BODY_LIMIT))
         .route_layer(middleware::from_fn_with_state(state, require_agent))
 }
@@ -223,11 +225,75 @@ where
     Ok(result)
 }
 
-async fn send_stub(body: Result<Bytes, BytesRejection>) -> Response {
-    if body.is_err() {
-        return protocol_error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request");
+async fn send(
+    State(state): State<AppState>,
+    Extension(client): Extension<CollectClient>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Ok(body) = body else {
+        return result_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &ResultResponse::Error {
+                code: "bad_request".into(),
+            },
+        );
+    };
+    if body.len() > ROUTER_BODY_LIMIT {
+        return result_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &ResultResponse::Error {
+                code: "bad_request".into(),
+            },
+        );
     }
-    protocol_error(StatusCode::NOT_IMPLEMENTED, "internal")
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return result_response(
+            StatusCode::BAD_REQUEST,
+            &ResultResponse::Error {
+                code: "bad_request".into(),
+            },
+        );
+    };
+    let request = match parse_result_request(text) {
+        Ok(request) => request,
+        Err(error) => {
+            return result_response(
+                StatusCode::BAD_REQUEST,
+                &ResultResponse::Error {
+                    code: error.code.to_string(),
+                },
+            );
+        }
+    };
+
+    match apply_result(&state, &client, &request, crate::now_ms()) {
+        Ok(_) => result_response(StatusCode::OK, &ResultResponse::Ok),
+        Err(error) => {
+            let Some(apply_error) = error.downcast_ref::<ApplyError>() else {
+                tracing::error!(%error, "agent result failed");
+                return result_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &ResultResponse::Error {
+                        code: "internal".into(),
+                    },
+                );
+            };
+            let status = match apply_error.code {
+                "bad_request" | "unexpected_source" | "job_expired" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            result_response(
+                status,
+                &ResultResponse::Error {
+                    code: apply_error.code.to_string(),
+                },
+            )
+        }
+    }
+}
+
+fn result_response(status: StatusCode, response: &ResultResponse) -> Response {
+    protocol_response(status, render_result_response(response))
 }
 
 fn idle_response() -> Response {
@@ -296,7 +362,7 @@ mod tests {
     use crate::collect::model::{ClientStatus, CollectTrigger, JobStatus};
     use crate::collect::source::CollectSourcePatch;
     use crate::config::Config;
-    use crate::store::Db;
+    use crate::store::{Db, KeyFilter};
 
     const EVENTS: &str = "/api/agent/v1/events";
     const SEND: &str = "/api/agent/v1/send";
@@ -359,6 +425,28 @@ mod tests {
         .unwrap()
         .batch
         .id
+    }
+
+    /// Create and deliver one job. Returns its UID.
+    fn delivered_job_uid(db: &Db, client_id: i64, available: &[&str]) -> String {
+        let batch_id = queue_job(db, client_id);
+        let job = db
+            .collect_batch_jobs(batch_id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let sources: Vec<String> = available.iter().map(|key| key.to_string()).collect();
+        crate::collect::runner::take_next_job(
+            db,
+            client_id,
+            &sources,
+            &CollectSettings::default(),
+            crate::now_ms(),
+        )
+        .unwrap()
+        .expect("the job must be deliverable");
+        job.job_uid
     }
 
     async fn call(
@@ -769,13 +857,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_stub_returns_501() {
+    async fn send_result_ingests_key_and_returns_ok() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_source(&db, client_id, "a");
+        let uid = delivered_job_uid(&db, client_id, &["a"]);
+        let app = crate::api::router(state);
+
+        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM a OK\nKEY\tsk-1\nEND\n");
+        let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nOK\nEND\n");
+        let keys = db
+            .list_keys(&KeyFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, "sk-1");
+    }
+
+    #[tokio::test]
+    async fn send_unexpected_source_returns_400_and_writes_nothing() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_source(&db, client_id, "a");
+        let uid = delivered_job_uid(&db, client_id, &["a"]);
+        let app = crate::api::router(state);
+
+        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM c OK\nKEY\tsk-2\nEND\n");
+        let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nERROR unexpected_source\nEND\n");
+        assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_malformed_body_returns_400() {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
 
-        let (status, _, body) = call(&app, SEND, Some(&token), "PROTOCOL 1\nRESULT j\nEND\n").await;
+        let (status, _, body) = call(&app, SEND, Some(&token), "nope\n").await;
 
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(body, "PROTOCOL 1\nERROR internal\nEND\n");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn send_body_over_128k_returns_413() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+        let body = "x".repeat(140_000);
+
+        let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn send_expired_job_returns_400_and_writes_no_key() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_source(&db, client_id, "a");
+        let uid = delivered_job_uid(&db, client_id, &["a"]);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_jobs SET deadline_at_ms = 0 WHERE job_uid = ?1",
+                rusqlite::params![uid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let app = crate::api::router(state);
+
+        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM a OK\nKEY\tsk-1\nEND\n");
+        let (status, _, body) = call(&app, SEND, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "PROTOCOL 1\nERROR job_expired\nEND\n");
+        assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_requires_authentication() {
+        let (state, _, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, SEND, None, "PROTOCOL 1\nRESULT j\nEND\n").await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
     }
 }
