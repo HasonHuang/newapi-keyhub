@@ -286,9 +286,12 @@ async fn manual_batch_collects_and_pushes() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{pushed}");
+    let puts = app.mock.put_requests();
+    assert!(!puts.is_empty(), "NewAPI did not receive a PUT");
+    let put_body = puts[0].body.to_string();
     assert!(
-        !app.mock.put_requests().is_empty(),
-        "NewAPI did not receive a PUT"
+        put_body.contains("sk-live-1"),
+        "the push body does not contain the collected key: {put_body}"
     );
 
     // 14. The existing ingest API still works.
@@ -360,7 +363,7 @@ async fn result_for_another_client_is_rejected() {
     let (_client_b, token_b) = create_client(&app, "cli_b", "Agent B").await;
     report_sources(&app, &token_a, "claude").await;
     enable_source(&app, client_a, "claude", &["claude-sonnet"]).await;
-    let _batch_id = create_batch(&app, &[client_a]).await;
+    let batch_id = create_batch(&app, &[client_a]).await;
     let poll = poll_collect(&app, &token_a, "claude").await;
     let uid = job_uid(&poll);
 
@@ -369,7 +372,14 @@ async fn result_for_another_client_is_rejected() {
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
-    assert!(active_keys(&app).is_empty(), "a key must not be written");
+    let jobs = app.state.db.collect_batch_jobs(batch_id).expect("jobs");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, JobStatus::Delivered);
+    let keys = active_keys(&app);
+    assert!(
+        !keys.iter().any(|key| key.source == "cli_a/claude"),
+        "a key must not be written for the victim source"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

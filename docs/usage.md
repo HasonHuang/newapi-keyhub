@@ -945,7 +945,7 @@ systemctl enable --now keyhub-collect.timer
 
 使用 `RuntimeDirectory=keyhub-agent` 时，把 `LOCK_DIR` 设为 `/run/keyhub-agent/lock`。
 
-launchd 使用 `StartInterval`：
+launchd 的 `StartInterval` 片段如下。请把它放入 `~/Library/LaunchAgents/` 的 plist 文件：
 
 ```xml
 <key>StartInterval</key>
@@ -980,9 +980,9 @@ proxy_send_timeout 40s;
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| HTTP 401，退出码 `3` | 令牌错误或已吊销。 | 在管理台复制当前令牌，更新令牌文件。 |
+| HTTP 401，退出码 `3` | 令牌错误或已吊销。 | 在管理台轮换令牌，并更新令牌文件。 |
 | HTTP 403，退出码 `3` | 客户端已禁用。 | 在“采集客户端”中启用客户端。 |
-| HTTP 404，退出码 `2` | 功能未启用，或服务地址错误。 | 在“设置 → 主动采集”中启用功能。检查 `KEYHUB_URL`。 |
+| HTTP 404，退出码 `2` | 功能未启用，或服务地址错误。 | 执行本节末尾的启用命令。检查 `KEYHUB_URL`。 |
 | HTTP 409 `already_polling`，退出码 `6` | 同一客户端已有轮询。 | 检查是否叠加了 cron 或 systemd 任务。只能有一个实例。 |
 | HTTP 429 | 轮询超过每分钟 20 次。 | 降低调度频率。检查是否多个任务同时运行。 |
 | 收到 `IDLE` | 当前没有任务。 | 正常。等待下一次批次或下一次调度。 |
@@ -992,6 +992,25 @@ proxy_send_timeout 40s;
 | 来源结果为 `timeout` | 脚本超过 `SOURCE_TIMEOUT_SECS`。 | 优化脚本，或减小来源范围。 |
 | 来源结果为 `bad_format` | 输出不是“Key + 可选模型”。 | 检查标准输出。删除控制字符和多余行。 |
 | 来源结果为 `multiple_keys` | 输出多于两行非空内容。 | 每个来源只输出一个 Key。 |
+
+主动采集未启用时，agent 接口返回 404。当前版本的管理台没有启用开关。请用完整设置对象调用管理 API。`PUT` 必须带全部字段：
+
+```sh
+curl -X PUT http://localhost:8080/api/admin/collect/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "enabled": true,
+    "poll_timeout_ms": 25000,
+    "source_timeout_ms": 5000,
+    "budget_ms": 60000,
+    "max_sources_per_job": 8,
+    "job_deadline_secs": 180,
+    "offline_after_secs": 180,
+    "redeliver_after_secs": 120,
+    "result_grace_secs": 60
+  }'
+```
 
 查看客户端状态和来源状态：
 

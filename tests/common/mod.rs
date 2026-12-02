@@ -94,7 +94,12 @@ pub async fn call(
         .await
         .expect("body")
         .to_bytes();
-    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let value = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        panic!(
+            "response is not JSON: {error}; status={status}; body={}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
     (status, value)
 }
 

@@ -27,7 +27,7 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 
 ## 主动采集
 
-主动采集是客户端拉取模式。KeyHub 不能连接客户端。管理员先通过管理 API `PUT /api/admin/collect/settings` 启用功能。然后在管理台登记采集客户端，保存一次性令牌，并创建采集批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端执行本地 `sources.d` 脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
+主动采集是客户端拉取模式。KeyHub 不能连接客户端。当前版本的管理台没有主动采集开关。管理员先通过管理 API `PUT /api/admin/collect/settings` 启用功能。然后在管理台登记采集客户端，保存一次性令牌，并创建采集批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端执行本地 `sources.d` 脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
 
 ## 快速开始
 
