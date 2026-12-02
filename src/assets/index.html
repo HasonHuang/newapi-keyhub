@@ -100,6 +100,8 @@
         <a class="nav-link" href="#/channels" data-view="channels"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>渠道授权</span><span class="nav-badge" id="channel-auth-badge" hidden>0</span></a>
         <a class="nav-link" href="#/schedules" data-view="schedules"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><span>调度</span></a>
         <a class="nav-link" href="#/runs" data-view="runs"><svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg><span>推送记录</span></a>
+        <a class="nav-link" href="#/collect-clients" data-view="collect-clients"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>采集客户端</span></a>
+        <a class="nav-link" href="#/collect-batches" data-view="collect-batches"><svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg><span>采集批次</span></a>
         <a class="nav-link" href="#/settings" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>设置</span></a>
       </nav>
       <div class="sidebar-foot">
@@ -391,6 +393,13 @@
         </section>
       </section>
 
+      <section id="view-collect-clients" class="view" data-view-panel="collect-clients" hidden aria-labelledby="page-title">
+        <div id="collect-clients-root"></div>
+      </section>
+      <section id="view-collect-batches" class="view" data-view-panel="collect-batches" hidden aria-labelledby="page-title">
+        <div id="collect-batches-root"></div>
+      </section>
+
       <section id="view-settings" class="view" data-view-panel="settings" hidden aria-labelledby="page-title">
         <div class="settings-grid">
           <section class="panel panel-wide" aria-labelledby="settings-newapi-title">
@@ -527,5 +536,6 @@
   <div id="toasts" class="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/app.js" defer></script>
+  <script src="/static/collect.js" defer></script>
 </body>
 </html>

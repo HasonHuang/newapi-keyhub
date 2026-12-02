@@ -1,0 +1,113 @@
+use axum::body::Body;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+use newapi_keyhub::api::router;
+use newapi_keyhub::assets;
+use newapi_keyhub::config::Config;
+use newapi_keyhub::state::AppState;
+use newapi_keyhub::store::Db;
+
+fn test_app() -> axum::Router {
+    let db = Db::in_memory().expect("in-memory db");
+    let config = Config {
+        bind_addr: "127.0.0.1:0".into(),
+        database_path: ":memory:".into(),
+        push_schedules: vec!["00:00:00".into()],
+        newapi_timeout_secs: 5,
+        push_max_attempts: 2,
+        push_retry_delay_ms: 1,
+    };
+    let state = AppState::new(config, db).expect("app state");
+    router(state)
+}
+
+#[test]
+fn index_has_collect_nav_and_script() {
+    assert!(assets::INDEX_HTML.contains("data-view=\"collect-clients\""));
+    assert!(assets::INDEX_HTML.contains("data-view=\"collect-batches\""));
+    assert!(assets::INDEX_HTML.contains("/static/collect.js"));
+}
+
+#[test]
+fn collect_js_has_mount_functions() {
+    assert!(assets::COLLECT_JS.contains("mountClients"));
+    assert!(assets::COLLECT_JS.contains("mountBatches"));
+    assert!(assets::COLLECT_JS.contains("mountBatchDetail"));
+}
+
+#[test]
+fn collect_js_assigns_all_mount_functions() {
+    assert!(
+        assets::COLLECT_JS
+            .contains("window.CollectUI = { mountClients, mountBatches, mountBatchDetail };")
+    );
+}
+
+#[test]
+fn collect_js_has_no_inner_html_assignment() {
+    assert!(!assets::COLLECT_JS.contains(".innerHTML ="));
+    assert!(!assets::COLLECT_JS.contains(".innerHTML="));
+}
+
+#[test]
+fn app_js_route_regex_accepts_collect_views() {
+    assert!(assets::APP_JS.contains(r"/^#\/([a-z0-9-]+)(?:\/(\d+))?/"));
+    assert!(assets::APP_JS.contains("'collect-clients': {"));
+    assert!(assets::APP_JS.contains("'collect-batches': {"));
+    assert!(assets::APP_JS.contains("CollectUI.mountClients"));
+    assert!(assets::APP_JS.contains("CollectUI.mountBatches"));
+    assert!(assets::APP_JS.contains("CollectUI.mountBatchDetail"));
+}
+
+#[test]
+fn index_loads_app_js_before_collect_js_with_defer() {
+    let app_tag = "<script src=\"/static/app.js\" defer></script>";
+    let collect_tag = "<script src=\"/static/collect.js\" defer></script>";
+    let app_pos = assets::INDEX_HTML.find(app_tag).expect("app.js script tag");
+    let collect_pos = assets::INDEX_HTML
+        .find(collect_tag)
+        .expect("collect.js script tag");
+    assert!(app_pos < collect_pos);
+}
+
+#[test]
+fn index_has_collect_view_panels() {
+    assert!(assets::INDEX_HTML.contains("data-view-panel=\"collect-clients\""));
+    assert!(assets::INDEX_HTML.contains("data-view-panel=\"collect-batches\""));
+    assert!(assets::INDEX_HTML.contains("id=\"collect-clients-root\""));
+    assert!(assets::INDEX_HTML.contains("id=\"collect-batches-root\""));
+}
+
+#[tokio::test]
+async fn collect_js_is_served() {
+    let response = test_app()
+        .oneshot(
+            Request::builder()
+                .uri("/static/collect.js")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .expect("content type")
+        .to_str()
+        .expect("content type text");
+    assert!(content_type.starts_with("text/javascript"));
+
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let text = std::str::from_utf8(&body).expect("utf-8 body");
+    assert!(text.contains("mountClients"));
+}

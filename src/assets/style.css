@@ -2623,6 +2623,53 @@ textarea:disabled {
   }
 }
 
+/* ---------- Collect clients ---------- */
+
+.collect-form {
+  display: grid;
+  gap: 14px;
+  padding: 0 20px 20px;
+}
+
+.collect-form .form-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.collect-source-edit-row td {
+  padding: 8px 12px;
+  background: var(--surface-2);
+}
+
+.collect-source-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+}
+
+.collect-source-form .field {
+  flex: 1 1 170px;
+}
+
+.collect-source-form .field-check {
+  flex: 0 0 auto;
+}
+
+.collect-source-form .field-check label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.collect-source-form .field-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 /* ---------- Responsive ---------- */
 
 @media (max-width: 1120px) {

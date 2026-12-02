@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/static/style.css", get(style))
         .route("/static/app.js", get(app_js))
+        .route("/static/collect.js", get(collect_js))
         .route("/static/favicon.svg", get(favicon))
         .route("/favicon.ico", get(favicon))
         .route("/healthz", get(health))
@@ -274,6 +275,10 @@ async fn style() -> Response {
 
 async fn app_js() -> Response {
     asset_response("text/javascript; charset=utf-8", assets::APP_JS)
+}
+
+async fn collect_js() -> Response {
+    asset_response("text/javascript; charset=utf-8", assets::COLLECT_JS)
 }
 
 async fn favicon() -> Response {

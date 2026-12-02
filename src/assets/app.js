@@ -32,6 +32,14 @@ const VIEWS = {
     title: '推送记录',
     subtitle: '查看每次推送与每个渠道的结果。',
   },
+  'collect-clients': {
+    title: '采集客户端',
+    subtitle: '管理主动采集客户端、令牌与来源。',
+  },
+  'collect-batches': {
+    title: '采集批次',
+    subtitle: '发起采集、查看结果并推送到 NewAPI。',
+  },
   settings: {
     title: '设置',
     subtitle: '运行配置、认证状态与接口说明。',
@@ -44,6 +52,7 @@ const state = {
   token: localStorage.getItem(TOKEN_KEY) || '',
   ingestCommand: '',
   view: 'overview',
+  detailId: null,
   stats: null,
   recentRuns: [],
   keys: {
@@ -317,14 +326,16 @@ async function readJson(response) {
 
 function routeFromHash() {
   if ($('#app').hidden) return;
-  const match = location.hash.match(/^#\/([a-z]+)/);
+  const match = location.hash.match(/^#\/([a-z0-9-]+)(?:\/(\d+))?/);
   const view = match && VIEWS[match[1]] ? match[1] : 'overview';
-  if (view === state.view && state.stats) return;
+  const detailId = match && match[2] ? Number(match[2]) : null;
+  if (view === state.view && state.detailId === detailId && state.stats) return;
   state.view = view;
-  switchView(view);
+  state.detailId = detailId;
+  switchView(view, detailId);
 }
 
-async function switchView(view) {
+async function switchView(view, detailId = null) {
   const meta = VIEWS[view];
   $('#page-title').textContent = meta.title;
   $('#page-subtitle').textContent = meta.subtitle;
@@ -344,7 +355,7 @@ async function switchView(view) {
 
   const seq = ++state.viewSeq;
   try {
-    await loadView(view, seq);
+    await loadView(view, seq, detailId);
   } catch (err) {
     if (seq !== state.viewSeq) return;
     if (err instanceof ApiError && err.status === 401) return;
@@ -352,7 +363,7 @@ async function switchView(view) {
   }
 }
 
-async function loadView(view, seq) {
+async function loadView(view, seq, detailId = null) {
   switch (view) {
     case 'overview':
       await loadOverview(seq);
@@ -375,9 +386,42 @@ async function loadView(view, seq) {
     case 'settings':
       await loadSettings(seq);
       break;
+    case 'collect-clients': {
+      const root = $('#collect-clients-root');
+      if (window.CollectUI && typeof window.CollectUI.mountClients === 'function') {
+        window.CollectUI.mountClients(root);
+      } else {
+        showCollectUnavailable(root);
+      }
+      break;
+    }
+    case 'collect-batches': {
+      const root = $('#collect-batches-root');
+      if (detailId) {
+        if (window.CollectUI && typeof window.CollectUI.mountBatchDetail === 'function') {
+          window.CollectUI.mountBatchDetail(root, detailId);
+        } else {
+          showCollectUnavailable(root);
+        }
+      } else if (window.CollectUI && typeof window.CollectUI.mountBatches === 'function') {
+        window.CollectUI.mountBatches(root);
+      } else {
+        showCollectUnavailable(root);
+      }
+      break;
+    }
     default:
       break;
   }
+}
+
+function showCollectUnavailable(root) {
+  if (!root) return;
+  root.replaceChildren();
+  const line = document.createElement('p');
+  line.className = 'table-placeholder';
+  line.textContent = '采集界面未加载。';
+  root.append(line);
 }
 
 function renderTopbarActions(view) {

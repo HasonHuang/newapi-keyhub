@@ -1,0 +1,671 @@
+'use strict';
+
+/* Collect clients UI. Classic script. Defines window.CollectUI. */
+
+const COLLECT_SVG_NS = 'http://www.w3.org/2000/svg';
+const COLLECT_BATCH_PLACEHOLDER = '采集批次页面将在下一步实现。';
+
+let collectClientsMount = 0;
+let collectDetailMount = 0;
+
+/* ---------- Helpers ---------- */
+
+function collectEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function collectIcon(id) {
+  const svg = document.createElementNS(COLLECT_SVG_NS, 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(COLLECT_SVG_NS, 'use');
+  use.setAttribute('href', `#${id}`);
+  svg.append(use);
+  return svg;
+}
+
+function collectButton(label, variant, iconId, handler) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `btn ${variant}`;
+  if (iconId) button.append(collectIcon(iconId));
+  button.append(document.createTextNode(label));
+  if (handler) button.addEventListener('click', handler);
+  return button;
+}
+
+function collectTime(value) {
+  if (value === null || value === undefined) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString();
+}
+
+function collectTextCell(text, className) {
+  return collectEl('td', className, text);
+}
+
+function collectPlaceholderRow(colspan, text, className = 'table-placeholder') {
+  const row = document.createElement('tr');
+  const cell = collectEl('td', className, text);
+  cell.colSpan = colspan;
+  row.append(cell);
+  return row;
+}
+
+function collectStatusLabel(status) {
+  if (status === 'active') return '启用';
+  if (status === 'disabled') return '停用';
+  if (status === 'revoked') return '已吊销';
+  return status === null || status === undefined ? '—' : String(status);
+}
+
+function collectStatusClass(status) {
+  if (status === 'active') return 'badge badge-success';
+  if (status === 'disabled') return 'badge badge-warning';
+  if (status === 'revoked') return 'badge badge-danger';
+  return 'badge badge-neutral';
+}
+
+function collectStatusBadge(status) {
+  return collectEl('span', collectStatusClass(status), collectStatusLabel(status));
+}
+
+function collectBoolBadge(value, trueLabel, falseLabel) {
+  return collectEl(
+    'span',
+    value ? 'badge badge-success' : 'badge badge-neutral',
+    value ? trueLabel : falseLabel,
+  );
+}
+
+function collectJoin(values, separator = ', ') {
+  return Array.isArray(values) && values.length ? values.join(separator) : '—';
+}
+
+function collectConfirm({ title, message, confirmLabel = '确认', danger = false }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    openModal({
+      title,
+      body: '<div class="confirm-copy"><p id="collect-confirm-message"></p><p class="modal-help">此操作立即生效。</p></div>',
+      actions: [
+        { label: '取消', variant: 'ghost', onClick: () => finish(false) },
+        {
+          label: confirmLabel,
+          variant: danger ? 'danger' : 'primary',
+          onClick: () => finish(true),
+        },
+      ],
+      onClose: () => finish(false),
+    });
+    const target = $('#collect-confirm-message');
+    if (target) target.textContent = message;
+  });
+}
+
+function collectTokenDialog(token, notice) {
+  openModal({
+    title: '客户端令牌',
+    body: '<div class="modal-form"><div class="field"><label for="collect-token-value">客户端令牌（只显示一次）</label><div class="input-group has-actions"><input id="collect-token-value" type="text" readonly autocomplete="off" spellcheck="false"><button type="button" class="btn btn-icon btn-ghost" id="collect-token-copy" aria-label="复制令牌"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg></button></div><p class="field-hint" id="collect-token-notice"></p></div></div>',
+    actions: [{ label: '关闭', variant: 'secondary' }],
+    onClose: () => {
+      const input = $('#collect-token-value');
+      if (input) input.value = '';
+    },
+  });
+
+  const input = $('#collect-token-value');
+  const noticeNode = $('#collect-token-notice');
+  if (input) input.value = token;
+  if (noticeNode) noticeNode.textContent = notice || '';
+
+  const copyButton = $('#collect-token-copy');
+  if (copyButton) {
+    copyButton.addEventListener('click', () => {
+      const value = input ? input.value : '';
+      if (!value) return;
+      const fallback = () => {
+        if (input) {
+          input.focus();
+          input.select();
+        }
+        toast('无法自动复制，请手动复制。', 'warning');
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(value).then(
+          () => toast('令牌已复制。'),
+          fallback,
+        );
+      } else {
+        fallback();
+      }
+    });
+  }
+}
+
+/* ---------- Clients view ---------- */
+
+async function mountClients(root) {
+  if (!root) return;
+  const mountSeq = ++collectClientsMount;
+  collectDetailMount += 1;
+  root.replaceChildren();
+
+  const toolbar = collectEl('div', 'toolbar');
+  const toolbarFields = collectEl('div', 'toolbar-fields');
+  toolbarFields.append(collectEl('p', 'muted', '管理主动采集客户端、令牌与来源。'));
+  const toolbarActions = collectEl('div', 'toolbar-actions');
+  const createButton = collectButton('新增客户端', 'btn-primary', 'i-plus', () => {
+    collectCreateDialog(refresh);
+  });
+  const refreshButton = collectButton('刷新', 'btn-secondary', 'i-refresh', () => {
+    refresh();
+  });
+  refreshButton.setAttribute('aria-label', '刷新列表');
+  refreshButton.setAttribute('aria-busy', 'false');
+  toolbarActions.append(createButton, refreshButton);
+  toolbar.append(toolbarFields, toolbarActions);
+
+  const panel = collectEl('section', 'panel');
+  const panelHead = collectEl('header', 'panel-head');
+  const heading = collectEl('div');
+  const countLabel = collectEl('p', '', '加载中…');
+  heading.append(collectEl('h2', '', '采集客户端'), countLabel);
+  panelHead.append(heading);
+
+  const scroll = collectEl('div', 'table-scroll');
+  const table = collectEl('table', 'data-table');
+  table.append(collectEl('caption', 'sr-only', '采集客户端'));
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['名称', 'slug', '状态', '版本', '最近上报', '轮询间隔', '操作'].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    headRow.append(th);
+  });
+  thead.append(headRow);
+  const tbody = document.createElement('tbody');
+  tbody.append(collectPlaceholderRow(7, '加载中…'));
+  table.append(thead, tbody);
+  scroll.append(table);
+  panel.append(panelHead, scroll);
+
+  root.append(toolbar, panel);
+
+  async function refresh() {
+    if (mountSeq !== collectClientsMount) return;
+    setBusy(refreshButton, true);
+    refreshButton.setAttribute('aria-busy', 'true');
+    tbody.replaceChildren(collectPlaceholderRow(7, '加载中…'));
+    let clients;
+    try {
+      clients = await adminApi('/collect/clients');
+    } catch (err) {
+      if (mountSeq !== collectClientsMount) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      tbody.replaceChildren(collectPlaceholderRow(7, err.message || '加载失败。', 'form-error'));
+      countLabel.textContent = '加载失败。';
+      return;
+    } finally {
+      if (mountSeq === collectClientsMount) {
+        setBusy(refreshButton, false);
+        refreshButton.setAttribute('aria-busy', 'false');
+      }
+    }
+    if (mountSeq !== collectClientsMount) return;
+    if (!Array.isArray(clients) || clients.length === 0) {
+      tbody.replaceChildren(collectPlaceholderRow(7, '暂无采集客户端。'));
+      countLabel.textContent = '共 0 个客户端。';
+      return;
+    }
+    countLabel.textContent = `共 ${clients.length} 个客户端。`;
+    tbody.replaceChildren(
+      ...clients.map((client) => renderClientRow(client, root, refresh)),
+    );
+  }
+
+  await refresh();
+}
+
+function renderClientRow(client, root, refresh) {
+  const row = document.createElement('tr');
+  row.append(
+    collectTextCell(client.name),
+    collectTextCell(client.slug, 'mono'),
+    (() => {
+      const cell = document.createElement('td');
+      cell.append(collectStatusBadge(client.status));
+      return cell;
+    })(),
+    collectTextCell(client.agent_version || '—'),
+    collectTextCell(collectTime(client.last_seen_ms)),
+    collectTextCell(`${client.poll_interval_secs} 秒`),
+  );
+
+  const actions = document.createElement('td');
+  actions.className = 'cell-actions';
+  actions.append(
+    collectButton('详情', 'btn-ghost btn-sm', null, () => {
+      showClientDetail(root, client.id);
+    }),
+    collectButton('轮换令牌', 'btn-ghost btn-sm', null, async () => {
+      const confirmed = await collectConfirm({
+        title: '轮换令牌',
+        message: `确定轮换客户端 “${client.name}” 的令牌吗？旧令牌立即失效。`,
+        confirmLabel: '轮换',
+      });
+      if (!confirmed) return;
+      try {
+        const data = await adminApi(`/collect/clients/${client.id}/rotate-token`, {
+          method: 'POST',
+        });
+        collectTokenDialog(data.token, data.notice);
+        await refresh();
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return;
+        toast(err.message || '轮换失败。', 'error');
+      }
+    }),
+    collectButton('吊销', 'btn-danger-ghost btn-sm', null, async () => {
+      const confirmed = await collectConfirm({
+        title: '吊销客户端',
+        message: `确定吊销客户端 “${client.name}” 吗？吊销后该客户端不能再上报。`,
+        confirmLabel: '吊销',
+        danger: true,
+      });
+      if (!confirmed) return;
+      try {
+        await adminApi(`/collect/clients/${client.id}/revoke`, { method: 'POST' });
+        toast('客户端已吊销。');
+        await refresh();
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return;
+        toast(err.message || '吊销失败。', 'error');
+      }
+    }),
+  );
+  row.append(actions);
+  return row;
+}
+
+function collectCreateDialog(refresh) {
+  let pendingToken = null;
+  openModal({
+    title: '新增采集客户端',
+    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">slug</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：mac-mini"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-client-name">名称</label><input id="collect-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Mac mini"></div></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: '创建',
+        variant: 'primary',
+        onClick: async () => {
+          const slugInput = $('#collect-client-slug');
+          const nameInput = $('#collect-client-name');
+          const errorNode = $('#collect-create-error');
+          const payload = {
+            slug: slugInput ? slugInput.value.trim() : '',
+            name: nameInput ? nameInput.value.trim() : '',
+          };
+          let created;
+          try {
+            created = await adminApi('/collect/clients', { method: 'POST', body: payload });
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) return false;
+            if (errorNode) {
+              errorNode.textContent = err.message || '创建失败。';
+              errorNode.hidden = false;
+            }
+            return false;
+          }
+          pendingToken = { token: created.token, notice: created.notice };
+          toast('客户端已创建。');
+          await refresh();
+          if ($('#modal').open) return true;
+          pendingToken = null;
+          collectTokenDialog(created.token, created.notice);
+          return false;
+        },
+      },
+    ],
+    onClose: () => {
+      if (!pendingToken) return;
+      const data = pendingToken;
+      pendingToken = null;
+      collectTokenDialog(data.token, data.notice);
+    },
+  });
+}
+
+/* ---------- Client detail ---------- */
+
+async function showClientDetail(root, clientId) {
+  if (!root) return;
+  const mountSeq = ++collectDetailMount;
+  collectClientsMount += 1;
+  root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
+
+  let client;
+  let sources;
+  try {
+    const results = await Promise.all([
+      adminApi(`/collect/clients/${clientId}`),
+      adminApi(`/collect/clients/${clientId}/sources`),
+    ]);
+    client = results[0];
+    sources = results[1];
+  } catch (err) {
+    if (mountSeq !== collectDetailMount) return;
+    if (err instanceof ApiError && err.status === 401) return;
+    root.replaceChildren(collectEl('p', 'form-error', err.message || '加载失败。'));
+    return;
+  }
+
+  if (mountSeq !== collectDetailMount) return;
+  renderClientDetail(root, client, Array.isArray(sources) ? sources : []);
+}
+
+function renderClientDetail(root, client, sources) {
+  root.replaceChildren();
+
+  const toolbar = collectEl('div', 'toolbar');
+  const toolbarFields = collectEl('div', 'toolbar-fields');
+  toolbarFields.append(
+    collectButton('返回列表', 'btn-ghost', 'i-chevron-left', () => {
+      mountClients(root);
+    }),
+  );
+  toolbar.append(toolbarFields);
+
+  const infoPanel = collectEl('section', 'panel');
+  const infoHead = collectEl('header', 'panel-head');
+  const infoHeading = collectEl('div');
+  infoHeading.append(collectEl('h2', '', '客户端信息'), collectEl('p', '', '令牌只在创建或轮换时显示一次。'));
+  infoHead.append(infoHeading, collectStatusBadge(client.status));
+  const infoList = document.createElement('dl');
+  infoList.className = 'mini-list';
+  collectDefinition(infoList, '名称', client.name);
+  collectDefinition(infoList, 'slug', client.slug);
+  collectDefinition(infoList, '状态', collectStatusLabel(client.status));
+  collectDefinition(infoList, 'Agent 版本', client.agent_version || '—');
+  collectDefinition(infoList, '最近上报', collectTime(client.last_seen_ms));
+  collectDefinition(infoList, '最近成功', collectTime(client.last_success_ms));
+  collectDefinition(infoList, '错误码', client.last_error_code || '—');
+  infoPanel.append(infoHead, infoList);
+
+  const editPanel = collectEl('section', 'panel');
+  const editHead = collectEl('header', 'panel-head');
+  const editHeading = collectEl('div');
+  editHeading.append(collectEl('h2', '', '编辑客户端'), collectEl('p', '', '保存后立即生效。'));
+  editHead.append(editHeading);
+  editPanel.append(editHead, collectClientEditForm(root, client));
+
+  const sourcesPanel = collectEl('section', 'panel');
+  const sourcesHead = collectEl('header', 'panel-head');
+  const sourcesHeading = collectEl('div');
+  sourcesHeading.append(
+    collectEl('h2', '', '来源'),
+    collectEl('p', '', '启用来源时，models 不能为空。'),
+  );
+  sourcesHead.append(sourcesHeading);
+  sourcesPanel.append(sourcesHead, collectSourcesTable(root, client, sources));
+
+  root.append(toolbar, infoPanel, editPanel, sourcesPanel);
+}
+
+function collectDefinition(list, term, value) {
+  const row = document.createElement('div');
+  row.append(collectEl('dt', '', term), collectEl('dd', '', value));
+  list.append(row);
+}
+
+function collectClientEditForm(root, client) {
+  const form = collectEl('div', 'collect-form');
+
+  const row = collectEl('div', 'form-row');
+  const nameField = collectEl('div', 'field');
+  const nameLabel = collectEl('label', '', '名称');
+  nameLabel.htmlFor = 'collect-client-name';
+  const nameInput = document.createElement('input');
+  nameInput.id = 'collect-client-name';
+  nameInput.name = 'name';
+  nameInput.autocomplete = 'off';
+  nameInput.spellcheck = false;
+  nameInput.value = client.name;
+  nameField.append(nameLabel, nameInput);
+
+  const pollField = collectEl('div', 'field');
+  const pollLabel = collectEl('label', '', '轮询间隔（秒）');
+  pollLabel.htmlFor = 'collect-client-poll';
+  const pollInput = document.createElement('input');
+  pollInput.id = 'collect-client-poll';
+  pollInput.name = 'poll_interval_secs';
+  pollInput.type = 'number';
+  pollInput.min = '5';
+  pollInput.max = '3600';
+  pollInput.step = '1';
+  pollInput.value = String(client.poll_interval_secs);
+  pollField.append(pollLabel, pollInput);
+  pollField.append(collectEl('p', 'field-hint', '范围 5 到 3600 秒。'));
+
+  const statusField = collectEl('div', 'field');
+  const statusLabel = collectEl('label', '', '状态');
+  statusLabel.htmlFor = 'collect-client-status';
+  const statusSelect = document.createElement('select');
+  statusSelect.id = 'collect-client-status';
+  statusSelect.name = 'status';
+  const activeOption = document.createElement('option');
+  activeOption.value = 'active';
+  activeOption.textContent = '启用';
+  const disabledOption = document.createElement('option');
+  disabledOption.value = 'disabled';
+  disabledOption.textContent = '停用';
+  statusSelect.append(activeOption, disabledOption);
+  statusSelect.value = client.status === 'disabled' ? 'disabled' : 'active';
+  statusField.append(statusLabel, statusSelect);
+
+  row.append(nameField, pollField, statusField);
+
+  const errorNode = collectEl('p', 'field-error', '');
+  errorNode.id = 'collect-client-edit-error';
+  errorNode.setAttribute('role', 'alert');
+  errorNode.hidden = true;
+
+  const actions = collectEl('div', 'form-actions');
+  const submitButton = collectButton('保存客户端', 'btn-primary', null, save);
+  actions.append(submitButton);
+
+  form.append(row, errorNode, actions);
+
+  async function save() {
+    const interval = Number.parseInt(pollInput.value, 10);
+    errorNode.hidden = true;
+    setBusy(submitButton, true);
+    try {
+      await adminApi(`/collect/clients/${client.id}`, {
+        method: 'PATCH',
+        body: {
+          name: nameInput.value.trim(),
+          poll_interval_secs: Number.isFinite(interval) ? interval : 0,
+          status: statusSelect.value,
+        },
+      });
+      toast('客户端已保存。');
+      await showClientDetail(root, client.id);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      errorNode.textContent = err.message || '保存失败。';
+      errorNode.hidden = false;
+    } finally {
+      setBusy(submitButton, false);
+    }
+  }
+
+  return form;
+}
+
+function collectSourcesTable(root, client, sources) {
+  const scroll = collectEl('div', 'table-scroll');
+  const table = collectEl('table', 'data-table');
+  table.append(collectEl('caption', 'sr-only', '采集来源'));
+
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  [
+    'source_key',
+    'kind',
+    '可用',
+    '启用',
+    'ingest_source',
+    'models',
+    '上报 models',
+  ].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    headRow.append(th);
+  });
+  thead.append(headRow);
+
+  const tbody = document.createElement('tbody');
+  if (!sources.length) {
+    tbody.append(collectPlaceholderRow(7, '暂无来源。'));
+  } else {
+    sources.forEach((source, index) => {
+      tbody.append(
+        collectSourceRow(source),
+        collectSourceEditRow(root, client, source, index),
+      );
+    });
+  }
+
+  table.append(thead, tbody);
+  scroll.append(table);
+  return scroll;
+}
+
+function collectSourceRow(source) {
+  const row = document.createElement('tr');
+  row.append(
+    collectTextCell(source.source_key, 'mono'),
+    collectTextCell(source.kind || '—'),
+    (() => {
+      const cell = document.createElement('td');
+      cell.append(collectBoolBadge(source.available, '可用', '不可用'));
+      return cell;
+    })(),
+    (() => {
+      const cell = document.createElement('td');
+      cell.append(collectBoolBadge(source.enabled, '启用', '停用'));
+      return cell;
+    })(),
+    collectTextCell(source.ingest_source || '—'),
+    collectTextCell(collectJoin(source.models)),
+    collectTextCell(collectJoin(source.reported_models)),
+  );
+  return row;
+}
+
+function collectSourceEditRow(root, client, source, index) {
+  const row = document.createElement('tr');
+  row.className = 'collect-source-edit-row';
+  const cell = document.createElement('td');
+  cell.colSpan = 7;
+
+  const form = collectEl('div', 'collect-source-form');
+
+  const idBase = `collect-source-${index}`;
+  const enabledField = collectEl('div', 'field field-check');
+  const enabledLabel = document.createElement('label');
+  const enabledInput = document.createElement('input');
+  enabledInput.type = 'checkbox';
+  enabledInput.id = `${idBase}-enabled`;
+  enabledInput.checked = Boolean(source.enabled);
+  enabledLabel.htmlFor = enabledInput.id;
+  enabledLabel.append(enabledInput, document.createTextNode('启用'));
+  enabledField.append(enabledLabel);
+
+  const ingestField = collectEl('div', 'field');
+  const ingestLabel = collectEl('label', '', 'ingest_source');
+  const ingestInput = document.createElement('input');
+  ingestInput.id = `${idBase}-ingest`;
+  ingestLabel.htmlFor = ingestInput.id;
+  ingestInput.autocomplete = 'off';
+  ingestInput.spellcheck = false;
+  ingestInput.value = source.ingest_source || '';
+  ingestField.append(ingestLabel, ingestInput);
+
+  const modelsField = collectEl('div', 'field');
+  const modelsLabel = collectEl('label', '', 'models（逗号分隔）');
+  const modelsInput = document.createElement('input');
+  modelsInput.id = `${idBase}-models`;
+  modelsLabel.htmlFor = modelsInput.id;
+  modelsInput.autocomplete = 'off';
+  modelsInput.spellcheck = false;
+  modelsInput.value = Array.isArray(source.models) ? source.models.join(', ') : '';
+  modelsField.append(modelsLabel, modelsInput);
+
+  const errorNode = collectEl('p', 'field-error', '');
+  errorNode.setAttribute('role', 'alert');
+  errorNode.hidden = true;
+
+  const saveButton = collectButton('保存来源', 'btn-secondary btn-sm', null, save);
+
+  form.append(enabledField, ingestField, modelsField, saveButton, errorNode);
+
+  async function save() {
+    errorNode.hidden = true;
+    setBusy(saveButton, true);
+    const models = modelsInput.value
+      .split(',')
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    try {
+      await adminApi(
+        `/collect/clients/${client.id}/sources/${encodeURIComponent(source.source_key)}`,
+        {
+          method: 'PUT',
+          body: {
+            enabled: enabledInput.checked,
+            ingest_source: ingestInput.value.trim(),
+            models,
+          },
+        },
+      );
+      toast('来源已保存。');
+      await showClientDetail(root, client.id);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      errorNode.textContent = err.message || '保存失败。';
+      errorNode.hidden = false;
+    } finally {
+      setBusy(saveButton, false);
+    }
+  }
+
+  cell.append(form);
+  row.append(cell);
+  return row;
+}
+
+/* ---------- Batch placeholders ---------- */
+
+function mountBatches(root) {
+  if (!root) return;
+  root.replaceChildren(collectEl('p', 'table-placeholder', COLLECT_BATCH_PLACEHOLDER));
+}
+
+function mountBatchDetail(root, id) {
+  if (!root) return;
+  void id;
+  root.replaceChildren(collectEl('p', 'table-placeholder', COLLECT_BATCH_PLACEHOLDER));
+}
+
+window.CollectUI = { mountClients, mountBatches, mountBatchDetail };
