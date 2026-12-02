@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
 use axum::extract::{DefaultBodyLimit, Extension, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
@@ -230,13 +230,24 @@ async fn send(
     Extension(client): Extension<CollectClient>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let Ok(body) = body else {
-        return result_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &ResultResponse::Error {
-                code: "bad_request".into(),
-            },
-        );
+    let body = match body {
+        Ok(body) => body,
+        Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            return result_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &ResultResponse::Error {
+                    code: "bad_request".into(),
+                },
+            );
+        }
+        Err(_) => {
+            return result_response(
+                StatusCode::BAD_REQUEST,
+                &ResultResponse::Error {
+                    code: "bad_request".into(),
+                },
+            );
+        }
     };
     if body.len() > ROUTER_BODY_LIMIT {
         return result_response(

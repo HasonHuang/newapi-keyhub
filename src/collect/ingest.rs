@@ -65,6 +65,13 @@ pub fn apply_result(
             items: db.collect_job_items(job.id)?,
         });
     }
+    if job.status != JobStatus::Delivered {
+        write_rejection(db, client, &job, now_ms, "bad_request")?;
+        return Err(ApplyError {
+            code: "bad_request",
+        }
+        .into());
+    }
 
     let settings = CollectSettings::load(db)?;
     let grace_ms = (settings.result_grace_secs as i64) * 1_000;
@@ -119,20 +126,32 @@ pub fn apply_result(
         let source = snapshot[item.source_key.as_str()];
         match &item.status {
             ResultItemStatus::Ok => match item.key.as_deref() {
-                Some(key)
-                    if validate_ingest(key, &source.ingest_source, source.models.clone())
-                        .is_ok() =>
-                {
-                    db.ingest_collect_item(
-                        job.id,
-                        &item.source_key,
-                        source,
-                        key,
-                        &item.models,
-                        now_ms,
-                    )?;
+                Some(key) => {
+                    match validate_ingest(key, &source.ingest_source, source.models.clone()) {
+                        Ok(normalized) => {
+                            db.ingest_collect_item(
+                                job.id,
+                                &item.source_key,
+                                source,
+                                &normalized.key,
+                                &item.models,
+                                now_ms,
+                            )?;
+                        }
+                        Err(_) => {
+                            db.insert_collect_job_item_if_absent(
+                                job.id,
+                                &item.source_key,
+                                Some(&source.ingest_source),
+                                ItemStatus::Failed,
+                                &[],
+                                Some("bad_format"),
+                                now_ms,
+                            )?;
+                        }
+                    }
                 }
-                _ => {
+                None => {
                     db.insert_collect_job_item_if_absent(
                         job.id,
                         &item.source_key,
@@ -731,6 +750,63 @@ mod tests {
         assert_eq!(stored.last_error_code.as_deref(), Some("timeout"));
         assert_eq!(stored.last_error, None);
         assert_eq!(stored.last_success_ms, None);
+
+        let second_batch = new_batch(&db, vec![client.id], 5_000);
+        let second_job = deliver_job(&db, second_batch.batch.id, client.id, &["a"], 5_001);
+        let success = result_request(&second_job.job_uid, vec![ok_item("a", "sk-2", &[])]);
+        apply_result(&state, &client, &success, 6_000).unwrap();
+
+        let stored = db.collect_client(client.id).unwrap().unwrap();
+        assert_eq!(stored.last_success_ms, Some(6_000));
+        assert_eq!(stored.last_error_code, None);
+        assert_eq!(stored.last_error, None);
+    }
+
+    #[test]
+    fn queued_job_result_is_rejected() {
+        let (state, db, client) = new_state();
+        enable_source(&db, client.id, "a", &["m"]);
+        let batch = new_batch(&db, vec![client.id], 3_000);
+        let job = batch.jobs[0].clone();
+        assert_eq!(job.status, JobStatus::Queued);
+
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        assert_eq!(
+            apply_error_code(apply_result(&state, &client, &request, 4_000)),
+            "bad_request"
+        );
+
+        assert!(active_keys(&db).is_empty());
+        let stored = db.collect_job_by_uid(&job.job_uid).unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Queued);
+        let rejected = db
+            .list_collect_events(10)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.kind == "result_rejected")
+            .expect("a result_rejected event must exist");
+        assert_eq!(rejected.detail, "code=bad_request");
+    }
+
+    #[test]
+    fn padded_key_is_trimmed_before_ingest() {
+        let (state, db, client) = new_state();
+        enable_source(&db, client.id, "a", &["m"]);
+        let batch = new_batch(&db, vec![client.id], 3_000);
+        let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "  sk-1  ", &[])]);
+
+        apply_result(&state, &client, &request, 4_000).unwrap();
+
+        let keys = active_keys(&db);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, "sk-1");
+        let fingerprint = crate::credentials::hash_token("sk-1");
+        let items = db.collect_job_items(job.id).unwrap();
+        assert_eq!(
+            item_for(&items, "a").key_fingerprint.as_deref(),
+            Some(&fingerprint[..8])
+        );
     }
 
     #[test]

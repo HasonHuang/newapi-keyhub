@@ -888,9 +888,10 @@ impl Db {
         source_key: &str,
         snapshot: &RequestedSource,
         key: &str,
-        _reported_models: &[String],
+        reported_models: &[String],
         now_ms: i64,
     ) -> Result<CollectJobItem> {
+        let _ = reported_models;
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(existing) = tx
