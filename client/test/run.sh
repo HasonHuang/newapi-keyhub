@@ -57,6 +57,41 @@ assert_stdout_contains() { # name text
     fi
 }
 
+assert_rc_not() { # name unexpected actual
+    if [ "$2" -ne "$3" ]; then
+        ok "$1"
+    else
+        not_ok "$1" "unexpected exit $2"
+    fi
+}
+
+assert_file_equals() { # name file expected
+    actual=$(cat "$2" 2>/dev/null || true)
+    if [ "$actual" = "$3" ]; then
+        ok "$1"
+    else
+        not_ok "$1" "body mismatch"
+    fi
+}
+
+assert_first_line() { # name file text
+    actual=$(head -n 1 "$2" 2>/dev/null || true)
+    if [ "$actual" = "$3" ]; then
+        ok "$1"
+    else
+        not_ok "$1" "expected first line '$3', got '$actual'"
+    fi
+}
+
+assert_last_line() { # name file text
+    actual=$(tail -n 1 "$2" 2>/dev/null || true)
+    if [ "$actual" = "$3" ]; then
+        ok "$1"
+    else
+        not_ok "$1" "expected last line '$3', got '$actual'"
+    fi
+}
+
 CASE_DIR=
 CAPTURE_DIR=
 SOURCES_DIR=
@@ -76,9 +111,9 @@ FAKE_CURL_EXIT_VALUE=0
 write_config() {
     {
         printf 'KEYHUB_URL=http://127.0.0.1:9\n'
-        printf 'KEYHUB_TOKEN_FILE=%s\n' "$TOKEN_FILE"
-        printf 'LOCK_DIR=%s\n' "$LOCK_DIR"
-        printf 'SOURCES_DIR=%s\n' "$SOURCES_DIR"
+        printf 'KEYHUB_TOKEN_FILE="%s"\n' "$TOKEN_FILE"
+        printf 'LOCK_DIR="%s"\n' "$LOCK_DIR"
+        printf 'SOURCES_DIR="%s"\n' "$SOURCES_DIR"
         printf 'ENV_SOURCES="%s"\n' "$ENV_SOURCES_VALUE"
         printf 'POLL_TIMEOUT_MS=10\n'
         printf 'HTTP_TIMEOUT_SECS=1\n'
@@ -147,7 +182,7 @@ cat > "$SOURCES_DIR/claude.sh" <<'EOF'
 printf 'sk-test-key\n'
 printf 'model-a,model-b\n'
 EOF
-chmod +x "$SOURCES_DIR/claude.sh"
+chmod 700 "$SOURCES_DIR/claude.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 7 job_test 5000 9999999999999
 SOURCE claude 5000
@@ -167,7 +202,7 @@ cat > "$SOURCES_DIR/bad.sh" <<'EOF'
 #!/bin/sh
 exit 1
 EOF
-chmod +x "$SOURCES_DIR/bad.sh"
+chmod 700 "$SOURCES_DIR/bad.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 8 job_bad 5000 9999999999999
 SOURCE bad 5000
@@ -185,7 +220,7 @@ cat > "$SOURCES_DIR/slow.sh" <<'EOF'
 #!/bin/sh
 exec sleep 5
 EOF
-chmod +x "$SOURCES_DIR/slow.sh"
+chmod 700 "$SOURCES_DIR/slow.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 9 job_slow 5000 9999999999999
 SOURCE slow 5000
@@ -247,7 +282,7 @@ cat > "$SOURCES_DIR/claude.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-send-401\n'
 EOF
-chmod +x "$SOURCES_DIR/claude.sh"
+chmod 700 "$SOURCES_DIR/claude.sh"
 FAKE_SEND_HTTP_CODE_VALUE=401
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 11 job_send 5000 9999999999999
@@ -271,7 +306,7 @@ cat > "$SOURCES_DIR/claude.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-check\n'
 EOF
-chmod +x "$SOURCES_DIR/claude.sh"
+chmod 700 "$SOURCES_DIR/claude.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 OK cli_test active
 SOURCE claude available
@@ -309,6 +344,181 @@ chmod 644 "$TOKEN_FILE"
 run_agent
 assert_rc "13 token mode" 2 "$RC"
 assert_file_missing "13 token mode does not call server" "$CAPTURE_DIR/events.body"
+
+# 14. HTTP 409 already_polling -> exit 6.
+start_case
+FAKE_POLL_HTTP_CODE_VALUE=409
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+ERROR already_polling
+END
+'
+run_agent
+assert_rc "14 already_polling 409" 6 "$RC"
+
+# 15. check ignores a live lock and still calls the server.
+start_case
+cat > "$SOURCES_DIR/claude.sh" <<'EOF'
+#!/bin/sh
+printf 'sk-check-lock\n'
+EOF
+chmod 700 "$SOURCES_DIR/claude.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+OK cli_lock active
+SOURCE claude available
+END
+'
+mkdir "$LOCK_DIR"
+sleep 30 &
+live_pid=$!
+printf '%s\n' "$live_pid" > "$LOCK_DIR/pid"
+run_agent check
+assert_rc "15 check with live lock" 0 "$RC"
+assert_rc_not "15 check exit is not 6" 6 "$RC"
+assert_file_contains "15 check still polls" "$CAPTURE_DIR/events.body" "CHECK"
+assert_stdout_contains "15 check prints client" "client: cli_lock active"
+kill "$live_pid" 2>/dev/null || true
+wait "$live_pid" 2>/dev/null || true
+
+# 16. Script mode 755 -> permission_denied, and check reports the error.
+start_case
+cat > "$SOURCES_DIR/wide.sh" <<'EOF'
+#!/bin/sh
+printf 'sk-wide\n'
+EOF
+chmod 755 "$SOURCES_DIR/wide.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+COLLECT 20 job_wide 5000 9999999999999
+SOURCE wide 5000
+END
+'
+run_agent
+assert_rc "16 mode 755" 4 "$RC"
+assert_file_contains "16 mode 755 permission" "$CAPTURE_DIR/send.body" "ITEM wide ERROR permission_denied"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+OK cli_wide active
+SOURCE wide available
+END
+'
+run_agent check
+assert_rc "16 check mode 755" 0 "$RC"
+assert_stdout_contains "16 check permission error" "source wide: available (local: script (permission error))"
+
+# 17. Output larger than 4096 bytes -> too_large.
+start_case
+cat > "$SOURCES_DIR/big.sh" <<'EOF'
+#!/bin/sh
+printf '%5000s\n' '' | tr ' ' 'x'
+EOF
+chmod 700 "$SOURCES_DIR/big.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+COLLECT 21 job_big 5000 9999999999999
+SOURCE big 5000
+END
+'
+run_agent
+assert_rc "17 too_large" 4 "$RC"
+assert_file_contains "17 too_large item" "$CAPTURE_DIR/send.body" "ITEM big ERROR too_large"
+
+# 18. Three non-empty output lines -> multiple_keys.
+start_case
+cat > "$SOURCES_DIR/multi.sh" <<'EOF'
+#!/bin/sh
+printf 'sk-multi\n'
+printf 'model-a\n'
+printf 'sk-second\n'
+EOF
+chmod 700 "$SOURCES_DIR/multi.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+COLLECT 22 job_multi 5000 9999999999999
+SOURCE multi 5000
+END
+'
+run_agent
+assert_rc "18 multiple_keys" 4 "$RC"
+assert_file_contains "18 multiple_keys item" "$CAPTURE_DIR/send.body" "ITEM multi ERROR multiple_keys"
+
+# 19. Script exit 126 -> permission_denied.
+start_case
+cat > "$SOURCES_DIR/e126.sh" <<'EOF'
+#!/bin/sh
+exit 126
+EOF
+chmod 700 "$SOURCES_DIR/e126.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+COLLECT 23 job_126 5000 9999999999999
+SOURCE e126 5000
+END
+'
+run_agent
+assert_rc "19 exit 126" 4 "$RC"
+assert_file_contains "19 exit 126 item" "$CAPTURE_DIR/send.body" "ITEM e126 ERROR permission_denied"
+
+# 20. Script exit 127 -> not_found.
+start_case
+cat > "$SOURCES_DIR/e127.sh" <<'EOF'
+#!/bin/sh
+exit 127
+EOF
+chmod 700 "$SOURCES_DIR/e127.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+COLLECT 24 job_127 5000 9999999999999
+SOURCE e127 5000
+END
+'
+run_agent
+assert_rc "20 exit 127" 4 "$RC"
+assert_file_contains "20 exit 127 item" "$CAPTURE_DIR/send.body" "ITEM e127 ERROR not_found"
+
+# 21. Full result body keeps SOURCE order.
+start_case
+cat > "$SOURCES_DIR/alpha.sh" <<'EOF'
+#!/bin/sh
+printf 'sk-alpha\n'
+EOF
+chmod 700 "$SOURCES_DIR/alpha.sh"
+cat > "$SOURCES_DIR/beta.sh" <<'EOF'
+#!/bin/sh
+printf 'sk-beta\n'
+printf 'model-b\n'
+EOF
+chmod 700 "$SOURCES_DIR/beta.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+COLLECT 30 job_order 5000 9999999999999
+SOURCE beta 5000
+SOURCE alpha 5000
+END
+'
+run_agent
+assert_rc "21 source order" 0 "$RC"
+expected_body=$(printf 'PROTOCOL 1\nRESULT job_order\nITEM beta OK\nKEY\tsk-beta\nMODELS\tmodel-b\nITEM alpha OK\nKEY\tsk-alpha\nEND')
+assert_file_equals "21 full body" "$CAPTURE_DIR/send.body" "$expected_body"
+assert_first_line "21 body first line" "$CAPTURE_DIR/send.body" "PROTOCOL 1"
+assert_last_line "21 body last line" "$CAPTURE_DIR/send.body" "END"
+
+# 22. Invalid models -> bad_format.
+start_case
+cat > "$SOURCES_DIR/badmodels.sh" <<'EOF'
+#!/bin/sh
+printf 'sk-badmodels\n'
+printf 'model-a,,model-b\n'
+EOF
+chmod 700 "$SOURCES_DIR/badmodels.sh"
+cat > "$SOURCES_DIR/manymodels.sh" <<'EOF'
+#!/bin/sh
+printf 'sk-manymodels\n'
+printf 'm0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15,m16,m17,m18,m19,m20,m21,m22,m23,m24,m25,m26,m27,m28,m29,m30,m31,m32\n'
+EOF
+chmod 700 "$SOURCES_DIR/manymodels.sh"
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+COLLECT 31 job_models 5000 9999999999999
+SOURCE badmodels 5000
+SOURCE manymodels 5000
+END
+'
+run_agent
+assert_rc "22 bad models" 4 "$RC"
+assert_file_contains "22 empty model" "$CAPTURE_DIR/send.body" "ITEM badmodels ERROR bad_format"
+assert_file_contains "22 too many models" "$CAPTURE_DIR/send.body" "ITEM manymodels ERROR bad_format"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

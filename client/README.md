@@ -77,6 +77,17 @@ sh /usr/local/bin/keyhub-collect.sh check
 
 把可执行文件放在 `$SOURCES_DIR/<key>.sh`。`<key>` 必须匹配 `[A-Za-z0-9._-]{1,64}`。
 
+脚本必须满足以下条件。否则客户端上报 `permission_denied`。
+
+- 脚本属于运行客户端的用户。
+- 脚本权限为 `0700`。组和其他用户不能有权限。
+- 所有者必须有执行权限。
+
+```sh
+chown agent:agent /etc/keyhub/sources.d/env.sh
+chmod 700 /etc/keyhub/sources.d/env.sh
+```
+
 脚本的约定：
 
 - 退出码 `0` 表示成功。
@@ -198,7 +209,7 @@ WantedBy=timers.target
 | 退出码 `5` | 服务地址、网络、代理和协议版本。 |
 | 退出码 `6` | 是否有另一个实例。锁目录是否残留。 |
 | 来源为 `not_found` | 脚本文件是否存在。环境变量是否为空。 |
-| 来源为 `permission_denied` | 脚本是否有执行权限。 |
+| 来源为 `permission_denied` | 脚本是否属于当前用户。脚本权限是否为 `0700`。所有者是否有执行权限。 |
 | 来源为 `timeout` | 脚本是否超过 `SOURCE_TIMEOUT_SECS`。 |
 | 来源为 `bad_format` | 输出第一行是否为 Key。输出是否含控制字符。 |
 | 来源为 `multiple_keys` | 输出是否多于两行非空内容。 |

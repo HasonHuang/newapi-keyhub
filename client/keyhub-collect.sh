@@ -44,7 +44,85 @@ valid_key() {
     case "$1" in
         '' | *[!A-Za-z0-9._-]*) return 1 ;;
     esac
+    case "$1" in
+        *..*) return 1 ;;
+    esac
     if [ "${#1}" -gt 64 ]; then
+        return 1
+    fi
+    return 0
+}
+
+script_is_runnable() {
+    script_path=$1
+    script_stat=$(stat -c '%a %u' "$script_path" 2>/dev/null || stat -f '%Lp %u' "$script_path" 2>/dev/null || true)
+    if [ -z "$script_stat" ]; then
+        return 1
+    fi
+    set -- $script_stat
+    if [ "$#" -ne 2 ]; then
+        return 1
+    fi
+    script_mode=$1
+    script_uid=$2
+    if [ "$script_uid" != "$(id -u)" ]; then
+        return 1
+    fi
+    case "$script_mode" in
+        '' | *[!0-7]*) return 1 ;;
+    esac
+    case "$script_mode" in
+        *00) ;;
+        *) return 1 ;;
+    esac
+    while :; do
+        case "$script_mode" in
+            0?*) script_mode=${script_mode#0} ;;
+            *) break ;;
+        esac
+    done
+    if [ "$script_mode" -eq 0 ]; then
+        return 1
+    fi
+    script_owner_digit=$(((script_mode / 100) % 10))
+    if [ $((script_owner_digit % 2)) -eq 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+models_valid() {
+    mv_rest=$1
+    case "$mv_rest" in
+        '' | ,* | *, | *,,*) return 1 ;;
+    esac
+
+    mv_count=0
+    while :; do
+        case "$mv_rest" in
+            *,*)
+                mv_item=${mv_rest%%,*}
+                mv_rest=${mv_rest#*,}
+                ;;
+            *)
+                mv_item=$mv_rest
+                mv_rest=
+                ;;
+        esac
+        mv_item=$(printf '%s' "$mv_item" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        if [ -z "$mv_item" ]; then
+            return 1
+        fi
+        if printf '%s' "$mv_item" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+            return 1
+        fi
+        mv_count=$((mv_count + 1))
+        if [ -z "$mv_rest" ]; then
+            break
+        fi
+    done
+
+    if [ "$mv_count" -gt 32 ]; then
         return 1
     fi
     return 0
@@ -162,7 +240,7 @@ acquire_lock() {
         fi
         stale=1
     elif [ -d "$LOCK_DIR" ]; then
-        lock_minutes=$(((RUN_BUDGET_SECS + 60) / 60))
+        lock_minutes=$(((RUN_BUDGET_SECS + 60 + 59) / 60))
         if [ "$lock_minutes" -lt 1 ]; then
             lock_minutes=1
         fi
@@ -229,6 +307,7 @@ classify_http() {
         200) return 0 ;;
         401 | 403) return 3 ;;
         404) return 2 ;;
+        409) return 6 ;;
         426 | 429) return 5 ;;
         5[0-9][0-9]) return 5 ;;
         *) return 5 ;;
@@ -376,7 +455,7 @@ parse_poll_response() { # response_file mode
 run_with_timeout() {
     limit=$1
     shift
-    "$@" &
+    "$@" < /dev/null &
     pid=$!
     (sleep "$limit"; touch "$WATCHDOG_FIRED"; kill "$pid" 2>/dev/null) &
     watchdog=$!
@@ -451,7 +530,7 @@ parse_source_output() { # output_file
         return 0
     fi
     if [ "$out_have_models" -eq 1 ]; then
-        if printf '%s' "$out_models" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+        if ! models_valid "$out_models"; then
             ITEM_ERROR=bad_format
             return 0
         fi
@@ -505,7 +584,7 @@ process_source() { # source_key timeout_ms
     src_out="$WORK_DIR/source.out"
     src_err="$WORK_DIR/source.err"
     if [ -f "$src_script" ]; then
-        if [ ! -x "$src_script" ]; then
+        if ! script_is_runnable "$src_script"; then
             ITEM_ERROR=permission_denied
             return 0
         fi
@@ -678,7 +757,11 @@ collect_and_send() {
 
 source_local_kind() {
     if [ -f "$SOURCES_DIR/$1.sh" ]; then
-        printf 'script'
+        if script_is_runnable "$SOURCES_DIR/$1.sh"; then
+            printf 'script'
+        else
+            printf 'script (permission error)'
+        fi
     elif env_has "$1"; then
         printf 'env'
     else
@@ -740,7 +823,9 @@ trap 'cleanup; exit 5' INT TERM HUP
 load_config
 read_token
 discover_sources
-acquire_lock
+if [ "$MODE" = "run" ]; then
+    acquire_lock
+fi
 build_request
 
 http_post "$WORK_DIR/request.body" "$KEYHUB_URL/api/agent/v1/events" "$WORK_DIR/events.response"
