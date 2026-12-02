@@ -940,6 +940,19 @@ async fn trigger_push(State(state): State<AppState>, body: Bytes) -> ApiResult<P
             "confirm_channels 已移除，请先通过渠道授权接口授权。",
         ));
     }
+    run_manual_push(&state).await
+}
+
+/// Run one manual push and return its response body.
+pub(crate) async fn run_manual_push(state: &AppState) -> ApiResult<PushSummary> {
+    run_manual_push_summary(state).await.map(ok)
+}
+
+/// Run one manual push and return its summary.
+///
+/// The caller must validate the request. This function uses the push lock and
+/// the manual trigger.
+pub(crate) async fn run_manual_push_summary(state: &AppState) -> Result<PushSummary, ApiError> {
     let client = state.newapi_client().map_err(newapi_error)?;
     let guard =
         state.push_lock.clone().try_lock_owned().map_err(|_| {
@@ -959,7 +972,7 @@ async fn trigger_push(State(state): State<AppState>, body: Bytes) -> ApiResult<P
         push::run(&db, &client, &options).await
     });
     match task.await {
-        Ok(Ok(summary)) => Ok(ok(summary)),
+        Ok(Ok(summary)) => Ok(summary),
         Ok(Err(error)) => Err(ApiError::internal(error)),
         Err(error) => Err(ApiError::internal(error)),
     }

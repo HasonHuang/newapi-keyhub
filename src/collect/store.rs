@@ -753,6 +753,47 @@ impl Db {
         })
     }
 
+    /// List one page of batches, newest first.
+    pub fn list_collect_batches_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<CollectBatch>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM collect_batches
+                  ORDER BY created_at_ms DESC, id DESC
+                  LIMIT ?1 OFFSET ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![limit as i64, offset as i64], map_collect_batch)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Count all batches.
+    pub fn count_collect_batches(&self) -> Result<i64> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM collect_batches", [], |row| row.get(0))?)
+        })
+    }
+
+    /// List the distinct client ids of one batch, ascending.
+    pub fn collect_batch_job_client_ids(&self, batch_id: i64) -> Result<Vec<i64>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT client_id FROM collect_jobs
+                  WHERE batch_id = ?1
+                  ORDER BY client_id",
+            )?;
+            let rows = stmt
+                .query_map(params![batch_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
     /// List the jobs of one batch, ordered by client id.
     pub fn collect_batch_jobs(&self, batch_id: i64) -> Result<Vec<CollectJob>> {
         self.with_conn(|conn| {

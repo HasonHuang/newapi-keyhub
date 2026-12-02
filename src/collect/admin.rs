@@ -1,18 +1,28 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
 use axum::Json;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::api::{ApiError, ApiResult, ok};
 use crate::collect::auth::{
     NewCollectClient, create_client as create_client_record, revoke_client as revoke_client_record,
     rotate_token as rotate_token_record,
 };
-use crate::collect::model::{ClientStatus, CollectClient, CollectSource, NewCollectEvent};
+use crate::collect::batch::{BatchCreation, NewBatch, create_batch};
+use crate::collect::model::{
+    BatchStatus, ClientStatus, CollectBatch, CollectClient, CollectJob, CollectJobItem,
+    CollectSource, CollectTrigger, JobStatus, NewCollectEvent,
+};
 use crate::collect::settings::CollectSettings;
 use crate::collect::source::{CollectSourcePatch, validate_client_slug};
+use crate::push::PushSummary;
 use crate::state::AppState;
 
 const TOKEN_NOTICE: &str = "This token is shown once. Save it now.";
@@ -90,6 +100,58 @@ pub struct UpdateSourceRequest {
     pub models: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateBatchRequest {
+    pub label: Option<String>,
+    pub client_ids: Vec<i64>,
+    pub source_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PushBatchRequest {
+    #[serde(default)]
+    pub confirm_partial: bool,
+}
+
+#[derive(Serialize)]
+pub struct SkippedClientView {
+    pub client_id: i64,
+    pub reason: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct BatchCreationView {
+    pub batch: CollectBatch,
+    pub jobs: Vec<CollectJob>,
+    pub skipped: Vec<SkippedClientView>,
+}
+
+#[derive(Serialize)]
+pub struct JobDetailView {
+    pub job: CollectJob,
+    pub items: Vec<CollectJobItem>,
+}
+
+#[derive(Serialize)]
+pub struct BatchDetailView {
+    pub batch: CollectBatch,
+    pub jobs: Vec<JobDetailView>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BatchListQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct EventsQuery {
+    limit: Option<i64>,
+}
+
+const BATCH_CREATE_LIMIT: usize = 10;
+const BATCH_CREATE_WINDOW: Duration = Duration::from_secs(60);
+
 /// Build the collect admin router. The caller merges it inside `/api/admin`
 /// before the admin auth layer.
 pub fn admin_router(_state: AppState) -> Router<AppState> {
@@ -119,6 +181,15 @@ pub fn admin_router(_state: AppState) -> Router<AppState> {
             "/collect/clients/{id}/sources/{source_key}",
             put(update_collect_client_source),
         )
+        .route(
+            "/collect/batches",
+            get(list_collect_batches).post(create_collect_batch),
+        )
+        .route("/collect/batches/{id}", get(get_collect_batch))
+        .route("/collect/batches/{id}/retry", post(retry_collect_batch))
+        .route("/collect/batches/{id}/cancel", post(cancel_collect_batch))
+        .route("/collect/batches/{id}/push", post(push_collect_batch))
+        .route("/collect/events", get(list_collect_events))
 }
 
 async fn get_collect_settings(State(state): State<AppState>) -> ApiResult<CollectSettingsView> {
@@ -333,6 +404,327 @@ async fn update_collect_client_source(
     Ok(ok(sources))
 }
 
+async fn create_collect_batch(
+    State(state): State<AppState>,
+    body: Result<Json<CreateBatchRequest>, JsonRejection>,
+) -> ApiResult<BatchCreationView> {
+    let request = json_body(body)?;
+    if request.client_ids.is_empty() {
+        return Err(ApiError::bad_request("client_ids must not be empty.").with_field("client_ids"));
+    }
+    if request.client_ids.len() > 1000 {
+        return Err(
+            ApiError::bad_request("At most 1000 client ids are allowed.").with_field("client_ids"),
+        );
+    }
+    let label = validate_batch_label(request.label)?;
+    check_batch_rate_limit(&state)?;
+    let settings = CollectSettings::load(&state.db).map_err(ApiError::internal)?;
+    let creation = create_batch(
+        &state.db,
+        &NewBatch {
+            label,
+            client_ids: request.client_ids,
+            source_keys: request.source_keys,
+            trigger: CollectTrigger::Manual,
+            parent_batch_id: None,
+            requested_by: Some("admin".to_string()),
+        },
+        &settings,
+        crate::now_ms(),
+    )
+    .map_err(ApiError::internal)?;
+    notify_jobs(&state, &creation);
+    insert_batch_event(
+        &state,
+        "batch_created_manual",
+        creation.batch.id,
+        format!(
+            "clients={} skipped={}",
+            creation.jobs.len(),
+            creation.skipped.len()
+        ),
+    )?;
+    Ok(ok(batch_creation_view(creation)))
+}
+
+async fn list_collect_batches(
+    State(state): State<AppState>,
+    Query(query): Query<BatchListQuery>,
+) -> ApiResult<serde_json::Value> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let items = state
+        .db
+        .list_collect_batches_page(limit as usize, offset as usize)
+        .map_err(ApiError::internal)?;
+    let total = state
+        .db
+        .count_collect_batches()
+        .map_err(ApiError::internal)?;
+    Ok(ok(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+async fn get_collect_batch(
+    State(state): State<AppState>,
+    Path(batch_id): Path<i64>,
+) -> ApiResult<BatchDetailView> {
+    let batch = load_batch(&state, batch_id)?;
+    let jobs = state
+        .db
+        .collect_batch_jobs(batch_id)
+        .map_err(ApiError::internal)?;
+    let mut details = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let items = state
+            .db
+            .collect_job_items(job.id)
+            .map_err(ApiError::internal)?;
+        details.push(JobDetailView { job, items });
+    }
+    Ok(ok(BatchDetailView {
+        batch,
+        jobs: details,
+    }))
+}
+
+async fn retry_collect_batch(
+    State(state): State<AppState>,
+    Path(batch_id): Path<i64>,
+) -> ApiResult<BatchCreationView> {
+    let parent = load_batch(&state, batch_id)?;
+    let jobs = state
+        .db
+        .collect_batch_jobs(batch_id)
+        .map_err(ApiError::internal)?;
+    let retryable: HashSet<i64> = jobs
+        .iter()
+        .filter(|job| matches!(job.status, JobStatus::Failed | JobStatus::Expired))
+        .map(|job| job.client_id)
+        .collect();
+    if retryable.is_empty() {
+        return Err(ApiError::conflict(
+            "no_retryable_clients",
+            "The batch has no failed or expired clients.",
+        ));
+    }
+    let client_ids: Vec<i64> = state
+        .db
+        .collect_batch_job_client_ids(batch_id)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .filter(|client_id| retryable.contains(client_id))
+        .collect();
+    check_batch_rate_limit(&state)?;
+    let settings = CollectSettings::load(&state.db).map_err(ApiError::internal)?;
+    let creation = create_batch(
+        &state.db,
+        &NewBatch {
+            label: parent.label.clone(),
+            client_ids,
+            source_keys: None,
+            trigger: CollectTrigger::Retry,
+            parent_batch_id: Some(parent.id),
+            requested_by: Some("admin".to_string()),
+        },
+        &settings,
+        crate::now_ms(),
+    )
+    .map_err(ApiError::internal)?;
+    notify_jobs(&state, &creation);
+    insert_batch_event(
+        &state,
+        "batch_retried",
+        creation.batch.id,
+        format!("parent={}", parent.id),
+    )?;
+    Ok(ok(batch_creation_view(creation)))
+}
+
+async fn cancel_collect_batch(
+    State(state): State<AppState>,
+    Path(batch_id): Path<i64>,
+) -> ApiResult<CollectBatch> {
+    load_batch(&state, batch_id)?;
+    state
+        .db
+        .cancel_collect_batch(batch_id, crate::now_ms())
+        .map_err(batch_cancel_error)?;
+    insert_batch_event(&state, "batch_canceled", batch_id, String::new())?;
+    let batch = load_batch(&state, batch_id)?;
+    Ok(ok(batch))
+}
+
+async fn push_collect_batch(
+    State(state): State<AppState>,
+    Path(batch_id): Path<i64>,
+    body: Result<Json<PushBatchRequest>, JsonRejection>,
+) -> ApiResult<PushSummary> {
+    let request = json_body(body)?;
+    push_batch(&state, batch_id, request.confirm_partial).await
+}
+
+/// Push all current active keys for one batch.
+///
+/// The batch status gates the push. A `partial` batch needs
+/// `confirm_partial`. The push itself does not filter keys by batch.
+pub(crate) async fn push_batch(
+    state: &AppState,
+    batch_id: i64,
+    confirm_partial: bool,
+) -> ApiResult<PushSummary> {
+    let batch = load_batch(state, batch_id)?;
+    match batch.status {
+        BatchStatus::Success => {}
+        BatchStatus::Partial => {
+            if !confirm_partial {
+                return Err(ApiError::conflict(
+                    "confirm_partial_required",
+                    "Set confirm_partial=true to push a partial batch.",
+                ));
+            }
+        }
+        BatchStatus::Failed | BatchStatus::Canceled | BatchStatus::Expired => {
+            return Err(ApiError::conflict(
+                "batch_not_pushable",
+                "This batch cannot be pushed.",
+            ));
+        }
+        BatchStatus::Queued | BatchStatus::Running => {
+            return Err(ApiError::conflict(
+                "batch_not_finished",
+                "This batch is not finished.",
+            ));
+        }
+    }
+    let summary = crate::api::run_manual_push_summary(state).await?;
+    state
+        .db
+        .set_collect_batch_push_run(batch.id, summary.run.id)
+        .map_err(ApiError::internal)?;
+    insert_batch_event(
+        state,
+        "batch_pushed",
+        batch.id,
+        format!(
+            "push_run={} status={}",
+            summary.run.id,
+            summary.run.status.as_str()
+        ),
+    )?;
+    Ok(ok(summary))
+}
+
+async fn list_collect_events(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> ApiResult<serde_json::Value> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let events = state
+        .db
+        .list_collect_events(limit as usize)
+        .map_err(ApiError::internal)?;
+    Ok(ok(json!({"items": events})))
+}
+
+fn load_batch(state: &AppState, batch_id: i64) -> Result<CollectBatch, ApiError> {
+    state
+        .db
+        .collect_batch(batch_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Batch not found."))
+}
+
+fn batch_creation_view(creation: BatchCreation) -> BatchCreationView {
+    BatchCreationView {
+        batch: creation.batch,
+        jobs: creation.jobs,
+        skipped: creation
+            .skipped
+            .into_iter()
+            .map(|skipped| SkippedClientView {
+                client_id: skipped.client_id,
+                reason: skipped.reason,
+            })
+            .collect(),
+    }
+}
+
+fn notify_jobs(state: &AppState, creation: &BatchCreation) {
+    for job in &creation.jobs {
+        state.collect_hub.notify(job.client_id);
+    }
+}
+
+fn check_batch_rate_limit(state: &AppState) -> Result<(), ApiError> {
+    if !state
+        .batch_create_limiter
+        .allow(0, BATCH_CREATE_LIMIT, BATCH_CREATE_WINDOW)
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many batch creation requests. Try again later.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_batch_label(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let label = raw.trim();
+    if label.is_empty() {
+        return Ok(None);
+    }
+    if label.chars().count() > 100 || label.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "Label must be 1-100 characters without control characters.",
+        )
+        .with_field("label"));
+    }
+    Ok(Some(label.to_string()))
+}
+
+fn insert_batch_event(
+    state: &AppState,
+    kind: &str,
+    batch_id: i64,
+    detail: String,
+) -> Result<(), ApiError> {
+    state
+        .db
+        .insert_collect_event(&NewCollectEvent {
+            at_ms: crate::now_ms(),
+            actor: "admin".to_string(),
+            kind: kind.to_string(),
+            severity: "info".to_string(),
+            client_id: None,
+            batch_id: Some(batch_id),
+            job_id: None,
+            detail,
+        })
+        .map_err(ApiError::internal)?;
+    Ok(())
+}
+
+fn batch_cancel_error(error: anyhow::Error) -> ApiError {
+    let text = error.to_string();
+    if text.contains("不存在") {
+        ApiError::not_found(text)
+    } else if text.contains("不能取消") {
+        ApiError::conflict("batch_not_cancelable", text)
+    } else {
+        ApiError::internal(text)
+    }
+}
+
 fn validate_client_name(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
@@ -417,6 +809,8 @@ fn source_error(error: anyhow::Error) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use axum::Router;
     use axum::body::Body;
     use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -428,14 +822,22 @@ mod tests {
     use crate::collect::auth::{
         NewCollectClient, authenticate, create_client as create_client_record,
     };
+    use crate::collect::batch::{BatchCreation, NewBatch, create_batch, recompute_batch};
+    use crate::collect::model::{
+        BatchStatus, CollectTrigger, JobStatus, NewCollectEvent, RequestedSource,
+    };
+    use crate::collect::settings::CollectSettings;
+    use crate::collect::source::CollectSourcePatch;
     use crate::config::Config;
     use crate::credentials;
     use crate::state::AppState;
-    use crate::store::Db;
+    use crate::store::{Db, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
 
     const ADMIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const CLIENTS: &str = "/api/admin/collect/clients";
     const SETTINGS: &str = "/api/admin/collect/settings";
+    const BATCHES: &str = "/api/admin/collect/batches";
+    const COLLECT_EVENTS: &str = "/api/admin/collect/events";
 
     fn test_state() -> AppState {
         let db = Db::in_memory().unwrap();
@@ -466,6 +868,74 @@ mod tests {
         )
         .unwrap();
         (client.id, token)
+    }
+
+    fn test_state_collect() -> AppState {
+        let state = test_state();
+        state.db.set_setting("collect_enabled", "true").unwrap();
+        state
+    }
+
+    fn configure_newapi(state: &AppState) {
+        state
+            .db
+            .set_setting(SETTING_NEWAPI_HOST, "http://127.0.0.1:1")
+            .unwrap();
+        state.db.set_setting(SETTING_NEWAPI_TOKEN, "token").unwrap();
+    }
+
+    fn enable_source(db: &Db, client_id: i64, key: &str) {
+        db.upsert_collect_sources(client_id, &[key.into()], 2_000)
+            .unwrap();
+        db.update_collect_source(
+            client_id,
+            key,
+            &CollectSourcePatch {
+                enabled: Some(true),
+                ingest_source: None,
+                models: Some(vec!["m".into()]),
+            },
+            2_000,
+        )
+        .unwrap();
+    }
+
+    fn manual_batch(client_ids: Vec<i64>) -> NewBatch {
+        NewBatch {
+            label: None,
+            client_ids,
+            source_keys: None,
+            trigger: CollectTrigger::Manual,
+            parent_batch_id: None,
+            requested_by: Some("admin".into()),
+        }
+    }
+
+    /// Create one partial batch. The first client succeeds and the second
+    /// client fails. Jobs are ordered by client id.
+    fn partial_batch(db: &Db, first: i64, second: i64) -> BatchCreation {
+        let mut creation = create_batch(
+            db,
+            &manual_batch(vec![first, second]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        db.finish_collect_job(creation.jobs[0].id, JobStatus::Succeeded, 6_000)
+            .unwrap();
+        db.finish_collect_job(creation.jobs[1].id, JobStatus::Failed, 6_000)
+            .unwrap();
+        creation.batch = recompute_batch(db, creation.batch.id, 7_000).unwrap();
+        creation
+    }
+
+    /// Finish all jobs of one batch with success and recompute it.
+    fn mark_batch_success(db: &Db, creation: &BatchCreation) {
+        for job in &creation.jobs {
+            db.finish_collect_job(job.id, JobStatus::Succeeded, 6_000)
+                .unwrap();
+        }
+        recompute_batch(db, creation.batch.id, 7_000).unwrap();
     }
 
     async fn call(
@@ -866,6 +1336,461 @@ mod tests {
             events
                 .iter()
                 .all(|event| event.actor == "admin" && event.severity == "info")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_batch_returns_jobs_and_skipped() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (eligible, _) = seed_client(&db, "cli_a", "A");
+        let (no_sources, _) = seed_client(&db, "cli_b", "B");
+        enable_source(&db, eligible, "a");
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            BATCHES,
+            Some(json!({
+                "label": " incident ",
+                "client_ids": [eligible, no_sources],
+            })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["batch"]["label"], "incident");
+        assert_eq!(body["data"]["batch"]["trigger"], "manual");
+        assert_eq!(body["data"]["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"]["jobs"][0]["client_id"], eligible);
+        let skipped = body["data"]["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["client_id"], no_sources);
+        assert_eq!(skipped[0]["reason"], "no_sources");
+
+        let events = db.list_collect_events(10).unwrap();
+        let created = events
+            .iter()
+            .find(|event| event.kind == "batch_created_manual")
+            .expect("batch_created_manual event must exist");
+        assert_eq!(created.actor, "admin");
+        assert_eq!(
+            created.batch_id,
+            Some(body["data"]["batch"]["id"].as_i64().unwrap())
+        );
+        assert_eq!(created.detail, "clients=1 skipped=1");
+    }
+
+    #[tokio::test]
+    async fn partial_batch_push_requires_confirm_partial() {
+        let state = test_state_collect();
+        configure_newapi(&state);
+        let db = state.db.clone();
+        let (first, _) = seed_client(&db, "cli_a", "A");
+        let (second, _) = seed_client(&db, "cli_b", "B");
+        enable_source(&db, first, "x");
+        enable_source(&db, second, "x");
+        let creation = partial_batch(&db, first, second);
+        assert_eq!(creation.batch.status, BatchStatus::Partial);
+        let app = crate::api::router(state);
+        let path = format!("{BATCHES}/{}/push", creation.batch.id);
+
+        let (status, body, _) = call(&app, Method::POST, &path, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "confirm_partial_required");
+        assert!(
+            db.collect_batch(creation.batch.id)
+                .unwrap()
+                .unwrap()
+                .push_run_id
+                .is_none()
+        );
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &path,
+            Some(json!({"confirm_partial": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["data"]["run"]["id"].is_number());
+        assert!(
+            db.collect_batch(creation.batch.id)
+                .unwrap()
+                .unwrap()
+                .push_run_id
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_creates_child_batch_with_failed_clients() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (first, _) = seed_client(&db, "cli_a", "A");
+        let (second, _) = seed_client(&db, "cli_b", "B");
+        enable_source(&db, first, "x");
+        enable_source(&db, second, "x");
+        let creation = partial_batch(&db, first, second);
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/retry", creation.batch.id),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let child = &body["data"]["batch"];
+        assert_eq!(child["parent_batch_id"], creation.batch.id);
+        assert_eq!(child["trigger"], "retry");
+        assert_eq!(child["label"], Value::Null);
+        let jobs = body["data"]["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["client_id"], second);
+        assert_eq!(jobs[0]["status"], "queued");
+
+        let events = db.list_collect_events(10).unwrap();
+        let retried = events
+            .iter()
+            .find(|event| event.kind == "batch_retried")
+            .expect("batch_retried event must exist");
+        assert_eq!(retried.batch_id, child["id"].as_i64());
+        assert_eq!(retried.detail, format!("parent={}", creation.batch.id));
+    }
+
+    #[tokio::test]
+    async fn cancel_marks_active_jobs_canceled() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client_id]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/cancel", creation.batch.id),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["status"], "canceled");
+        let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Canceled);
+        let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Canceled);
+
+        let events = db.list_collect_events(10).unwrap();
+        assert!(events.iter().any(|event| event.kind == "batch_canceled"));
+    }
+
+    #[tokio::test]
+    async fn batch_creation_is_rate_limited() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let app = crate::api::router(state);
+        let body = json!({"client_ids": [client_id]});
+
+        for attempt in 1..=10 {
+            let (status, response, _) = call(&app, Method::POST, BATCHES, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::OK, "attempt {attempt}: {response}");
+        }
+
+        let (status, body, _) = call(&app, Method::POST, BATCHES, Some(body)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["error"]["code"], "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn list_batches_respects_limit_and_offset() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let first =
+            create_batch(&db, &manual_batch(vec![]), &CollectSettings::default(), 100).unwrap();
+        let second =
+            create_batch(&db, &manual_batch(vec![]), &CollectSettings::default(), 200).unwrap();
+        let third =
+            create_batch(&db, &manual_batch(vec![]), &CollectSettings::default(), 300).unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::GET,
+            &format!("{BATCHES}?limit=1&offset=1"),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["total"], 3);
+        assert_eq!(body["data"]["limit"], 1);
+        assert_eq!(body["data"]["offset"], 1);
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], second.batch.id);
+        assert!(third.batch.id > first.batch.id);
+    }
+
+    #[tokio::test]
+    async fn batch_detail_returns_items_without_full_key() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client_id]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        let job = &creation.jobs[0];
+        let source: RequestedSource = job.requested_sources[0].clone();
+        db.ingest_collect_item(job.id, "x", &source, "sk-secret-key", &[], 9_000)
+            .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, raw) = call(
+            &app,
+            Method::GET,
+            &format!("{BATCHES}/{}", creation.batch.id),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let jobs = body["data"]["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        let items = jobs[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["source_key"], "x");
+        assert!(items[0]["key_fingerprint"].is_string());
+        assert!(
+            !raw.contains("sk-secret-key"),
+            "detail leaked the full key: {raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_without_failed_clients_returns_conflict() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client_id]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/retry", creation.batch.id),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "no_retryable_clients");
+    }
+
+    #[tokio::test]
+    async fn push_on_queued_batch_returns_conflict() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client_id]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/push", creation.batch.id),
+            Some(json!({})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "batch_not_finished");
+    }
+
+    #[tokio::test]
+    async fn push_on_success_batch_stores_push_run_id() {
+        let state = test_state_collect();
+        configure_newapi(&state);
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client_id]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        mark_batch_success(&db, &creation);
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/push", creation.batch.id),
+            Some(json!({})),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let run_id = body["data"]["run"]["id"].as_i64().unwrap();
+        assert_eq!(
+            db.collect_batch(creation.batch.id)
+                .unwrap()
+                .unwrap()
+                .push_run_id,
+            Some(run_id)
+        );
+        let events = db.list_collect_events(10).unwrap();
+        let pushed = events
+            .iter()
+            .find(|event| event.kind == "batch_pushed")
+            .expect("batch_pushed event must exist");
+        assert_eq!(pushed.batch_id, Some(creation.batch.id));
+        assert!(pushed.detail.contains(&format!("push_run={run_id}")));
+    }
+
+    #[tokio::test]
+    async fn cancel_on_terminal_batch_returns_conflict_and_keeps_status() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client_id]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        mark_batch_success(&db, &creation);
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/cancel", creation.batch.id),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "batch_not_cancelable");
+        assert_eq!(
+            db.collect_batch(creation.batch.id).unwrap().unwrap().status,
+            BatchStatus::Success
+        );
+    }
+
+    #[tokio::test]
+    async fn events_endpoint_clamps_limit_to_200() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        for at_ms in 0..205 {
+            db.insert_collect_event(&NewCollectEvent {
+                at_ms,
+                actor: "admin".into(),
+                kind: "test".into(),
+                severity: "info".into(),
+                client_id: None,
+                batch_id: None,
+                job_id: None,
+                detail: String::new(),
+            })
+            .unwrap();
+        }
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::GET,
+            &format!("{COLLECT_EVENTS}?limit=500"),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 200);
+        assert_eq!(items[0]["at_ms"], 204);
+    }
+
+    #[tokio::test]
+    async fn create_batch_notifies_waiting_poll() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, token) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "a");
+        let app = crate::api::router(state.clone());
+
+        let poll_app = app.clone();
+        let poll_token = token.clone();
+        let poll = tokio::spawn(async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/agent/v1/events")
+                .header(AUTHORIZATION, format!("Bearer {poll_token}"))
+                .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from("PROTOCOL 1\nPOLL 5000\nEND\n"))
+                .unwrap();
+            let response = poll_app.clone().oneshot(request).await.unwrap();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let started = Instant::now();
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            BATCHES,
+            Some(json!({"client_ids": [client_id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let poll_body = poll.await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            poll_body.starts_with("PROTOCOL 1\nCOLLECT "),
+            "unexpected poll body: {poll_body}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the poll did not wake early: {elapsed:?}"
         );
     }
 }
