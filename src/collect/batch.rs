@@ -1,0 +1,762 @@
+use std::collections::HashSet;
+
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{TransactionBehavior, params};
+
+use crate::collect::model::{
+    BatchStatus, ClientStatus, CollectBatch, CollectJob, CollectTrigger, JobStatus, RequestedSource,
+};
+use crate::collect::settings::CollectSettings;
+use crate::collect::store::new_job_uid;
+use crate::store::Db;
+
+/// Input values for one manual or scheduled batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBatch {
+    pub label: Option<String>,
+    pub client_ids: Vec<i64>,
+    pub source_keys: Option<Vec<String>>,
+    pub trigger: CollectTrigger,
+    pub parent_batch_id: Option<i64>,
+    pub requested_by: Option<String>,
+}
+
+/// One client that the batch did not turn into a job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedClient {
+    pub client_id: i64,
+    pub reason: &'static str,
+}
+
+/// Result of one batch creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchCreation {
+    pub batch: CollectBatch,
+    pub jobs: Vec<CollectJob>,
+    pub skipped: Vec<SkippedClient>,
+}
+
+/// Create one batch, its jobs, and its audit event in one transaction.
+pub fn create_batch(
+    db: &Db,
+    input: &NewBatch,
+    settings: &CollectSettings,
+    now_ms: i64,
+) -> Result<BatchCreation> {
+    // Remove duplicate client ids. Keep the first position of each id.
+    let mut seen = HashSet::new();
+    let client_ids: Vec<i64> = input
+        .client_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let clients_total = client_ids.len() as i64;
+
+    // Read phase. Decide the job set and the skip reasons.
+    let mut planned: Vec<(i64, Vec<RequestedSource>)> = Vec::new();
+    let mut skipped: Vec<SkippedClient> = Vec::new();
+    for &client_id in &client_ids {
+        let Some(client) = db.collect_client(client_id)? else {
+            skipped.push(SkippedClient {
+                client_id,
+                reason: "not_found",
+            });
+            continue;
+        };
+        match client.status {
+            ClientStatus::Disabled => {
+                skipped.push(SkippedClient {
+                    client_id,
+                    reason: "disabled",
+                });
+                continue;
+            }
+            ClientStatus::Revoked => {
+                skipped.push(SkippedClient {
+                    client_id,
+                    reason: "revoked",
+                });
+                continue;
+            }
+            ClientStatus::Active => {}
+        }
+        if db.active_collect_job(client_id)?.is_some() {
+            skipped.push(SkippedClient {
+                client_id,
+                reason: "busy",
+            });
+            continue;
+        }
+
+        let mut sources: Vec<_> = db
+            .list_collect_sources(client_id)?
+            .into_iter()
+            .filter(|source| source.enabled && source.available && !source.models.is_empty())
+            .collect();
+        if let Some(keys) = &input.source_keys {
+            sources.retain(|source| keys.contains(&source.source_key));
+        }
+        sources.sort_by(|left, right| left.source_key.cmp(&right.source_key));
+        sources.truncate(settings.max_sources_per_job as usize);
+        if sources.is_empty() {
+            skipped.push(SkippedClient {
+                client_id,
+                reason: "no_sources",
+            });
+            continue;
+        }
+        let requested_sources = sources
+            .into_iter()
+            .map(|source| RequestedSource {
+                source_key: source.source_key,
+                ingest_source: source.ingest_source,
+                models: source.models,
+                timeout_ms: settings.source_timeout_ms,
+            })
+            .collect();
+        planned.push((client_id, requested_sources));
+    }
+
+    let clients_skipped = skipped.len() as i64;
+    let batch_id = db.with_conn(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO collect_batches
+                (label, trigger, status, parent_batch_id, requested_by,
+                 clients_total, clients_ok, clients_failed, clients_skipped,
+                 created_at_ms)
+             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, 0, 0, ?6, ?7)",
+            params![
+                input.label,
+                input.trigger.as_str(),
+                input.parent_batch_id,
+                input.requested_by,
+                clients_total,
+                clients_skipped,
+                now_ms,
+            ],
+        )?;
+        let batch_id = tx.last_insert_rowid();
+
+        let deadline_at_ms = now_ms + (settings.job_deadline_secs as i64) * 1_000;
+        for (client_id, requested_sources) in &planned {
+            let requested_sources = serde_json::to_string(requested_sources)?;
+            tx.execute(
+                "INSERT INTO collect_jobs
+                    (job_uid, batch_id, client_id, trigger, status,
+                     requested_sources, attempt, created_at_ms, delivered_at_ms,
+                     deadline_at_ms, finished_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, NULL, ?7, NULL)",
+                params![
+                    new_job_uid(),
+                    batch_id,
+                    client_id,
+                    input.trigger.as_str(),
+                    requested_sources,
+                    now_ms,
+                    deadline_at_ms,
+                ],
+            )?;
+        }
+
+        if planned.is_empty() {
+            tx.execute(
+                "UPDATE collect_batches
+                    SET status = 'failed', note = ?2, finished_at_ms = ?3
+                  WHERE id = ?1",
+                params![batch_id, "no_eligible_clients", now_ms],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO collect_events
+                (at_ms, actor, kind, severity, client_id, batch_id, job_id, detail)
+             VALUES (?1, ?2, 'batch_created', 'info', NULL, ?3, NULL, ?4)",
+            params![
+                now_ms,
+                input
+                    .requested_by
+                    .clone()
+                    .unwrap_or_else(|| "system".to_string()),
+                batch_id,
+                input.label.clone().unwrap_or_default(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(batch_id)
+    })?;
+
+    let batch = db
+        .collect_batch(batch_id)?
+        .ok_or_else(|| anyhow!("批次 {batch_id} 不存在"))?;
+    let jobs = db.collect_batch_jobs(batch_id)?;
+    Ok(BatchCreation {
+        batch,
+        jobs,
+        skipped,
+    })
+}
+
+/// Recompute the status and counts of one batch from its jobs.
+pub fn recompute_batch(db: &Db, batch_id: i64, now_ms: i64) -> Result<CollectBatch> {
+    let Some(batch) = db.collect_batch(batch_id)? else {
+        bail!("批次 {batch_id} 不存在");
+    };
+    let jobs = db.collect_batch_jobs(batch_id)?;
+
+    let clients_ok = jobs
+        .iter()
+        .filter(|job| job.status == JobStatus::Succeeded)
+        .count() as i64;
+    let clients_failed = jobs
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.status,
+                JobStatus::Partial | JobStatus::Failed | JobStatus::Expired | JobStatus::Canceled
+            )
+        })
+        .count() as i64;
+    let has_active = jobs
+        .iter()
+        .any(|job| matches!(job.status, JobStatus::Queued | JobStatus::Delivered));
+
+    let status = if jobs.is_empty() {
+        BatchStatus::Failed
+    } else if has_active {
+        BatchStatus::Running
+    } else if clients_ok == jobs.len() as i64 && batch.clients_skipped == 0 {
+        BatchStatus::Success
+    } else if clients_ok == 0 {
+        BatchStatus::Failed
+    } else {
+        BatchStatus::Partial
+    };
+
+    let note = if jobs.is_empty() {
+        batch
+            .note
+            .clone()
+            .or_else(|| Some("no_eligible_clients".to_string()))
+    } else {
+        batch.note.clone()
+    };
+
+    let started_at_ms = if status == BatchStatus::Running {
+        batch.started_at_ms.or_else(|| {
+            jobs.iter()
+                .filter_map(|job| job.delivered_at_ms)
+                .min()
+                .or(Some(now_ms))
+        })
+    } else {
+        batch.started_at_ms
+    };
+
+    let terminal = matches!(
+        status,
+        BatchStatus::Success
+            | BatchStatus::Partial
+            | BatchStatus::Failed
+            | BatchStatus::Canceled
+            | BatchStatus::Expired
+    );
+    let finished_at_ms = if terminal {
+        batch.finished_at_ms.or(Some(now_ms))
+    } else {
+        batch.finished_at_ms
+    };
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE collect_batches
+                SET status = ?2,
+                    clients_ok = ?3,
+                    clients_failed = ?4,
+                    started_at_ms = ?5,
+                    finished_at_ms = ?6,
+                    note = ?7
+              WHERE id = ?1",
+            params![
+                batch_id,
+                status.as_str(),
+                clients_ok,
+                clients_failed,
+                started_at_ms,
+                finished_at_ms,
+                note,
+            ],
+        )?;
+        Ok(())
+    })?;
+
+    db.collect_batch(batch_id)?
+        .ok_or_else(|| anyhow!("批次 {batch_id} 不存在"))
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+
+    use super::*;
+    use crate::collect::auth::{NewCollectClient, create_client};
+    use crate::collect::model::{
+        ClientStatus, CollectClient, JobStatus, NewCollectEvent, RequestedSource,
+    };
+    use crate::collect::source::CollectSourcePatch;
+    use crate::model::Trigger;
+
+    fn new_client(db: &Db, slug: &str, now_ms: i64) -> CollectClient {
+        create_client(
+            db,
+            &NewCollectClient {
+                slug: slug.into(),
+                name: slug.into(),
+            },
+            now_ms,
+        )
+        .unwrap()
+        .0
+    }
+
+    fn enable_source(db: &Db, client_id: i64, key: &str) {
+        db.upsert_collect_sources(client_id, &[key.into()], 10)
+            .unwrap();
+        db.update_collect_source(
+            client_id,
+            key,
+            &CollectSourcePatch {
+                enabled: Some(true),
+                ingest_source: None,
+                models: Some(vec!["m".into()]),
+            },
+            20,
+        )
+        .unwrap();
+    }
+
+    fn manual_batch(client_ids: Vec<i64>) -> NewBatch {
+        NewBatch {
+            label: None,
+            client_ids,
+            source_keys: None,
+            trigger: CollectTrigger::Manual,
+            parent_batch_id: None,
+            requested_by: None,
+        }
+    }
+
+    fn finish_job(db: &Db, job_id: i64, status: JobStatus, finished_at_ms: i64) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_jobs SET status = ?2, finished_at_ms = ?3 WHERE id = ?1",
+                params![job_id, status.as_str(), finished_at_ms],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn batch_skips_disabled_busy_and_empty_sources() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let (a, _) = create_client(
+            &db,
+            &NewCollectClient {
+                slug: "cli_a".into(),
+                name: "A".into(),
+            },
+            1,
+        )
+        .unwrap();
+        let (b, _) = create_client(
+            &db,
+            &NewCollectClient {
+                slug: "cli_b".into(),
+                name: "B".into(),
+            },
+            1,
+        )
+        .unwrap();
+        db.upsert_collect_sources(a.id, &["x".into()], 10).unwrap();
+        db.update_collect_source(
+            a.id,
+            "x",
+            &CollectSourcePatch {
+                enabled: Some(true),
+                ingest_source: None,
+                models: Some(vec!["m".into()]),
+            },
+            20,
+        )
+        .unwrap();
+        let creation = create_batch(
+            &db,
+            &NewBatch {
+                label: Some("incident".into()),
+                client_ids: vec![a.id, b.id],
+                source_keys: None,
+                trigger: CollectTrigger::Manual,
+                parent_batch_id: None,
+                requested_by: Some("admin".into()),
+            },
+            &settings,
+            100,
+        )
+        .unwrap();
+        assert_eq!(creation.jobs.len(), 1);
+        assert_eq!(creation.skipped.len(), 1);
+        assert_eq!(creation.batch.clients_skipped, 1);
+    }
+
+    #[test]
+    fn batch_with_no_eligible_clients_fails_with_note() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        db.set_collect_client_status(client.id, ClientStatus::Disabled, 5)
+            .unwrap();
+        let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 100).unwrap();
+        assert!(creation.jobs.is_empty());
+        assert_eq!(creation.skipped.len(), 1);
+        assert_eq!(creation.skipped[0].reason, "disabled");
+        assert_eq!(creation.batch.status, BatchStatus::Failed);
+        assert_eq!(creation.batch.note, Some("no_eligible_clients".to_string()));
+        assert_eq!(creation.batch.finished_at_ms, Some(100));
+    }
+
+    #[test]
+    fn batch_truncates_sources_to_limit() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings {
+            max_sources_per_job: 2,
+            ..Default::default()
+        };
+        let client = new_client(&db, "cli_a", 1);
+        for key in ["d", "b", "a", "c"] {
+            enable_source(&db, client.id, key);
+        }
+        let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 100).unwrap();
+        assert_eq!(creation.jobs.len(), 1);
+        let keys: Vec<&str> = creation.jobs[0]
+            .requested_sources
+            .iter()
+            .map(|source| source.source_key.as_str())
+            .collect();
+        assert_eq!(keys, ["a", "b"]);
+        assert_eq!(
+            creation.jobs[0].requested_sources[0].timeout_ms,
+            settings.source_timeout_ms
+        );
+    }
+
+    #[test]
+    fn incident_event_is_persisted_and_listed() {
+        let db = Db::in_memory().unwrap();
+        db.insert_collect_event(&NewCollectEvent {
+            at_ms: 10,
+            actor: "admin".into(),
+            kind: "batch_created".into(),
+            severity: "info".into(),
+            client_id: None,
+            batch_id: None,
+            job_id: None,
+            detail: "first".into(),
+        })
+        .unwrap();
+        db.insert_collect_event(&NewCollectEvent {
+            at_ms: 20,
+            actor: "admin".into(),
+            kind: "batch_created".into(),
+            severity: "info".into(),
+            client_id: None,
+            batch_id: None,
+            job_id: None,
+            detail: "second".into(),
+        })
+        .unwrap();
+        let events = db.list_collect_events(10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].detail, "second");
+        assert_eq!(events[1].detail, "first");
+    }
+
+    #[test]
+    fn create_batch_dedupes_client_ids() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id, client.id, client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(creation.batch.clients_total, 1);
+        assert_eq!(creation.jobs.len(), 1);
+        assert!(creation.skipped.is_empty());
+    }
+
+    #[test]
+    fn batch_inserts_one_created_event() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let mut input = manual_batch(vec![client.id]);
+        input.label = Some("nightly".into());
+        input.requested_by = Some("admin".into());
+        create_batch(&db, &input, &CollectSettings::default(), 100).unwrap();
+        let events = db.list_collect_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "batch_created");
+        assert_eq!(events[0].severity, "info");
+        assert_eq!(events[0].actor, "admin");
+        assert_eq!(events[0].detail, "nightly");
+    }
+
+    #[test]
+    fn create_batch_reports_exact_skip_reasons() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let no_sources = new_client(&db, "cli_none", 1);
+        let disabled = new_client(&db, "cli_disabled", 1);
+        db.set_collect_client_status(disabled.id, ClientStatus::Disabled, 5)
+            .unwrap();
+        let revoked = new_client(&db, "cli_revoked", 1);
+        db.set_collect_client_status(revoked.id, ClientStatus::Revoked, 5)
+            .unwrap();
+        let busy = new_client(&db, "cli_busy", 1);
+        enable_source(&db, busy.id, "x");
+        let first = create_batch(&db, &manual_batch(vec![busy.id]), &settings, 50).unwrap();
+        assert_eq!(first.jobs.len(), 1);
+
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![no_sources.id, disabled.id, revoked.id, busy.id, 999]),
+            &settings,
+            100,
+        )
+        .unwrap();
+        let reasons: Vec<(i64, &str)> = creation
+            .skipped
+            .iter()
+            .map(|skipped| (skipped.client_id, skipped.reason))
+            .collect();
+        assert!(reasons.contains(&(no_sources.id, "no_sources")));
+        assert!(reasons.contains(&(disabled.id, "disabled")));
+        assert!(reasons.contains(&(revoked.id, "revoked")));
+        assert!(reasons.contains(&(busy.id, "busy")));
+        assert!(reasons.contains(&(999, "not_found")));
+        assert!(creation.jobs.is_empty());
+        assert_eq!(creation.batch.clients_total, 5);
+        assert_eq!(creation.batch.clients_skipped, 5);
+        assert_eq!(creation.batch.status, BatchStatus::Failed);
+    }
+
+    #[test]
+    fn create_batch_snapshots_sources_and_deadline() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings {
+            source_timeout_ms: 7_000,
+            ..Default::default()
+        };
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 1_000).unwrap();
+        let job = &creation.jobs[0];
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(job.attempt, 0);
+        assert_eq!(job.deadline_at_ms, 1_000 + 180_000);
+        assert_eq!(
+            job.requested_sources,
+            vec![RequestedSource {
+                source_key: "x".into(),
+                ingest_source: "cli_a/x".into(),
+                models: vec!["m".into()],
+                timeout_ms: 7_000,
+            }]
+        );
+        assert_eq!(creation.batch.status, BatchStatus::Queued);
+        assert_eq!(creation.batch.started_at_ms, None);
+    }
+
+    #[test]
+    fn create_batch_source_filter_intersects_requested_keys() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        for key in ["a", "b", "c"] {
+            enable_source(&db, client.id, key);
+        }
+        let mut input = manual_batch(vec![client.id]);
+        input.source_keys = Some(vec!["c".into(), "a".into()]);
+        let creation = create_batch(&db, &input, &CollectSettings::default(), 100).unwrap();
+        let keys: Vec<&str> = creation.jobs[0]
+            .requested_sources
+            .iter()
+            .map(|source| source.source_key.as_str())
+            .collect();
+        assert_eq!(keys, ["a", "c"]);
+    }
+
+    #[test]
+    fn recompute_all_success_marks_batch_success() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        finish_job(&db, creation.jobs[0].id, JobStatus::Succeeded, 200);
+        let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
+        assert_eq!(batch.status, BatchStatus::Success);
+        assert_eq!(batch.clients_ok, 1);
+        assert_eq!(batch.clients_failed, 0);
+        assert_eq!(batch.finished_at_ms, Some(300));
+
+        let again = recompute_batch(&db, creation.batch.id, 400).unwrap();
+        assert_eq!(again.finished_at_ms, Some(300));
+    }
+
+    #[test]
+    fn recompute_mixed_results_marks_partial() {
+        let db = Db::in_memory().unwrap();
+        let first = new_client(&db, "cli_a", 1);
+        let second = new_client(&db, "cli_b", 1);
+        enable_source(&db, first.id, "x");
+        enable_source(&db, second.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![first.id, second.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(creation.jobs.len(), 2);
+        finish_job(&db, creation.jobs[0].id, JobStatus::Succeeded, 200);
+        finish_job(&db, creation.jobs[1].id, JobStatus::Failed, 200);
+        let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
+        assert_eq!(batch.status, BatchStatus::Partial);
+        assert_eq!(batch.clients_ok, 1);
+        assert_eq!(batch.clients_failed, 1);
+    }
+
+    #[test]
+    fn recompute_skipped_client_with_all_success_marks_partial() {
+        let db = Db::in_memory().unwrap();
+        let eligible = new_client(&db, "cli_ok", 1);
+        enable_source(&db, eligible.id, "x");
+        let skipped = new_client(&db, "cli_none", 1);
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![eligible.id, skipped.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(creation.jobs.len(), 1);
+        assert_eq!(creation.batch.clients_skipped, 1);
+        finish_job(&db, creation.jobs[0].id, JobStatus::Succeeded, 200);
+        let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
+        assert_eq!(batch.status, BatchStatus::Partial);
+        assert_eq!(batch.clients_ok, 1);
+        assert_eq!(batch.clients_skipped, 1);
+    }
+
+    #[test]
+    fn recompute_all_failed_marks_batch_failed() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        finish_job(&db, creation.jobs[0].id, JobStatus::Failed, 200);
+        let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
+        assert_eq!(batch.status, BatchStatus::Failed);
+        assert_eq!(batch.clients_ok, 0);
+        assert_eq!(batch.clients_failed, 1);
+    }
+
+    #[test]
+    fn recompute_queued_job_marks_batch_running() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        let batch = recompute_batch(&db, creation.batch.id, 200).unwrap();
+        assert_eq!(batch.status, BatchStatus::Running);
+        assert_eq!(batch.started_at_ms, Some(200));
+        assert_eq!(batch.finished_at_ms, None);
+    }
+
+    #[test]
+    fn recompute_no_jobs_marks_batch_failed() {
+        let db = Db::in_memory().unwrap();
+        let creation =
+            create_batch(&db, &manual_batch(vec![]), &CollectSettings::default(), 100).unwrap();
+        assert_eq!(creation.jobs.len(), 0);
+        let batch = recompute_batch(&db, creation.batch.id, 200).unwrap();
+        assert_eq!(batch.status, BatchStatus::Failed);
+        assert_eq!(batch.note, Some("no_eligible_clients".to_string()));
+        assert_eq!(batch.finished_at_ms, Some(100));
+    }
+
+    #[test]
+    fn list_batches_is_newest_first_and_push_run_is_set() {
+        let db = Db::in_memory().unwrap();
+        let first =
+            create_batch(&db, &manual_batch(vec![]), &CollectSettings::default(), 100).unwrap();
+        let second =
+            create_batch(&db, &manual_batch(vec![]), &CollectSettings::default(), 200).unwrap();
+        let batches = db.list_collect_batches(10).unwrap();
+        assert_eq!(batches[0].id, second.batch.id);
+        assert_eq!(batches[1].id, first.batch.id);
+
+        let push_run_id = db.create_push_run(Trigger::Manual, None, 300).unwrap();
+        db.set_collect_batch_push_run(first.batch.id, push_run_id)
+            .unwrap();
+        assert_eq!(
+            db.collect_batch(first.batch.id)
+                .unwrap()
+                .unwrap()
+                .push_run_id,
+            Some(push_run_id)
+        );
+    }
+
+    #[test]
+    fn collect_job_items_is_empty_for_a_new_job() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        assert!(
+            db.collect_job_items(creation.jobs[0].id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

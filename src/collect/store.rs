@@ -1,11 +1,30 @@
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::collect::model::{ClientStatus, CollectClient, CollectClientAuth, CollectSource};
+use crate::collect::model::{
+    BatchStatus, ClientStatus, CollectBatch, CollectClient, CollectClientAuth, CollectEvent,
+    CollectJob, CollectJobItem, CollectSource, CollectTrigger, ItemStatus, JobStatus,
+    NewCollectEvent, RequestedSource,
+};
 use crate::collect::source::{
     CollectSourcePatch, default_ingest_source, validate_ingest_source, validate_source_key,
 };
 use crate::store::Db;
+
+/// Input values for one collect batch insert.
+pub(crate) struct NewCollectBatchRow {
+    pub label: Option<String>,
+    pub trigger: CollectTrigger,
+    pub status: BatchStatus,
+    pub parent_batch_id: Option<i64>,
+    pub requested_by: Option<String>,
+    pub clients_total: i64,
+    pub clients_ok: i64,
+    pub clients_failed: i64,
+    pub clients_skipped: i64,
+    pub created_at_ms: i64,
+    pub note: Option<String>,
+}
 
 impl Db {
     /// Insert one collect client and return the stored row.
@@ -42,6 +61,18 @@ impl Db {
                 .query_row(
                     "SELECT * FROM collect_clients WHERE slug = ?1",
                     params![slug],
+                    map_collect_client,
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn collect_client(&self, id: i64) -> Result<Option<CollectClient>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_clients WHERE id = ?1",
+                    params![id],
                     map_collect_client,
                 )
                 .optional()?)
@@ -312,6 +343,293 @@ impl Db {
             Ok(())
         })
     }
+
+    /// Insert one batch and return the stored row.
+    ///
+    /// The input type stays crate visible. The method is public for tests
+    /// and for the crate modules that call it.
+    #[allow(private_interfaces)]
+    pub fn create_collect_batch(&self, row: &NewCollectBatchRow) -> Result<CollectBatch> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO collect_batches
+                    (label, trigger, status, parent_batch_id, requested_by,
+                     clients_total, clients_ok, clients_failed, clients_skipped,
+                     created_at_ms, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    row.label,
+                    row.trigger.as_str(),
+                    row.status.as_str(),
+                    row.parent_batch_id,
+                    row.requested_by,
+                    row.clients_total,
+                    row.clients_ok,
+                    row.clients_failed,
+                    row.clients_skipped,
+                    row.created_at_ms,
+                    row.note,
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.query_row(
+                "SELECT * FROM collect_batches WHERE id = ?1",
+                params![id],
+                map_collect_batch,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Insert one queued job and return the stored row.
+    pub fn create_collect_job(
+        &self,
+        batch_id: i64,
+        client_id: i64,
+        trigger: CollectTrigger,
+        requested_sources: &[RequestedSource],
+        deadline_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<CollectJob> {
+        let job_uid = new_job_uid();
+        let requested_sources = serde_json::to_string(requested_sources)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO collect_jobs
+                    (job_uid, batch_id, client_id, trigger, status,
+                     requested_sources, attempt, created_at_ms, delivered_at_ms,
+                     deadline_at_ms, finished_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, NULL, ?7, NULL)",
+                params![
+                    job_uid,
+                    batch_id,
+                    client_id,
+                    trigger.as_str(),
+                    requested_sources,
+                    now_ms,
+                    deadline_at_ms,
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.query_row(
+                "SELECT * FROM collect_jobs WHERE id = ?1",
+                params![id],
+                map_collect_job,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Find the active job of one client.
+    ///
+    /// An active job has status `queued` or `delivered`.
+    pub fn active_collect_job(&self, client_id: i64) -> Result<Option<CollectJob>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_jobs
+                      WHERE client_id = ?1 AND status IN ('queued', 'delivered')
+                      LIMIT 1",
+                    params![client_id],
+                    map_collect_job,
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn collect_batch(&self, id: i64) -> Result<Option<CollectBatch>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_batches WHERE id = ?1",
+                    params![id],
+                    map_collect_batch,
+                )
+                .optional()?)
+        })
+    }
+
+    /// List batches, newest first.
+    pub fn list_collect_batches(&self, limit: usize) -> Result<Vec<CollectBatch>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM collect_batches
+                  ORDER BY created_at_ms DESC, id DESC
+                  LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit as i64], map_collect_batch)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// List the jobs of one batch, ordered by client id.
+    pub fn collect_batch_jobs(&self, batch_id: i64) -> Result<Vec<CollectJob>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM collect_jobs
+                  WHERE batch_id = ?1
+                  ORDER BY client_id",
+            )?;
+            let rows = stmt
+                .query_map(params![batch_id], map_collect_job)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// List the items of one job.
+    pub fn collect_job_items(&self, job_id: i64) -> Result<Vec<CollectJobItem>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM collect_job_items
+                  WHERE job_id = ?1
+                  ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map(params![job_id], map_collect_job_item)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Attach one push run to a batch. Status does not change.
+    pub fn set_collect_batch_push_run(&self, batch_id: i64, push_run_id: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_batches SET push_run_id = ?2 WHERE id = ?1",
+                params![batch_id, push_run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Insert one collect event and return the stored row.
+    pub fn insert_collect_event(&self, event: &NewCollectEvent) -> Result<CollectEvent> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO collect_events
+                    (at_ms, actor, kind, severity, client_id, batch_id, job_id, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    event.at_ms,
+                    event.actor,
+                    event.kind,
+                    event.severity,
+                    event.client_id,
+                    event.batch_id,
+                    event.job_id,
+                    event.detail,
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.query_row(
+                "SELECT * FROM collect_events WHERE id = ?1",
+                params![id],
+                map_collect_event,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// List events, newest first.
+    pub fn list_collect_events(&self, limit: usize) -> Result<Vec<CollectEvent>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM collect_events
+                  ORDER BY at_ms DESC, id DESC
+                  LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit as i64], map_collect_event)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+}
+
+/// Build a new job UID.
+///
+/// The format is `job_` plus 16 lowercase hex characters.
+pub(crate) fn new_job_uid() -> String {
+    format!("job_{:016x}", rand::random::<u64>())
+}
+
+fn map_collect_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatch> {
+    let trigger: String = row.get("trigger")?;
+    let status: String = row.get("status")?;
+    Ok(CollectBatch {
+        id: row.get("id")?,
+        label: row.get("label")?,
+        trigger: CollectTrigger::parse(&trigger).unwrap_or(CollectTrigger::Manual),
+        status: BatchStatus::parse(&status).unwrap_or(BatchStatus::Failed),
+        parent_batch_id: row.get("parent_batch_id")?,
+        requested_by: row.get("requested_by")?,
+        clients_total: row.get("clients_total")?,
+        clients_ok: row.get("clients_ok")?,
+        clients_failed: row.get("clients_failed")?,
+        clients_skipped: row.get("clients_skipped")?,
+        created_at_ms: row.get("created_at_ms")?,
+        started_at_ms: row.get("started_at_ms")?,
+        finished_at_ms: row.get("finished_at_ms")?,
+        push_run_id: row.get("push_run_id")?,
+        note: row.get("note")?,
+    })
+}
+
+fn map_collect_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectJob> {
+    let trigger: String = row.get("trigger")?;
+    let status: String = row.get("status")?;
+    Ok(CollectJob {
+        id: row.get("id")?,
+        job_uid: row.get("job_uid")?,
+        batch_id: row.get("batch_id")?,
+        client_id: row.get("client_id")?,
+        trigger: CollectTrigger::parse(&trigger).unwrap_or(CollectTrigger::Manual),
+        status: JobStatus::parse(&status).unwrap_or(JobStatus::Failed),
+        requested_sources: parse_requested_sources(row.get("requested_sources")?)?,
+        attempt: row.get("attempt")?,
+        created_at_ms: row.get("created_at_ms")?,
+        delivered_at_ms: row.get("delivered_at_ms")?,
+        deadline_at_ms: row.get("deadline_at_ms")?,
+        finished_at_ms: row.get("finished_at_ms")?,
+        error_code: row.get("error_code")?,
+        error: row.get("error")?,
+    })
+}
+
+fn map_collect_job_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectJobItem> {
+    let status: String = row.get("status")?;
+    Ok(CollectJobItem {
+        id: row.get("id")?,
+        job_id: row.get("job_id")?,
+        source_key: row.get("source_key")?,
+        ingest_source: row.get("ingest_source")?,
+        status: ItemStatus::parse(&status).unwrap_or(ItemStatus::Failed),
+        key_fingerprint: row.get("key_fingerprint")?,
+        api_key_id: row.get("api_key_id")?,
+        replaced_api_key_id: row.get("replaced_api_key_id")?,
+        models: parse_json_string_list(row.get("models")?)?,
+        error_code: row.get("error_code")?,
+        error: row.get("error")?,
+        duration_ms: row.get("duration_ms")?,
+        created_at_ms: row.get("created_at_ms")?,
+    })
+}
+
+fn map_collect_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectEvent> {
+    Ok(CollectEvent {
+        id: row.get("id")?,
+        at_ms: row.get("at_ms")?,
+        actor: row.get("actor")?,
+        kind: row.get("kind")?,
+        severity: row.get("severity")?,
+        client_id: row.get("client_id")?,
+        batch_id: row.get("batch_id")?,
+        job_id: row.get("job_id")?,
+        detail: row.get("detail")?,
+    })
 }
 
 fn map_collect_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectSource> {
@@ -341,6 +659,17 @@ fn parse_json_string_list(raw: Option<String>) -> rusqlite::Result<Vec<String>> 
         Some(raw) => serde_json::from_str(&raw).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
         }),
+    }
+}
+
+/// Convert a nullable JSON text column into a requested source list.
+///
+/// NULL, blank text, and invalid JSON become an empty list.
+fn parse_requested_sources(raw: Option<String>) -> rusqlite::Result<Vec<RequestedSource>> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(raw) if raw.trim().is_empty() => Ok(Vec::new()),
+        Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
     }
 }
 
