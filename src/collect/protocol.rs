@@ -54,22 +54,27 @@ fn envelope_lines(input: &str) -> Result<Vec<&str>, ProtocolError> {
         .filter(|line| !line.is_empty())
         .collect();
 
-    if lines.len() < 2 {
+    if lines.is_empty() {
         return Err(error(
-            "bad_protocol",
+            "bad_request",
             "request must start with PROTOCOL 1 and end with END",
         ));
     }
     if lines[0] != "PROTOCOL 1" {
-        return Err(error("bad_protocol", "first line must be PROTOCOL 1"));
+        let code = if lines[0].starts_with("PROTOCOL ") {
+            "protocol_unsupported"
+        } else {
+            "bad_request"
+        };
+        return Err(error(code, "first line must be PROTOCOL 1"));
     }
-    if lines[lines.len() - 1] != "END" {
-        return Err(error("bad_protocol", "last line must be END"));
+    if lines.len() < 2 || lines[lines.len() - 1] != "END" {
+        return Err(error("bad_request", "last line must be END"));
     }
 
     let body = &lines[1..lines.len() - 1];
     if body.contains(&"END") {
-        return Err(error("bad_protocol", "END must be the last line"));
+        return Err(error("bad_request", "END must be the last line"));
     }
     Ok(body.to_vec())
 }
@@ -360,7 +365,7 @@ pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError>
             continue;
         }
 
-        if line.starts_with("KEY") {
+        if let Some(value) = line.strip_prefix("KEY\t") {
             let Some(item) = current.as_mut() else {
                 return Err(error("bad_request", "KEY must follow an OK ITEM"));
             };
@@ -370,16 +375,13 @@ pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError>
             if has_key {
                 return Err(error("bad_request", "ITEM must have exactly one KEY"));
             }
-            let Some(value) = line.strip_prefix("KEY\t") else {
-                return Err(error("bad_request", "KEY must be `KEY<TAB><value>`"));
-            };
             validate_key_value(value)?;
             item.key = Some(value.to_string());
             has_key = true;
             continue;
         }
 
-        if line.starts_with("MODELS") {
+        if let Some(value) = line.strip_prefix("MODELS\t") {
             let Some(item) = current.as_mut() else {
                 return Err(error("bad_request", "MODELS must follow an OK ITEM"));
             };
@@ -389,9 +391,6 @@ pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError>
             if has_models {
                 return Err(error("bad_request", "ITEM must have at most one MODELS"));
             }
-            let Some(value) = line.strip_prefix("MODELS\t") else {
-                return Err(error("bad_request", "MODELS must be `MODELS<TAB><values>`"));
-            };
             item.models = parse_models(value)?;
             has_models = true;
             continue;
@@ -778,5 +777,88 @@ mod tests {
         }
         body.push_str("END\n");
         assert!(parse_result_request(&body).is_ok());
+    }
+
+    #[test]
+    fn version_mismatch_uses_its_own_code() {
+        assert_eq!(
+            parse_poll_request("PROTOCOL 2\nCHECK\nEND\n")
+                .unwrap_err()
+                .code,
+            "protocol_unsupported"
+        );
+        assert_eq!(
+            parse_result_request("PROTOCOL 0\nRESULT j\nEND\n")
+                .unwrap_err()
+                .code,
+            "protocol_unsupported"
+        );
+    }
+
+    #[test]
+    fn envelope_errors_use_bad_request() {
+        assert_eq!(
+            parse_poll_request("CHECK\nEND\n").unwrap_err().code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_poll_request("PROTOCOL 1\nCHECK\n").unwrap_err().code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_poll_request("PROTOCOL 1\nCHECK\nEND\nWAT\n")
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_poll_request("PROTOCOL 1\nCHECK\nEND\nEND\n")
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
+    }
+
+    #[test]
+    fn field_errors_use_bad_request() {
+        assert_eq!(
+            parse_poll_request("PROTOCOL 1\nPOLL 0\nAGENT_VERSION a\nAGENT_VERSION b\nEND\n")
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES a\nSOURCES b\nEND\n")
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_result_request("PROTOCOL 1\nRESULT bad uid\nITEM a OK\nKEY\tsk\nEND\n")
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nKEY\tsk2\nEND\n")
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
+    }
+
+    #[test]
+    fn unknown_key_like_field_is_an_unknown_field() {
+        let error =
+            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a OK\nKEYBOARD x\nKEY\tsk\nEND\n")
+                .unwrap_err();
+        assert!(error.message.contains("unknown field line"));
+    }
+
+    #[test]
+    fn poll_zero_is_valid() {
+        let request = parse_poll_request("PROTOCOL 1\nPOLL 0\nEND\n").unwrap();
+        assert_eq!(request.mode, PollMode::Poll);
+        assert_eq!(request.wait_ms, 0);
     }
 }
