@@ -14,7 +14,7 @@ use crate::model::{
 use crate::validation::{NormalizedIngest, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
 
@@ -101,6 +101,148 @@ CHECK (key_mode IN ('replace', 'append'));
 ALTER TABLE channel_approvals
 ADD COLUMN approved_key_mode TEXT NOT NULL DEFAULT 'replace'
 CHECK (approved_key_mode IN ('replace', 'append'));
+"#;
+
+const SCHEMA_V4: &str = r#"
+CREATE TABLE collect_clients (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug               TEXT    NOT NULL UNIQUE,
+    name               TEXT    NOT NULL UNIQUE,
+    token_hash         TEXT    NOT NULL,
+    status             TEXT    NOT NULL DEFAULT 'active'
+                               CHECK (status IN ('active','disabled','revoked')),
+    agent_version      TEXT,
+    poll_interval_secs INTEGER NOT NULL DEFAULT 30,
+    last_seen_ms       INTEGER,
+    last_success_ms    INTEGER,
+    last_error_code    TEXT,
+    last_error         TEXT,
+    created_at_ms      INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL,
+    revoked_at_ms      INTEGER
+);
+CREATE INDEX ix_collect_clients_status_seen
+    ON collect_clients(status, last_seen_ms DESC);
+
+CREATE TABLE collect_sources (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id       INTEGER NOT NULL REFERENCES collect_clients(id) ON DELETE CASCADE,
+    source_key      TEXT    NOT NULL,
+    kind            TEXT    NOT NULL DEFAULT 'unknown',
+    ingest_source   TEXT    NOT NULL,
+    models          TEXT,              -- server authoritative model policy, JSON array
+    reported_models TEXT,              -- last client report, advisory only
+    enabled         INTEGER NOT NULL DEFAULT 0,
+    available       INTEGER NOT NULL DEFAULT 1,
+    last_seen_ms    INTEGER,
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL,
+    UNIQUE (client_id, source_key),
+    UNIQUE (ingest_source)
+);
+CREATE INDEX ix_collect_sources_client
+    ON collect_sources(client_id, enabled);
+
+CREATE TABLE collect_batches (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    label           TEXT,
+    trigger         TEXT    NOT NULL DEFAULT 'manual'
+                            CHECK (trigger IN ('manual','retry','schedule')),
+    status          TEXT    NOT NULL DEFAULT 'queued'
+                            CHECK (status IN ('queued','running','success',
+                                              'partial','failed','canceled','expired')),
+    parent_batch_id INTEGER REFERENCES collect_batches(id) ON DELETE SET NULL,
+    requested_by    TEXT,
+    clients_total   INTEGER NOT NULL DEFAULT 0,
+    clients_ok      INTEGER NOT NULL DEFAULT 0,
+    clients_failed  INTEGER NOT NULL DEFAULT 0,
+    clients_skipped INTEGER NOT NULL DEFAULT 0,
+    created_at_ms   INTEGER NOT NULL,
+    started_at_ms   INTEGER,
+    finished_at_ms  INTEGER,
+    push_run_id     INTEGER REFERENCES push_runs(id) ON DELETE SET NULL,
+    note            TEXT
+);
+CREATE INDEX ix_collect_batches_status_created
+    ON collect_batches(status, created_at_ms DESC);
+
+CREATE TABLE collect_jobs (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_uid            TEXT    NOT NULL UNIQUE,
+    batch_id           INTEGER REFERENCES collect_batches(id) ON DELETE CASCADE,
+    client_id          INTEGER NOT NULL REFERENCES collect_clients(id) ON DELETE CASCADE,
+    trigger            TEXT    NOT NULL DEFAULT 'manual'
+                               CHECK (trigger IN ('manual','retry','schedule')),
+    status             TEXT    NOT NULL DEFAULT 'queued'
+                               CHECK (status IN ('queued','delivered','succeeded',
+                                                 'partial','failed','expired','canceled')),
+    requested_sources  TEXT    NOT NULL DEFAULT '[]',
+                               -- JSON array; elements hold source_key/ingest_source/models/timeout_ms
+    attempt            INTEGER NOT NULL DEFAULT 1,
+    created_at_ms      INTEGER NOT NULL,
+    delivered_at_ms    INTEGER,
+    deadline_at_ms     INTEGER NOT NULL,
+    finished_at_ms     INTEGER,
+    error_code         TEXT,
+    error              TEXT
+);
+CREATE INDEX ix_collect_jobs_client_status
+    ON collect_jobs(client_id, status, created_at_ms DESC);
+CREATE INDEX ix_collect_jobs_status_deadline
+    ON collect_jobs(status, deadline_at_ms);
+CREATE INDEX ix_collect_jobs_batch
+    ON collect_jobs(batch_id);
+CREATE UNIQUE INDEX ux_collect_jobs_active_client
+    ON collect_jobs(client_id)
+    WHERE status IN ('queued','delivered');
+
+CREATE TABLE collect_job_items (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id               INTEGER NOT NULL REFERENCES collect_jobs(id) ON DELETE CASCADE,
+    source_key           TEXT    NOT NULL,
+    ingest_source        TEXT,
+    status               TEXT    NOT NULL
+                                 CHECK (status IN ('success','failed','skipped')),
+    key_fingerprint      TEXT,
+    api_key_id           INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
+    replaced_api_key_id  INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
+    models               TEXT,
+    error_code           TEXT,
+    error                TEXT,
+    duration_ms          INTEGER,
+    created_at_ms        INTEGER NOT NULL,
+    UNIQUE (job_id, source_key)
+);
+CREATE INDEX ix_collect_job_items_job
+    ON collect_job_items(job_id, status);
+
+CREATE TABLE collect_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms      INTEGER NOT NULL,
+    actor      TEXT    NOT NULL,
+    kind       TEXT    NOT NULL,
+    severity   TEXT    NOT NULL DEFAULT 'info'
+                       CHECK (severity IN ('info','warning','error')),
+    client_id  INTEGER REFERENCES collect_clients(id) ON DELETE SET NULL,
+    batch_id   INTEGER REFERENCES collect_batches(id) ON DELETE SET NULL,
+    job_id     INTEGER REFERENCES collect_jobs(id) ON DELETE SET NULL,
+    detail     TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX ix_collect_events_time
+    ON collect_events(at_ms DESC);
+CREATE INDEX ix_collect_events_client
+    ON collect_events(client_id, at_ms DESC);
+
+CREATE TABLE collect_schedules (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id      INTEGER NOT NULL REFERENCES collect_clients(id) ON DELETE CASCADE,
+    expression     TEXT    NOT NULL,
+    enabled        INTEGER NOT NULL DEFAULT 1,
+    last_run_ms    INTEGER,
+    created_at_ms  INTEGER NOT NULL,
+    updated_at_ms  INTEGER NOT NULL,
+    UNIQUE (client_id, expression)
+);
 "#;
 
 #[derive(Debug, Clone, Default)]
@@ -202,6 +344,14 @@ impl Db {
 
     fn lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+
+    pub(crate) fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut conn = self.lock();
+        f(&mut conn)
     }
 
     pub fn ingest_key(&self, input: NormalizedIngest, now_ms: i64) -> Result<IngestOutcome> {
@@ -932,6 +1082,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    let version = read_user_version(conn)?;
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V4)?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
+
     // Repair rows written by an older binary after the v2 migration, or rows
     // with damaged models data. The model column remains the fallback.
     let repaired = conn.execute(
@@ -1291,7 +1449,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -1321,7 +1479,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
 
         let rule_mode: String = db
             .lock()
@@ -1372,7 +1530,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
 
         let approvals = db.approved_channels().unwrap();
         assert_eq!(approvals.len(), 1);
@@ -1422,6 +1580,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(key_mode_columns, 0);
+    }
+
+    #[test]
+    fn migrates_v3_to_v4_and_preserves_keys() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.execute_batch(SCHEMA_V3).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute(
+            "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+             VALUES ('s','m','[\"m\"]','k','active',1)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM api_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        for table in [
+            "collect_clients",
+            "collect_sources",
+            "collect_batches",
+            "collect_jobs",
+            "collect_job_items",
+            "collect_events",
+            "collect_schedules",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing table {table}");
+        }
+    }
+
+    #[test]
+    fn v4_failure_leaves_version_at_3() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.execute_batch(SCHEMA_V3).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        // The first V4 statement conflicts, so the V4 transaction must roll back.
+        conn.execute_batch("CREATE TABLE collect_clients (id INTEGER);")
+            .unwrap();
+
+        let error = migrate(&mut conn).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        let created: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                  WHERE type='table' AND name='collect_events'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(created, 0);
     }
 
     #[test]
@@ -1721,7 +1950,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

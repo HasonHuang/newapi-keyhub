@@ -1,5 +1,6 @@
 pub mod api;
 pub mod assets;
+pub mod collect;
 pub mod config;
 pub mod credentials;
 pub mod matching;
