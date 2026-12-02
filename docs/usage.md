@@ -855,6 +855,8 @@ chmod 700 /etc/keyhub /etc/keyhub/sources.d
 install -m 0600 client/agent.env.example /etc/keyhub/agent.env
 ```
 
+`KEYHUB_URL` 必须使用 `https://`。`http://` 只允许回环主机：`localhost`、`127.0.0.1`、`[::1]`、`::1`。其他 `http://` 地址会让客户端退出 `2`。客户端通过请求头发送令牌，并在正文中发送 Key，所以远程连接必须加密。
+
 4. 写入客户端令牌。令牌来自管理台。文件权限必须为 `0600`：
 
 ```sh
@@ -917,10 +919,14 @@ Description=KeyHub collect agent
 
 [Service]
 Type=oneshot
+User=keyhub-agent
+Group=keyhub-agent
 ExecStart=/usr/local/bin/keyhub-collect.sh run
 EnvironmentFile=-/etc/keyhub/agent.env
 RuntimeDirectory=keyhub-agent
 ```
+
+服务单元使用专用用户。令牌文件、来源目录、来源脚本和运行目录必须属于 `keyhub-agent`。`/etc/keyhub` 与 `agent.token` 的权限为 `0700`、`0600`。如果使用 systemd 用户单元，请把服务放入对应用户的 `~/.config/systemd/user/`。
 
 ```ini
 # /etc/systemd/system/keyhub-collect.timer
@@ -970,10 +976,10 @@ proxy_send_timeout 40s;
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 成功、`IDLE` 或 `check` 成功。 |
-| `2` | 配置错误、参数错误或服务端 404。 |
+| `2` | 配置错误、参数错误、服务端 404 或协议版本不支持（HTTP 426）。 |
 | `3` | 认证失败，或客户端被禁用、吊销。 |
 | `4` | 结果已上报，但至少一个来源失败。 |
-| `5` | 网络、服务端或协议错误。结果未确认。 |
+| `5` | 网络或服务端错误。结果未确认。协议版本错误除外。 |
 | `6` | 另一个实例持有锁，或服务端返回 `already_polling`。 |
 
 ### 14.7 故障排查
@@ -983,6 +989,7 @@ proxy_send_timeout 40s;
 | HTTP 401，退出码 `3` | 令牌错误或已吊销。 | 在管理台轮换令牌，并更新令牌文件。 |
 | HTTP 403，退出码 `3` | 客户端已禁用。 | 在“采集客户端”中启用客户端。 |
 | HTTP 404，退出码 `2` | 功能未启用，或服务地址错误。 | 执行本节末尾的启用命令。检查 `KEYHUB_URL`。 |
+| HTTP 426，退出码 `2` | 客户端与服务端协议版本不匹配。 | 升级客户端。 |
 | HTTP 409 `already_polling`，退出码 `6` | 同一客户端已有轮询。 | 检查是否叠加了 cron 或 systemd 任务。只能有一个实例。 |
 | HTTP 429 | 轮询超过每分钟 20 次。 | 降低调度频率。检查是否多个任务同时运行。 |
 | 收到 `IDLE` | 当前没有任务。 | 正常。等待下一次批次或下一次调度。 |

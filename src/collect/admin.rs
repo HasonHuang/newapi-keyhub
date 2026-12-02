@@ -1142,6 +1142,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn source_models_are_validated_and_deduplicated() {
+        let state = test_state();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        db.upsert_collect_sources(client_id, &["a".into()], 2_000)
+            .unwrap();
+        let app = crate::api::router(state);
+        let path = format!("{CLIENTS}/{client_id}/sources/a");
+
+        let too_many: Vec<String> = (0..33).map(|index| format!("m{index}")).collect();
+        let (status, _, body) = call(
+            &app,
+            Method::PUT,
+            &path,
+            Some(json!({ "models": too_many })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("model"), "{body}");
+
+        let (status, _, body) = call(
+            &app,
+            Method::PUT,
+            &path,
+            Some(json!({ "models": ["m".repeat(257)] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("model"), "{body}");
+
+        let (status, _, body) = call(
+            &app,
+            Method::PUT,
+            &path,
+            Some(json!({ "models": ["bad\u{1}"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("model"), "{body}");
+
+        let (status, _, body) = call(
+            &app,
+            Method::PUT,
+            &path,
+            Some(json!({ "models": ["m1", "m1", " m2 "] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row = db
+            .list_collect_sources(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.source_key == "a")
+            .unwrap();
+        assert_eq!(row.models, vec!["m1".to_string(), "m2".to_string()]);
+    }
+
+    #[tokio::test]
     async fn settings_toggle_enables_agent_endpoints() {
         let state = test_state();
         let app = crate::api::router(state);

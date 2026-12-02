@@ -72,7 +72,7 @@ impl CollectSettings {
                 db,
                 KEY_MAX_SOURCES_PER_JOB,
                 defaults.max_sources_per_job,
-                1..=32,
+                1..=8,
             ),
             job_deadline_secs: read_u64(
                 db,
@@ -155,10 +155,10 @@ impl CollectSettings {
                 "must be in 1000..=300000",
             ));
         }
-        if !(1..=32).contains(&self.max_sources_per_job) {
+        if !(1..=8).contains(&self.max_sources_per_job) {
             return Err(ValidationError::new(
                 KEY_MAX_SOURCES_PER_JOB,
-                "must be in 1..=32",
+                "must be in 1..=8",
             ));
         }
         if !(60..=4_200).contains(&self.job_deadline_secs) {
@@ -291,7 +291,7 @@ mod tests {
     fn validate_accepts_boundary_values() {
         let cases = [
             (0, 1, 1_000, 1, 60, 60, 30, 0),
-            (25_000, 30_000, 300_000, 32, 4_200, 3_600, 600, 120),
+            (25_000, 30_000, 300_000, 8, 4_200, 3_600, 600, 120),
         ];
         for (poll, source, budget, max, deadline, offline, redeliver, grace) in cases {
             let settings = CollectSettings {
@@ -307,6 +307,19 @@ mod tests {
             };
             settings.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn validate_rejects_more_sources_than_the_protocol_accepts() {
+        let settings = CollectSettings {
+            max_sources_per_job: 9,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            settings.validate().unwrap_err().field,
+            "collect_max_sources_per_job"
+        );
     }
 
     #[test]
@@ -328,7 +341,7 @@ mod tests {
         assert_eq!(bad.validate().unwrap_err().field, "collect_budget_ms");
 
         let mut bad = valid.clone();
-        bad.max_sources_per_job = 33;
+        bad.max_sources_per_job = 9;
         assert_eq!(
             bad.validate().unwrap_err().field,
             "collect_max_sources_per_job"

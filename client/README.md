@@ -53,7 +53,7 @@ sh /usr/local/bin/keyhub-collect.sh check
 
 | 键 | 说明 |
 | --- | --- |
-| `KEYHUB_URL` | 服务地址。以 `http://` 或 `https://` 开头。 |
+| `KEYHUB_URL` | 服务地址。必须使用 `https://`。`http://` 只允许回环主机：`localhost`、`127.0.0.1`、`[::1]`、`::1`。 |
 | `KEYHUB_TOKEN_FILE` | 令牌文件路径。权限必须为 `0600` 或更严格。 |
 
 可选项：
@@ -63,13 +63,15 @@ sh /usr/local/bin/keyhub-collect.sh check
 | `POLL_TIMEOUT_MS` | `25000` | 长轮询等待时间，单位毫秒。 |
 | `HTTP_TIMEOUT_SECS` | `35` | curl 总超时，单位秒。 |
 | `SOURCE_TIMEOUT_SECS` | `5` | 单个来源的超时上限，单位秒。 |
-| `MAX_SOURCES_PER_JOB` | `8` | 每次上报的来源上限。服务端最多接受 8 个。 |
+| `MAX_SOURCES_PER_JOB` | `8` | 每次上报的来源上限。范围为 `1..=8`。服务端最多接受 8 个。 |
 | `LOCK_DIR` | 运行时目录下的锁目录 | 防止两个实例同时运行。 |
 | `SOURCES_DIR` | `/etc/keyhub/sources.d` | 来源脚本目录。 |
 | `ENV_SOURCES` | `ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY` | 从环境变量读取的来源 key。 |
 | `RUN_BUDGET_SECS` | `120` | 单次运行预算，单位秒。用于清理残留锁。 |
 
 配置是 shell 语法。脚本用 `.` 读取它。请只让受信用户写入该文件。
+
+客户端通过请求头发送令牌，并在请求正文中发送 Key。远程连接必须使用 `https://`。`http://` 只允许回环主机，因为回环流量不离开本机。
 
 ## 来源
 
@@ -150,20 +152,22 @@ config: ok
 | 码 | 含义 |
 | --- | --- |
 | `0` | 成功、`IDLE` 或 `check` 成功。 |
-| `2` | 配置错误、参数错误或服务端 404。 |
+| `2` | 配置错误、参数错误、服务端 404 或协议版本不支持（HTTP 426）。 |
 | `3` | 认证失败，或客户端被禁用、吊销。 |
 | `4` | 结果已上报，但至少一个来源失败。 |
-| `5` | 网络、服务端或协议错误。结果未确认。 |
+| `5` | 网络或服务端错误。结果未确认。协议版本错误除外。 |
 | `6` | 另一个实例持有锁，或服务端返回 `already_polling`。 |
 
 ## 锁
 
-脚本用 `mkdir "$LOCK_DIR"` 获取锁。锁目录内的 `pid` 文件记录进程号。
+脚本用 `mkdir "$LOCK_DIR"` 获取锁。锁目录内的 `pid` 文件记录进程号。`.keyhub-agent-lock` 文件记录锁所有者。
 
 - 如果 `pid` 对应的进程存活，脚本退出 `6`。
-- 如果进程已死，脚本删除残留锁并重试一次。
-- 如果没有 `pid` 文件，脚本只在目录足够旧时删除它。
-- 脚本在 `EXIT`、`INT`、`TERM` 时删除自己的锁。
+- 如果进程已死，脚本检查锁目录后删除残留锁并重试一次。
+- 如果没有 `pid` 文件，脚本只在目录足够旧时清理它。
+- 清理前脚本检查目录：路径非空，不是 `/`、`.`、`..`，不以 `/` 结尾，属于当前用户，且含 `.keyhub-agent-lock` 文件。任一检查失败时，脚本退出 `6`，不删除目录。
+- 脚本先删除已知文件，再调用 `rmdir`。需要时最后才用 `rm -rf`。
+- 脚本在 `EXIT`、`INT`、`TERM` 时删除自己的锁。脚本核对标记文件中的进程号。
 
 `SIGKILL` 会留下残留锁。下一次运行会自动清理。
 
@@ -185,9 +189,13 @@ Description=KeyHub collect agent
 
 [Service]
 Type=oneshot
+User=keyhub-agent
+Group=keyhub-agent
 ExecStart=/usr/local/bin/keyhub-collect.sh run
 EnvironmentFile=-/etc/keyhub/agent.env
 ```
+
+服务单元使用专用用户。令牌文件、来源目录、来源脚本和运行目录必须属于 `keyhub-agent`。`/etc/keyhub` 与 `agent.token` 的权限为 `0700`、`0600`。如果使用 systemd 用户单元，请把服务放入对应用户的 `~/.config/systemd/user/`。
 
 ```ini
 # /etc/systemd/system/keyhub-collect.timer
@@ -219,6 +227,7 @@ WantedBy=timers.target
 | --- | --- |
 | 退出码 `2` | 配置文件、令牌文件或令牌权限。 |
 | 退出码 `3` | 令牌是否吊销。客户端是否禁用。 |
+| 退出码 `2`，HTTP 426 | 客户端与服务端协议版本不匹配。升级客户端。 |
 | 退出码 `5` | 服务地址、网络、代理和协议版本。 |
 | 退出码 `6` | 是否有另一个实例。锁目录是否残留。 |
 | 来源为 `not_found` | 脚本文件是否存在。环境变量是否为空。 |

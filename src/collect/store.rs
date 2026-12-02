@@ -8,6 +8,7 @@ use crate::collect::model::{
 };
 use crate::collect::source::{
     CollectSourcePatch, default_ingest_source, validate_ingest_source, validate_source_key,
+    validate_source_models,
 };
 use crate::store::Db;
 use crate::validation::NormalizedIngest;
@@ -374,7 +375,10 @@ impl Db {
                 .ingest_source
                 .clone()
                 .unwrap_or(existing.ingest_source);
-            let models = patch.models.clone().unwrap_or(existing.models);
+            let models = match &patch.models {
+                Some(models) => validate_source_models(models)?,
+                None => existing.models,
+            };
 
             validate_ingest_source(&slug, &ingest_source)?;
             if enabled && models.is_empty() {

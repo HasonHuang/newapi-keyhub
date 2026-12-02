@@ -49,6 +49,14 @@ assert_file_missing() { # name file
     fi
 }
 
+assert_dir_exists() { # name dir
+    if [ -d "$2" ]; then
+        ok "$1"
+    else
+        not_ok "$1" "missing directory $2"
+    fi
+}
+
 assert_stdout_contains() { # name text
     if grep -Fq "$2" "$CASE_DIR/stdout"; then
         ok "$1"
@@ -107,10 +115,12 @@ FAKE_HTTP_CODE_VALUE=200
 FAKE_POLL_HTTP_CODE_VALUE=
 FAKE_SEND_HTTP_CODE_VALUE=
 FAKE_CURL_EXIT_VALUE=0
+KEYHUB_URL_VALUE=
+MAX_SOURCES_VALUE=8
 
 write_config() {
     {
-        printf 'KEYHUB_URL=http://127.0.0.1:9\n'
+        printf 'KEYHUB_URL=%s\n' "${KEYHUB_URL_VALUE:-http://127.0.0.1:9}"
         printf 'KEYHUB_TOKEN_FILE="%s"\n' "$TOKEN_FILE"
         printf 'LOCK_DIR="%s"\n' "$LOCK_DIR"
         printf 'SOURCES_DIR="%s"\n' "$SOURCES_DIR"
@@ -118,7 +128,7 @@ write_config() {
         printf 'POLL_TIMEOUT_MS=10\n'
         printf 'HTTP_TIMEOUT_SECS=1\n'
         printf 'SOURCE_TIMEOUT_SECS=%s\n' "$SOURCE_TIMEOUT"
-        printf 'MAX_SOURCES_PER_JOB=8\n'
+        printf 'MAX_SOURCES_PER_JOB=%s\n' "$MAX_SOURCES_VALUE"
         printf 'RUN_BUDGET_SECS=120\n'
     } > "$CONFIG"
 }
@@ -148,6 +158,8 @@ END
     FAKE_POLL_HTTP_CODE_VALUE=
     FAKE_SEND_HTTP_CODE_VALUE=
     FAKE_CURL_EXIT_VALUE=0
+    KEYHUB_URL_VALUE=
+    MAX_SOURCES_VALUE=8
     write_config
 }
 
@@ -249,7 +261,20 @@ assert_file_missing "6 live lock does not call server" "$CAPTURE_DIR/events.body
 kill "$live_pid" 2>/dev/null || true
 wait "$live_pid" 2>/dev/null || true
 
-# 7. Stale lock with a dead PID -> run normally.
+# 7. Stale lock with a dead PID and the owner marker -> run normally.
+start_case
+mkdir "$LOCK_DIR"
+sh -c 'exit 0' &
+dead_pid=$!
+wait "$dead_pid" 2>/dev/null || true
+printf '%s\n' "$dead_pid" > "$LOCK_DIR/pid"
+printf '%s\n' "$dead_pid" > "$LOCK_DIR/.keyhub-agent-lock"
+run_agent
+assert_rc "7 stale lock" 0 "$RC"
+assert_file_contains "7 stale lock polls" "$CAPTURE_DIR/events.body" "POLL 10"
+assert_file_missing "7 stale lock is removed" "$LOCK_DIR"
+
+# 7b. Stale directory without the owner marker -> exit 6 and keep it.
 start_case
 mkdir "$LOCK_DIR"
 sh -c 'exit 0' &
@@ -257,8 +282,9 @@ dead_pid=$!
 wait "$dead_pid" 2>/dev/null || true
 printf '%s\n' "$dead_pid" > "$LOCK_DIR/pid"
 run_agent
-assert_rc "7 stale lock" 0 "$RC"
-assert_file_contains "7 stale lock polls" "$CAPTURE_DIR/events.body" "POLL 10"
+assert_rc "7b foreign lock" 6 "$RC"
+assert_file_missing "7b foreign lock does not call server" "$CAPTURE_DIR/events.body"
+assert_dir_exists "7b foreign lock is kept" "$LOCK_DIR"
 
 # 8. Non-executable script -> permission_denied.
 start_case
@@ -519,6 +545,48 @@ run_agent
 assert_rc "22 bad models" 4 "$RC"
 assert_file_contains "22 empty model" "$CAPTURE_DIR/send.body" "ITEM badmodels ERROR bad_format"
 assert_file_contains "22 too many models" "$CAPTURE_DIR/send.body" "ITEM manymodels ERROR bad_format"
+
+# 23. HTTP 426 protocol version error -> exit 2.
+start_case
+FAKE_POLL_HTTP_CODE_VALUE=426
+FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
+ERROR protocol_unsupported
+END
+'
+run_agent
+assert_rc "23 HTTP 426 protocol" 2 "$RC"
+
+# 24. Remote http:// URL -> exit 2 and no server call.
+start_case
+KEYHUB_URL_VALUE=http://example.com
+write_config
+run_agent
+assert_rc "24 remote http" 2 "$RC"
+assert_file_missing "24 remote http does not call server" "$CAPTURE_DIR/events.body"
+
+# 25. Loopback http:// URL -> run normally.
+start_case
+KEYHUB_URL_VALUE=http://127.0.0.1:9
+write_config
+run_agent
+assert_rc "25 loopback http" 0 "$RC"
+assert_file_contains "25 loopback http polls" "$CAPTURE_DIR/events.body" "POLL 10"
+
+# 26. https:// URL -> run normally.
+start_case
+KEYHUB_URL_VALUE=https://example.com
+write_config
+run_agent
+assert_rc "26 https" 0 "$RC"
+assert_file_contains "26 https polls" "$CAPTURE_DIR/events.body" "POLL 10"
+
+# 27. MAX_SOURCES_PER_JOB outside 1..=8 -> exit 2.
+start_case
+MAX_SOURCES_VALUE=9
+write_config
+run_agent
+assert_rc "27 max sources range" 2 "$RC"
+assert_file_missing "27 max sources range does not call server" "$CAPTURE_DIR/events.body"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

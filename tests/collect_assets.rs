@@ -60,6 +60,13 @@ fn collect_js_has_push_confirmation_and_push_run_link() {
 }
 
 #[test]
+fn collect_js_shows_push_preview_before_push() {
+    assert!(assets::COLLECT_JS.contains("/push/preview"));
+    assert!(assets::COLLECT_JS.contains("matching_key_count"));
+    assert!(assets::COLLECT_JS.contains("key_mode"));
+}
+
+#[test]
 fn collect_js_has_batch_auto_refresh() {
     assert!(assets::COLLECT_JS.contains("setTimeout"));
     assert!(assets::COLLECT_JS.contains("stopBatchTimer"));

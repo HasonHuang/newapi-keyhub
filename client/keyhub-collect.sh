@@ -40,6 +40,17 @@ is_uint() {
     esac
 }
 
+check_range() { # name value min max
+    range_name=$1
+    range_value=$2
+    range_min=$3
+    range_max=$4
+    is_uint "$range_value" || config_error "$range_name must be an integer"
+    if [ "$range_value" -lt "$range_min" ] || [ "$range_value" -gt "$range_max" ]; then
+        config_error "$range_name must be in $range_min..=$range_max"
+    fi
+}
+
 valid_key() {
     case "$1" in
         '' | *[!A-Za-z0-9._-]*) return 1 ;;
@@ -146,14 +157,28 @@ drop_cr() {
 
 cleanup() {
     if [ "${LOCK_OWNED:-0}" -eq 1 ]; then
-        owner=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+        owner=$(cat "$LOCK_DIR/.keyhub-agent-lock" 2>/dev/null || true)
         if [ "$owner" = "$$" ]; then
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            remove_lock_dir || true
         fi
     fi
     if [ -n "${WORK_DIR:-}" ]; then
         rm -rf "$WORK_DIR" 2>/dev/null || true
     fi
+}
+
+remove_lock_dir() {
+    case "$LOCK_DIR" in
+        '' | '/' | '.' | '..' | */) return 1 ;;
+    esac
+    [ -O "$LOCK_DIR" ] || return 1
+    [ -f "$LOCK_DIR/.keyhub-agent-lock" ] || return 1
+
+    rm -f "$LOCK_DIR/pid" "$LOCK_DIR/started" "$LOCK_DIR/.keyhub-agent-lock" 2>/dev/null || true
+    if rmdir "$LOCK_DIR" 2>/dev/null; then
+        return 0
+    fi
+    rm -rf "$LOCK_DIR" 2>/dev/null || return 1
 }
 
 load_config() {
@@ -166,18 +191,34 @@ load_config() {
         config_error "KEYHUB_URL and KEYHUB_TOKEN_FILE are required"
     fi
     case "$KEYHUB_URL" in
-        http://* | https://*) ;;
+        https://*) ;;
+        http://*)
+            url_rest=${KEYHUB_URL#http://}
+            url_authority=${url_rest%%[/?#]*}
+            case "$url_authority" in
+                *@*)
+                    config_error "KEYHUB_URL must not contain user info with http://; use https://"
+                    ;;
+            esac
+            case "$url_authority" in
+                localhost | localhost:* | 127.0.0.1 | 127.0.0.1:* | \
+                    \[::1\] | \[::1\]:* | ::1 | ::1:*) ;;
+                *)
+                    config_error "KEYHUB_URL must use https:// for non-loopback hosts"
+                    ;;
+            esac
+            ;;
         *) config_error "KEYHUB_URL must start with http:// or https://" ;;
     esac
     case "$KEYHUB_URL" in
         */) KEYHUB_URL=${KEYHUB_URL%/} ;;
     esac
 
-    is_uint "$POLL_TIMEOUT_MS" || config_error "POLL_TIMEOUT_MS must be an integer"
-    is_uint "$HTTP_TIMEOUT_SECS" || config_error "HTTP_TIMEOUT_SECS must be an integer"
-    is_uint "$SOURCE_TIMEOUT_SECS" || config_error "SOURCE_TIMEOUT_SECS must be an integer"
-    is_uint "$MAX_SOURCES_PER_JOB" || config_error "MAX_SOURCES_PER_JOB must be an integer"
-    is_uint "$RUN_BUDGET_SECS" || config_error "RUN_BUDGET_SECS must be an integer"
+    check_range POLL_TIMEOUT_MS "$POLL_TIMEOUT_MS" 0 25000
+    check_range HTTP_TIMEOUT_SECS "$HTTP_TIMEOUT_SECS" 1 120
+    check_range SOURCE_TIMEOUT_SECS "$SOURCE_TIMEOUT_SECS" 1 30
+    check_range MAX_SOURCES_PER_JOB "$MAX_SOURCES_PER_JOB" 1 8
+    check_range RUN_BUDGET_SECS "$RUN_BUDGET_SECS" 1 3600
 }
 
 read_token() {
@@ -251,7 +292,7 @@ acquire_lock() {
     fi
 
     if [ "$stale" -eq 1 ]; then
-        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        remove_lock_dir || exit 6
         if mkdir "$LOCK_DIR" 2>/dev/null; then
             own_lock
             return 0
@@ -262,6 +303,7 @@ acquire_lock() {
 
 own_lock() {
     printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    printf '%s\n' "$$" > "$LOCK_DIR/.keyhub-agent-lock"
     date +%s > "$LOCK_DIR/started"
     LOCK_OWNED=1
 }
@@ -308,7 +350,8 @@ classify_http() {
         401 | 403) return 3 ;;
         404) return 2 ;;
         409) return 6 ;;
-        426 | 429) return 5 ;;
+        426) return 2 ;;
+        429) return 5 ;;
         5[0-9][0-9]) return 5 ;;
         *) return 5 ;;
     esac

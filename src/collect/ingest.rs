@@ -221,12 +221,11 @@ pub fn apply_result(
     let failed_error = items
         .iter()
         .filter(|item| item.status == ItemStatus::Failed)
-        .find_map(|item| item.error_code.clone())
-        .unwrap_or_else(|| "partial".to_string());
+        .find_map(|item| item.error_code.clone());
     db.set_collect_client_result(
         client.id,
         job_status == JobStatus::Succeeded,
-        Some(&failed_error),
+        failed_error.as_deref(),
         now_ms,
     )?;
 
@@ -497,6 +496,8 @@ mod tests {
         let b = item_for(&applied.items, "b");
         assert_eq!(b.status, ItemStatus::Skipped);
         assert_eq!(b.error_code.as_deref(), Some("missing_item"));
+        let stored = db.collect_client(client.id).unwrap().unwrap();
+        assert_eq!(stored.last_error_code, None);
     }
 
     #[test]

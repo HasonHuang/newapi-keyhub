@@ -1,5 +1,7 @@
 use anyhow::{Result, bail};
 
+use crate::validation::{MAX_MODEL_LEN, MAX_MODELS};
+
 /// One partial update of a source row.
 ///
 /// `None` keeps the stored value. `Some` replaces it.
@@ -41,6 +43,39 @@ pub fn validate_source_key(key: &str) -> Result<()> {
         bail!("来源 key 必须匹配 ^[A-Za-z0-9._-]{{1,64}}$，且不能包含 `..`");
     }
     Ok(())
+}
+
+/// Check and clean one server-authoritative model list.
+///
+/// The list must contain at least one model and at most [`MAX_MODELS`].
+/// Each model is trimmed. It must not be empty, must not contain control
+/// characters, and must be at most [`MAX_MODEL_LEN`] characters. Duplicate
+/// models are removed. The error text always contains `model`.
+pub fn validate_source_models(models: &[String]) -> Result<Vec<String>> {
+    if models.is_empty() {
+        bail!("model must contain at least one model");
+    }
+    if models.len() > MAX_MODELS {
+        bail!("model must contain at most {MAX_MODELS} models");
+    }
+
+    let mut cleaned = Vec::new();
+    for value in models {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            bail!("model must not be empty");
+        }
+        if trimmed.chars().any(char::is_control) {
+            bail!("model must not contain control characters");
+        }
+        if trimmed.chars().count() > MAX_MODEL_LEN {
+            bail!("model must be at most {MAX_MODEL_LEN} characters");
+        }
+        if !cleaned.iter().any(|known| known == trimmed) {
+            cleaned.push(trimmed.to_string());
+        }
+    }
+    Ok(cleaned)
 }
 
 /// Build the default ingest source for one client source.

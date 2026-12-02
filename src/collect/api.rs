@@ -103,6 +103,13 @@ async fn handle_events(
         Err(error) => return Ok(protocol_error(parse_status(error.code), error.code)),
     };
 
+    if !state
+        .collect_hub
+        .allow_poll(client.id, POLL_RATE_LIMIT, POLL_RATE_WINDOW)
+    {
+        return Ok(protocol_error(StatusCode::TOO_MANY_REQUESTS, "bad_request"));
+    }
+
     let now = crate::now_ms();
     let settings = CollectSettings::load(&state.db)?;
     if let Some(version) = request.agent_version.as_deref() {
@@ -125,15 +132,7 @@ async fn handle_events(
         }
     }
 
-    if !state
-        .collect_hub
-        .allow_poll(client.id, POLL_RATE_LIMIT, POLL_RATE_WINDOW)
-    {
-        return Ok(protocol_error(StatusCode::TOO_MANY_REQUESTS, "bad_request"));
-    }
-
     state.db.touch_collect_client_seen(client.id, now)?;
-
     match request.mode {
         PollMode::Check => {
             let sources = state
@@ -269,7 +268,7 @@ async fn send(
         Ok(request) => request,
         Err(error) => {
             return result_response(
-                StatusCode::BAD_REQUEST,
+                parse_status(error.code),
                 &ResultResponse::Error {
                     code: error.code.to_string(),
                 },
@@ -799,6 +798,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rate_limited_poll_does_not_change_client_state() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        let app = crate::api::router(state);
+
+        for _ in 0..POLL_RATE_LIMIT {
+            let (status, _, _) =
+                call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _, body) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            "PROTOCOL 1\nPOLL 0\nAGENT_VERSION 9.9.9\nEND\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+
+        let stored = db.collect_client(client_id).unwrap().unwrap();
+        assert_eq!(stored.agent_version, None);
+    }
+
+    #[tokio::test]
     async fn protocol_version_mismatch_returns_426() {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
@@ -930,6 +954,30 @@ mod tests {
 
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn send_protocol_version_mismatch_returns_426() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let body = "PROTOCOL 2\nRESULT job\nITEM a OK\nKEY\tsk-1\nEND\n";
+        let (status, _, body) = call(&app, SEND, Some(&token), body).await;
+
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(body, "PROTOCOL 1\nERROR protocol_unsupported\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn send_body_over_8k_is_not_a_413() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+        let body = format!("PROTOCOL 1\nRESULT job\n{}\nEND\n", "x".repeat(100_000));
+
+        let (status, _, body) = call(&app, SEND, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
     }
 

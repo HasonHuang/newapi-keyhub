@@ -34,22 +34,18 @@ impl AppState {
         }
 
         match CollectSettings::load(&db) {
-            Ok(settings) => {
-                if settings.enabled {
-                    match runner::recover_orphans(&db, &settings, crate::now_ms()) {
-                        Ok(batches) if !batches.is_empty() => {
-                            tracing::warn!(
-                                batches = batches.len(),
-                                "recovered interrupted collect jobs"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "cannot recover collect jobs");
-                        }
-                    }
+            Ok(settings) => match runner::recover_orphans(&db, &settings, crate::now_ms()) {
+                Ok(batches) if !batches.is_empty() => {
+                    tracing::warn!(
+                        batches = batches.len(),
+                        "recovered interrupted collect jobs"
+                    );
                 }
-            }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "cannot recover collect jobs");
+                }
+            },
             Err(error) => tracing::warn!(%error, "cannot load collect settings"),
         }
 

@@ -1122,35 +1122,71 @@ async function mountBatchDetail(root, id) {
     reload();
   }
 
-  function showPartialConfirm() {
-    const existing = actionBar.querySelector('.collect-push-confirm');
-    if (existing) {
-      existing.hidden = false;
+  async function showPushPreview(triggerButton, isPartial) {
+    const existing = actionBar.querySelector('.collect-push-preview');
+    if (existing) existing.remove();
+    setBusy(triggerButton, true);
+    let preview;
+    try {
+      preview = await adminApi('/push/preview');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      toast(err.message || '无法加载推送预览。', 'error');
       return;
+    } finally {
+      setBusy(triggerButton, false);
     }
-    const confirmBlock = collectEl('div', 'collect-push-confirm');
-    confirmBlock.hidden = true;
-    const checkLabel = document.createElement('label');
-    checkLabel.className = 'check-row';
-    const checkInput = document.createElement('input');
-    checkInput.type = 'checkbox';
-    checkLabel.append(
-      checkInput,
-      document.createTextNode(
-        '本批次存在未完成或跳过的客户端，仍要推送当前全部 active Key？',
-      ),
-    );
+    renderPushPreview(preview, isPartial);
+  }
+
+  function renderPushPreview(preview, isPartial) {
+    const block = collectEl('div', 'collect-push-preview');
+    block.append(collectEl('p', '', '推送预览'));
+    const channels = Array.isArray(preview.channels) ? preview.channels : [];
+    const channelList = document.createElement('ul');
+    if (!channels.length) {
+      channelList.append(collectEl('li', '', '没有匹配的渠道。'));
+    }
+    channels.forEach((channel) => {
+      const name = channel.name ? ` · ${channel.name}` : '';
+      channelList.append(
+        collectEl(
+          'li',
+          '',
+          `渠道 ${channel.channel_id}${name} · 匹配 Key ${channel.matching_key_count} · 写入模式 ${channel.key_mode}`,
+        ),
+      );
+    });
+    const unmatched = Array.isArray(preview.unmatched) ? preview.unmatched.length : 0;
+    block.append(channelList, collectEl('p', '', `未匹配 Key 数量：${unmatched}`));
+
+    let checkInput = null;
+    if (isPartial) {
+      const checkLabel = document.createElement('label');
+      checkLabel.className = 'check-row';
+      checkInput = document.createElement('input');
+      checkInput.type = 'checkbox';
+      checkLabel.append(
+        checkInput,
+        document.createTextNode(
+          '本批次存在未完成或跳过的客户端，仍要推送当前全部 active Key？',
+        ),
+      );
+      block.append(checkLabel);
+    }
+
     const confirmButton = button('确认推送', 'btn-primary', async () => {
-      if (!checkInput.checked) return;
-      await push({ confirm_partial: true }, confirmButton);
+      if (checkInput && !checkInput.checked) return;
+      await push({ confirm_partial: isPartial }, confirmButton);
     });
-    confirmButton.disabled = true;
-    checkInput.addEventListener('change', () => {
-      confirmButton.disabled = !checkInput.checked;
-    });
-    confirmBlock.append(checkLabel, confirmButton);
-    actionBar.append(confirmBlock);
-    confirmBlock.hidden = false;
+    if (checkInput) {
+      confirmButton.disabled = true;
+      checkInput.addEventListener('change', () => {
+        confirmButton.disabled = !checkInput.checked;
+      });
+    }
+    block.append(confirmButton);
+    actionBar.append(block);
   }
 
   async function push(payload, triggerButton) {
@@ -1164,7 +1200,7 @@ async function mountBatchDetail(root, id) {
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
       if (err instanceof ApiError && err.code === 'confirm_partial_required') {
-        showPartialConfirm();
+        await showPushPreview(triggerButton, true);
         statusNode.textContent = '本批次需要确认后才能推送。';
         return;
       }
@@ -1218,11 +1254,7 @@ async function mountBatchDetail(root, id) {
 
     if (batch.status === 'success' || batch.status === 'partial') {
       const pushButton = button('推送到 NewAPI', 'btn-primary', async () => {
-        if (batch.status === 'partial') {
-          showPartialConfirm();
-          return;
-        }
-        await push({ confirm_partial: false }, pushButton);
+        await showPushPreview(pushButton, batch.status === 'partial');
       });
       actionButtons.append(pushButton);
     } else {

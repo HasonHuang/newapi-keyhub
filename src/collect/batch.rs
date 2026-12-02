@@ -453,6 +453,23 @@ mod tests {
     }
 
     #[test]
+    fn job_snapshot_never_exceeds_the_protocol_item_limit() {
+        let db = Db::in_memory().unwrap();
+        db.set_setting("collect_max_sources_per_job", "9").unwrap();
+        let settings = CollectSettings::load(&db).unwrap();
+        assert_eq!(settings.max_sources_per_job, 8);
+
+        let client = new_client(&db, "cli_a", 1);
+        for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            enable_source(&db, client.id, key);
+        }
+        let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 100).unwrap();
+
+        assert_eq!(creation.jobs.len(), 1);
+        assert_eq!(creation.jobs[0].requested_sources.len(), 8);
+    }
+
+    #[test]
     fn incident_event_is_persisted_and_listed() {
         let db = Db::in_memory().unwrap();
         db.insert_collect_event(&NewCollectEvent {
