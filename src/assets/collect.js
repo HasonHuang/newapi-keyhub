@@ -3,10 +3,11 @@
 /* Collect clients UI. Classic script. Defines window.CollectUI. */
 
 const COLLECT_SVG_NS = 'http://www.w3.org/2000/svg';
-const COLLECT_BATCH_PLACEHOLDER = '采集批次页面将在下一步实现。';
 
 let collectClientsMount = 0;
 let collectDetailMount = 0;
+let collectBatchMount = 0;
+let collectBatchTimer = null;
 
 /* ---------- Helpers ---------- */
 
@@ -84,6 +85,62 @@ function collectBoolBadge(value, trueLabel, falseLabel) {
 
 function collectJoin(values, separator = ', ') {
   return Array.isArray(values) && values.length ? values.join(separator) : '—';
+}
+
+function fmtTime(ms) {
+  return ms === null || ms === undefined ? '—' : new Date(ms).toLocaleString();
+}
+
+function statusClass(status) {
+  switch (status) {
+    case 'queued':
+      return 'badge badge-queued';
+    case 'running':
+      return 'badge badge-running';
+    case 'delivered':
+      return 'badge badge-info';
+    case 'success':
+    case 'succeeded':
+      return 'badge badge-success';
+    case 'partial':
+      return 'badge badge-partial';
+    case 'failed':
+      return 'badge badge-failed';
+    case 'canceled':
+      return 'badge badge-canceled';
+    case 'expired':
+      return 'badge badge-expired';
+    default:
+      return 'badge badge-muted';
+  }
+}
+
+function badge(status) {
+  const label = status === null || status === undefined ? '—' : String(status);
+  return collectEl('span', statusClass(status), label);
+}
+
+function section(title) {
+  const node = collectEl('section', 'panel');
+  const head = collectEl('header', 'panel-head');
+  head.append(collectEl('h2', '', title));
+  node.append(head);
+  return node;
+}
+
+function button(label, variant, onClick) {
+  const node = collectEl('button', `btn ${variant || 'btn-secondary'}`, label);
+  node.type = 'button';
+  if (onClick) node.addEventListener('click', onClick);
+  return node;
+}
+
+function stopBatchTimer() {
+  if (collectBatchTimer !== null) {
+    window.clearTimeout(collectBatchTimer);
+    collectBatchTimer = null;
+  }
+  collectBatchMount += 1;
 }
 
 function collectConfirm({ title, message, confirmLabel = '确认', danger = false }) {
@@ -686,17 +743,559 @@ function collectSourceEditRow(root, client, source, index) {
   return row;
 }
 
-/* ---------- Batch placeholders ---------- */
+/* ---------- Batches view ---------- */
 
-function mountBatches(root) {
+async function mountBatches(root) {
   if (!root) return;
-  root.replaceChildren(collectEl('p', 'table-placeholder', COLLECT_BATCH_PLACEHOLDER));
+  stopBatchTimer();
+  const mountSeq = collectBatchMount;
+  root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
+
+  let clients;
+  let batches;
+  try {
+    const results = await Promise.all([
+      adminApi('/collect/clients'),
+      adminApi('/collect/batches?limit=50&offset=0'),
+    ]);
+    clients = Array.isArray(results[0]) ? results[0] : [];
+    batches = results[1] && Array.isArray(results[1].items) ? results[1].items : [];
+  } catch (err) {
+    if (mountSeq !== collectBatchMount) return;
+    if (err instanceof ApiError && err.status === 401) return;
+    root.replaceChildren(collectEl('p', 'form-error', err.message || '加载失败。'));
+    return;
+  }
+  if (mountSeq !== collectBatchMount) return;
+  root.replaceChildren();
+
+  let createPanel;
+  const toolbar = collectEl('div', 'toolbar');
+  const toolbarFields = collectEl('div', 'toolbar-fields');
+  toolbarFields.append(collectEl('p', 'muted', '发起主动采集，查看批次状态并推送。'));
+  const toolbarActions = collectEl('div', 'toolbar-actions');
+  const createButton = button('新增批次', 'btn-primary', () => {
+    createPanel.hidden = !createPanel.hidden;
+    if (!createPanel.hidden) {
+      window.setTimeout(() => {
+        const input = $('#collect-batch-label');
+        if (input) input.focus();
+      }, 30);
+    }
+  });
+  const refreshButton = button('刷新', 'btn-secondary', () => {
+    refresh();
+  });
+  toolbarActions.append(createButton, refreshButton);
+  toolbar.append(toolbarFields, toolbarActions);
+
+  createPanel = section('新增采集批次');
+  createPanel.hidden = true;
+  const form = collectEl('div', 'collect-form');
+  const grid = collectEl('div', 'collect-grid');
+
+  const labelField = collectEl('div', 'field');
+  const labelLabel = collectEl('label', '', '标签');
+  labelLabel.htmlFor = 'collect-batch-label';
+  const labelInput = document.createElement('input');
+  labelInput.id = 'collect-batch-label';
+  labelInput.name = 'label';
+  labelInput.maxLength = 100;
+  labelInput.autocomplete = 'off';
+  labelInput.spellcheck = false;
+  labelField.append(labelLabel, labelInput);
+  labelField.append(collectEl('p', 'field-hint', '可选，最多 100 个字符。'));
+
+  const sourceField = collectEl('div', 'field');
+  const sourceLabel = collectEl('label', '', '来源（逗号分隔）');
+  sourceLabel.htmlFor = 'collect-batch-sources';
+  const sourceInput = document.createElement('input');
+  sourceInput.id = 'collect-batch-sources';
+  sourceInput.name = 'source_keys';
+  sourceInput.autocomplete = 'off';
+  sourceInput.spellcheck = false;
+  sourceInput.placeholder = '例如 src-a, src-b';
+  sourceField.append(sourceLabel, sourceInput);
+  sourceField.append(collectEl('p', 'field-hint', '可选。留空表示全部来源。'));
+
+  grid.append(labelField, sourceField);
+
+  const clientsField = collectEl('fieldset', 'collect-clients-fieldset');
+  clientsField.append(collectEl('legend', '', '客户端'));
+  const clientOptions = collectEl('div', 'collect-client-options');
+  const checkboxes = [];
+  clients.forEach((client) => {
+    const option = collectEl('label', 'field-check');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = String(client.id);
+    input.disabled = client.status !== 'active';
+    const suffix =
+      client.status === 'disabled'
+        ? ' (已禁用)'
+        : client.status === 'revoked'
+          ? ' (已吊销)'
+          : '';
+    input.addEventListener('change', updateSubmit);
+    checkboxes.push(input);
+    if (input.disabled) option.classList.add('is-disabled');
+    option.append(
+      input,
+      document.createTextNode(`${client.name} (${client.slug})${suffix}`),
+    );
+    clientOptions.append(option);
+  });
+  if (!clients.length) clientOptions.append(collectEl('p', 'muted', '还没有采集客户端。'));
+  clientsField.append(clientOptions);
+
+  const errorNode = collectEl('p', 'field-error', '');
+  errorNode.setAttribute('role', 'alert');
+  errorNode.hidden = true;
+  const summaryNode = collectEl('div', 'collect-batch-summary');
+  summaryNode.hidden = true;
+
+  const formActions = collectEl('div', 'form-actions');
+  const submitButton = button('创建批次', 'btn-primary', createBatch);
+  formActions.append(submitButton);
+
+  form.append(grid, clientsField, errorNode, summaryNode, formActions);
+  createPanel.append(form);
+
+  const listPanel = section('采集批次');
+  const listScroll = collectEl('div', 'table-scroll');
+  const listTable = collectEl('table', 'data-table');
+  listTable.append(collectEl('caption', 'sr-only', '采集批次'));
+  const listHead = document.createElement('thead');
+  const listHeadRow = document.createElement('tr');
+  [
+    '批次',
+    '标签',
+    '触发',
+    '状态',
+    '客户端（成功/失败/跳过/总数）',
+    '创建时间',
+    '完成时间',
+    '推送',
+  ].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    listHeadRow.append(th);
+  });
+  listHead.append(listHeadRow);
+  const listBody = document.createElement('tbody');
+  listTable.append(listHead, listBody);
+  listScroll.append(listTable);
+  listPanel.append(listScroll);
+
+  root.append(toolbar, createPanel, listPanel);
+  updateSubmit();
+  renderList(batches);
+
+  function updateSubmit() {
+    submitButton.disabled = checkboxes.every((input) => !input.checked);
+  }
+
+  function renderList(items) {
+    listBody.replaceChildren();
+    if (!items.length) {
+      listBody.append(collectPlaceholderRow(8, '还没有采集批次。'));
+      return;
+    }
+    items.forEach((batch) => {
+      const row = document.createElement('tr');
+      const batchCell = document.createElement('td');
+      const link = collectEl('a', 'mono', `#${batch.id}`);
+      link.href = `#/collect-batches/${batch.id}`;
+      batchCell.append(link);
+      const statusCell = document.createElement('td');
+      statusCell.append(badge(batch.status));
+      row.append(
+        batchCell,
+        collectTextCell(batch.label || '—'),
+        collectTextCell(batch.trigger || '—'),
+        statusCell,
+        collectTextCell(
+          `${batch.clients_ok} / ${batch.clients_failed} / ${batch.clients_skipped} / ${batch.clients_total}`,
+        ),
+        collectTextCell(fmtTime(batch.created_at_ms)),
+        collectTextCell(fmtTime(batch.finished_at_ms)),
+        collectTextCell(
+          batch.push_run_id === null || batch.push_run_id === undefined
+            ? '—'
+            : `#${batch.push_run_id}`,
+        ),
+      );
+      listBody.append(row);
+    });
+  }
+
+  async function refresh() {
+    if (mountSeq !== collectBatchMount) return;
+    setBusy(refreshButton, true);
+    try {
+      const data = await adminApi('/collect/batches?limit=50&offset=0');
+      if (mountSeq !== collectBatchMount) return;
+      renderList(data && Array.isArray(data.items) ? data.items : []);
+    } catch (err) {
+      if (mountSeq !== collectBatchMount) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      toast(err.message || '刷新失败。', 'error');
+    } finally {
+      if (mountSeq === collectBatchMount) setBusy(refreshButton, false);
+    }
+  }
+
+  async function createBatch() {
+    errorNode.hidden = true;
+    const clientIds = checkboxes
+      .filter((input) => input.checked)
+      .map((input) => Number(input.value));
+    if (!clientIds.length) return;
+    const label = labelInput.value.trim();
+    const sourceKeys = sourceInput.value
+      .split(',')
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    setBusy(submitButton, true);
+    try {
+      const created = await adminApi('/collect/batches', {
+        method: 'POST',
+        body: {
+          label: label || null,
+          client_ids: clientIds,
+          source_keys: sourceKeys.length ? sourceKeys : null,
+        },
+      });
+      const jobs = Array.isArray(created.jobs) ? created.jobs : [];
+      const skipped = Array.isArray(created.skipped) ? created.skipped : [];
+      summaryNode.replaceChildren();
+      summaryNode.hidden = false;
+      summaryNode.append(
+        collectEl(
+          'p',
+          'field-success',
+          `已创建 #${created.batch.id}：任务 ${jobs.length}，跳过 ${skipped.length}。`,
+        ),
+      );
+      skipped.forEach((item) => {
+        summaryNode.append(collectEl('p', 'muted', `${item.client_id}: ${item.reason}`));
+      });
+      labelInput.value = '';
+      sourceInput.value = '';
+      checkboxes.forEach((input) => {
+        input.checked = false;
+      });
+      await refresh();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      errorNode.textContent = err.message || '创建失败。';
+      errorNode.hidden = false;
+    } finally {
+      setBusy(submitButton, false);
+      updateSubmit();
+    }
+  }
 }
 
-function mountBatchDetail(root, id) {
+/* ---------- Batch detail ---------- */
+
+async function mountBatchDetail(root, id) {
   if (!root) return;
-  void id;
-  root.replaceChildren(collectEl('p', 'table-placeholder', COLLECT_BATCH_PLACEHOLDER));
+  stopBatchTimer();
+  const mountSeq = collectBatchMount;
+  root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
+
+  let detail;
+  try {
+    detail = await adminApi(`/collect/batches/${id}`);
+  } catch (err) {
+    if (mountSeq !== collectBatchMount) return;
+    if (err instanceof ApiError && err.status === 401) return;
+    root.replaceChildren();
+    if (err instanceof ApiError && err.status === 404) {
+      root.append(collectEl('p', 'table-placeholder', '批次不存在。'));
+    } else {
+      root.append(collectEl('p', 'form-error', err.message || '加载失败。'));
+    }
+    return;
+  }
+  if (mountSeq !== collectBatchMount) return;
+
+  const batch = detail.batch;
+  const jobs = Array.isArray(detail.jobs) ? detail.jobs : [];
+  root.replaceChildren();
+
+  const toolbar = collectEl('div', 'toolbar');
+  const toolbarFields = collectEl('div', 'toolbar-fields');
+  toolbarFields.append(
+    button('返回列表', 'btn-ghost', () => {
+      location.hash = '#/collect-batches';
+    }),
+  );
+  toolbar.append(toolbarFields);
+
+  const infoPanel = collectEl('section', 'panel');
+  const infoHead = collectEl('header', 'panel-head');
+  const infoHeading = collectEl('div');
+  const title = batch.label ? `批次 #${batch.id} · ${batch.label}` : `批次 #${batch.id}`;
+  infoHeading.append(
+    collectEl('h2', '', title),
+    collectEl(
+      'p',
+      '',
+      `触发 ${batch.trigger || '—'}${batch.requested_by ? ` · 发起人 ${batch.requested_by}` : ''}`,
+    ),
+  );
+  infoHead.append(infoHeading, badge(batch.status));
+  const infoList = document.createElement('dl');
+  infoList.className = 'mini-list';
+  collectDefinition(infoList, '成功', String(batch.clients_ok));
+  collectDefinition(infoList, '失败', String(batch.clients_failed));
+  collectDefinition(infoList, '跳过', String(batch.clients_skipped));
+  collectDefinition(infoList, '总数', String(batch.clients_total));
+  collectDefinition(infoList, '创建时间', fmtTime(batch.created_at_ms));
+  collectDefinition(infoList, '完成时间', fmtTime(batch.finished_at_ms));
+  if (batch.note) collectDefinition(infoList, '备注', batch.note);
+  infoPanel.append(infoHead, infoList);
+
+  const actionBar = collectEl('div', 'toolbar');
+  const actionFields = collectEl('div', 'toolbar-fields');
+  const statusNode = collectEl('p', 'muted', '');
+  actionFields.append(statusNode);
+  const actionButtons = collectEl('div', 'toolbar-actions');
+  actionBar.append(actionFields, actionButtons);
+
+  const jobsPanel = section('任务结果');
+  const jobsScroll = collectEl('div', 'table-scroll');
+  const jobsTable = collectEl('table', 'data-table');
+  jobsTable.append(collectEl('caption', 'sr-only', '采集任务'));
+  const jobsHead = document.createElement('thead');
+  const jobsHeadRow = document.createElement('tr');
+  [
+    '客户端',
+    'job_uid',
+    '状态',
+    '尝试',
+    '送达时间',
+    '截止时间',
+    '完成时间',
+    '错误码',
+  ].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    jobsHeadRow.append(th);
+  });
+  jobsHead.append(jobsHeadRow);
+  const jobsBody = document.createElement('tbody');
+  if (!jobs.length) {
+    jobsBody.append(collectPlaceholderRow(8, '没有任务。'));
+  } else {
+    jobs.forEach((entry) => {
+      renderJobRows(jobsBody, entry);
+    });
+  }
+  jobsTable.append(jobsHead, jobsBody);
+  jobsScroll.append(jobsTable);
+  jobsPanel.append(jobsScroll);
+
+  root.append(toolbar, infoPanel, actionBar, jobsPanel);
+  renderActions();
+
+  if (
+    (batch.status === 'queued' || batch.status === 'running') &&
+    !document.hidden
+  ) {
+    collectBatchTimer = window.setTimeout(() => {
+      collectBatchTimer = null;
+      if (mountSeq !== collectBatchMount) return;
+      mountBatchDetail(root, id);
+    }, 3000);
+  }
+
+  function reload() {
+    return mountBatchDetail(root, id);
+  }
+
+  function renderPushSuccess(summary) {
+    const message = `推送完成：run #${summary.run.id}，状态 ${summary.run.status}。`;
+    toast(message);
+    reload();
+  }
+
+  function showPartialConfirm() {
+    const existing = actionBar.querySelector('.collect-push-confirm');
+    if (existing) {
+      existing.hidden = false;
+      return;
+    }
+    const confirmBlock = collectEl('div', 'collect-push-confirm');
+    confirmBlock.hidden = true;
+    const checkLabel = document.createElement('label');
+    checkLabel.className = 'check-row';
+    const checkInput = document.createElement('input');
+    checkInput.type = 'checkbox';
+    checkLabel.append(
+      checkInput,
+      document.createTextNode(
+        '本批次存在未完成或跳过的客户端，仍要推送当前全部 active Key？',
+      ),
+    );
+    const confirmButton = button('确认推送', 'btn-primary', async () => {
+      if (!checkInput.checked) return;
+      await push({ confirm_partial: true }, confirmButton);
+    });
+    confirmButton.disabled = true;
+    checkInput.addEventListener('change', () => {
+      confirmButton.disabled = !checkInput.checked;
+    });
+    confirmBlock.append(checkLabel, confirmButton);
+    actionBar.append(confirmBlock);
+    confirmBlock.hidden = false;
+  }
+
+  async function push(payload, triggerButton) {
+    setBusy(triggerButton, true);
+    try {
+      const summary = await adminApi(`/collect/batches/${id}/push`, {
+        method: 'POST',
+        body: payload,
+      });
+      renderPushSuccess(summary);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      if (err instanceof ApiError && err.code === 'confirm_partial_required') {
+        showPartialConfirm();
+        statusNode.textContent = '本批次需要确认后才能推送。';
+        return;
+      }
+      toast(err.message || '推送失败。', 'error');
+    } finally {
+      setBusy(triggerButton, false);
+    }
+  }
+
+  function renderActions() {
+    const hasRetryable = jobs.some(
+      (entry) =>
+        entry.job && (entry.job.status === 'failed' || entry.job.status === 'expired'),
+    );
+    if (hasRetryable) {
+      const retryButton = button('重试失败客户端', 'btn-secondary', async () => {
+        setBusy(retryButton, true);
+        try {
+          const created = await adminApi(`/collect/batches/${id}/retry`, {
+            method: 'POST',
+          });
+          toast(`已创建重试批次 #${created.batch.id}。`);
+          location.hash = `#/collect-batches/${created.batch.id}`;
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) return;
+          toast(err.message || '重试失败。', 'error');
+        } finally {
+          setBusy(retryButton, false);
+        }
+      });
+      actionButtons.append(retryButton);
+    }
+
+    if (batch.status === 'queued' || batch.status === 'running') {
+      const cancelButton = button('取消批次', 'btn-danger-ghost', async () => {
+        if (!window.confirm('确定取消这个批次吗？')) return;
+        setBusy(cancelButton, true);
+        try {
+          await adminApi(`/collect/batches/${id}/cancel`, { method: 'POST' });
+          toast('批次已取消。');
+          await reload();
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) return;
+          toast(err.message || '取消失败。', 'error');
+        } finally {
+          setBusy(cancelButton, false);
+        }
+      });
+      actionButtons.append(cancelButton);
+    }
+
+    if (batch.status === 'success' || batch.status === 'partial') {
+      const pushButton = button('推送到 NewAPI', 'btn-primary', async () => {
+        if (batch.status === 'partial') {
+          showPartialConfirm();
+          return;
+        }
+        await push({ confirm_partial: false }, pushButton);
+      });
+      actionButtons.append(pushButton);
+    } else {
+      const disabledPush = button('推送到 NewAPI', 'btn-secondary', null);
+      disabledPush.disabled = true;
+      disabledPush.title =
+        batch.status === 'queued' || batch.status === 'running'
+          ? '批次尚未完成，完成后再推送。'
+          : '该批次的最终状态不能推送。';
+      disabledPush.setAttribute('aria-label', disabledPush.title);
+      actionButtons.append(disabledPush);
+    }
+  }
 }
 
+function renderJobRows(tbody, entry) {
+  const job = entry.job || {};
+  const items = Array.isArray(entry.items) ? entry.items : [];
+  const row = document.createElement('tr');
+  const statusCell = document.createElement('td');
+  statusCell.append(badge(job.status));
+  row.append(
+    collectTextCell(String(job.client_id)),
+    collectTextCell(job.job_uid || '—', 'mono'),
+    statusCell,
+    collectTextCell(String(job.attempt)),
+    collectTextCell(fmtTime(job.delivered_at_ms)),
+    collectTextCell(fmtTime(job.deadline_at_ms)),
+    collectTextCell(fmtTime(job.finished_at_ms)),
+    collectTextCell(job.error_code || '—'),
+  );
+
+  const itemsRow = document.createElement('tr');
+  itemsRow.className = 'collect-job-items-row';
+  const itemsCell = document.createElement('td');
+  itemsCell.colSpan = 8;
+  itemsCell.append(renderJobItems(items));
+  itemsRow.append(itemsCell);
+  tbody.append(row, itemsRow);
+}
+
+function renderJobItems(items) {
+  const table = collectEl('table', 'data-table collect-items-table');
+  table.append(collectEl('caption', 'sr-only', '采集结果'));
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['source_key', '状态', '错误码', 'Key 指纹', 'models'].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    headRow.append(th);
+  });
+  thead.append(headRow);
+  const tbody = document.createElement('tbody');
+  if (!items.length) {
+    tbody.append(collectPlaceholderRow(5, '没有结果项。'));
+  } else {
+    items.forEach((item) => {
+      const row = document.createElement('tr');
+      const statusCell = document.createElement('td');
+      statusCell.append(badge(item.status));
+      row.append(
+        collectTextCell(item.source_key || '—', 'mono'),
+        statusCell,
+        collectTextCell(item.error_code || '—'),
+        collectTextCell(item.key_fingerprint || '—', 'mono'),
+        collectTextCell(collectJoin(item.models)),
+      );
+      tbody.append(row);
+    });
+  }
+  table.append(thead, tbody);
+  return table;
+}
+
+window.addEventListener('hashchange', stopBatchTimer);
 window.CollectUI = { mountClients, mountBatches, mountBatchDetail };

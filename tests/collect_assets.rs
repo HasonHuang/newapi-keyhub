@@ -47,6 +47,30 @@ fn collect_js_assigns_all_mount_functions() {
 }
 
 #[test]
+fn collect_js_has_batch_flow() {
+    assert!(assets::COLLECT_JS.contains("mountBatches"));
+    assert!(assets::COLLECT_JS.contains("mountBatchDetail"));
+    assert!(assets::COLLECT_JS.contains("confirm_partial"));
+}
+
+#[test]
+fn collect_js_has_push_confirmation_and_push_run_link() {
+    assert!(assets::COLLECT_JS.contains("confirm_partial"));
+    assert!(assets::COLLECT_JS.contains("push_run_id"));
+}
+
+#[test]
+fn collect_js_has_batch_auto_refresh() {
+    assert!(assets::COLLECT_JS.contains("setTimeout"));
+    assert!(assets::COLLECT_JS.contains("stopBatchTimer"));
+}
+
+#[test]
+fn collect_js_navigates_to_retry_batch() {
+    assert!(assets::COLLECT_JS.contains("#/collect-batches/"));
+}
+
+#[test]
 fn collect_js_has_no_inner_html_assignment() {
     assert!(!assets::COLLECT_JS.contains(".innerHTML ="));
     assert!(!assets::COLLECT_JS.contains(".innerHTML="));
