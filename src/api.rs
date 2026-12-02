@@ -51,6 +51,7 @@ pub fn router(state: AppState) -> Router {
             "/channels/{id}/approval",
             put(approve_channel).delete(revoke_approval),
         )
+        .merge(crate::collect::admin::admin_router(state.clone()))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
 
     let ingest = Router::new()
@@ -82,12 +83,12 @@ pub fn router(state: AppState) -> Router {
 /* ---------- Envelopes and errors ---------- */
 
 #[derive(Serialize)]
-struct SuccessEnvelope<T> {
+pub(crate) struct SuccessEnvelope<T> {
     ok: bool,
     data: T,
 }
 
-fn ok<T: Serialize>(data: T) -> Json<SuccessEnvelope<T>> {
+pub(crate) fn ok<T: Serialize>(data: T) -> Json<SuccessEnvelope<T>> {
     Json(SuccessEnvelope { ok: true, data })
 }
 
@@ -106,7 +107,7 @@ struct ErrorInfo {
 }
 
 #[derive(Debug, Clone)]
-pub struct ApiError {
+pub(crate) struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
@@ -114,7 +115,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -123,24 +124,24 @@ impl ApiError {
         }
     }
 
-    fn with_field(mut self, field: &'static str) -> Self {
+    pub(crate) fn with_field(mut self, field: &'static str) -> Self {
         self.field = Some(field);
         self
     }
 
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
     }
 
-    fn unauthorized(message: impl Into<String>) -> Self {
+    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 
-    fn not_found(message: impl Into<String>) -> Self {
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
     }
 
-    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, message)
     }
 
@@ -156,7 +157,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_GATEWAY, "newapi_error", message)
     }
 
-    fn internal(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
         tracing::error!(%error, "request failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -180,7 +181,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<Json<SuccessEnvelope<T>>, ApiError>;
+pub(crate) type ApiResult<T> = Result<Json<SuccessEnvelope<T>>, ApiError>;
 
 fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     body.map(|Json(value)| value)

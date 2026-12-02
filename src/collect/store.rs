@@ -105,6 +105,44 @@ impl Db {
         })
     }
 
+    /// Apply one partial client update.
+    ///
+    /// `None` keeps the stored value. Returns `None` when the client does not
+    /// exist. A `Revoked` status records `revoked_at_ms` one time.
+    pub fn update_collect_client(
+        &self,
+        client_id: i64,
+        name: Option<&str>,
+        poll_interval_secs: Option<i64>,
+        status: Option<ClientStatus>,
+        now_ms: i64,
+    ) -> Result<Option<CollectClient>> {
+        self.with_conn(|conn| {
+            let status = status.map(|value| value.as_str());
+            conn.execute(
+                "UPDATE collect_clients
+                    SET name = COALESCE(?2, name),
+                        poll_interval_secs = COALESCE(?3, poll_interval_secs),
+                        status = COALESCE(?4, status),
+                        revoked_at_ms = CASE
+                            WHEN ?4 = 'revoked' THEN COALESCE(revoked_at_ms, ?5)
+                            WHEN ?4 IS NOT NULL THEN NULL
+                            ELSE revoked_at_ms
+                        END,
+                        updated_at_ms = ?5
+                  WHERE id = ?1",
+                params![client_id, name, poll_interval_secs, status, now_ms],
+            )?;
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_clients WHERE id = ?1",
+                    params![client_id],
+                    map_collect_client,
+                )
+                .optional()?)
+        })
+    }
+
     /// Set the client status and return whether a row changed.
     ///
     /// A `Revoked` status records `revoked_at_ms` one time. Any other status
