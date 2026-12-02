@@ -1,0 +1,648 @@
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Extension, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+
+use crate::collect::auth::authenticate;
+use crate::collect::hub::WaitError;
+use crate::collect::model::{ClientStatus, CollectClient};
+use crate::collect::protocol::{
+    CheckSource, JobSource, PollMode, PollResponse, parse_poll_request, render_poll_response,
+};
+use crate::collect::runner::{DeliverableJob, take_next_job};
+use crate::collect::settings::CollectSettings;
+use crate::state::AppState;
+
+const POLL_BODY_LIMIT: usize = 8 * 1024;
+const ROUTER_BODY_LIMIT: usize = 128 * 1024;
+const POLL_RATE_LIMIT: usize = 20;
+const POLL_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Build the agent router. The caller nests it under `/api/agent/v1`.
+pub fn agent_router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/events", post(events))
+        .route("/send", post(send_stub))
+        .layer(DefaultBodyLimit::max(ROUTER_BODY_LIMIT))
+        .route_layer(middleware::from_fn_with_state(state, require_agent))
+}
+
+async fn require_agent(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let settings = match CollectSettings::load(&state.db) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::error!(%error, "cannot load collect settings");
+            return protocol_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    if !settings.enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(token) = crate::api::bearer_token(request.headers()) else {
+        return protocol_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    match authenticate(&state.db, &token) {
+        Ok(Some(client)) if client.status == ClientStatus::Disabled => {
+            protocol_error(StatusCode::FORBIDDEN, "disabled")
+        }
+        Ok(Some(client)) => {
+            request.extensions_mut().insert(client);
+            next.run(request).await
+        }
+        Ok(None) => protocol_error(StatusCode::UNAUTHORIZED, "unauthorized"),
+        Err(error) => {
+            tracing::error!(%error, "cannot authenticate collect client");
+            protocol_error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+async fn events(
+    State(state): State<AppState>,
+    Extension(client): Extension<CollectClient>,
+    body: Bytes,
+) -> Response {
+    match handle_events(&state, &client, &body).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "agent request failed");
+            protocol_error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+async fn handle_events(
+    state: &AppState,
+    client: &CollectClient,
+    body: &[u8],
+) -> anyhow::Result<Response> {
+    if body.len() > POLL_BODY_LIMIT {
+        return Ok(protocol_error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request"));
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Ok(protocol_error(StatusCode::BAD_REQUEST, "bad_request"));
+    };
+    let request = match parse_poll_request(text) {
+        Ok(request) => request,
+        Err(error) => return Ok(protocol_error(parse_status(error.code), error.code)),
+    };
+
+    let now = crate::now_ms();
+    let settings = CollectSettings::load(&state.db)?;
+    if let Some(version) = request.agent_version.as_deref() {
+        state
+            .db
+            .set_collect_client_agent_version(client.id, version, now)?;
+    }
+
+    let reported = request.sources.clone();
+    if let Some(sources) = &reported {
+        if sources.is_empty() {
+            state
+                .db
+                .mark_all_collect_sources_unavailable(client.id, now)?;
+        } else {
+            state.db.upsert_collect_sources(client.id, sources, now)?;
+            state
+                .db
+                .mark_collect_sources_missing(client.id, sources, now)?;
+        }
+    }
+
+    if !state
+        .collect_hub
+        .allow_poll(client.id, POLL_RATE_LIMIT, POLL_RATE_WINDOW)
+    {
+        return Ok(protocol_error(StatusCode::TOO_MANY_REQUESTS, "bad_request"));
+    }
+
+    state.db.touch_collect_client_seen(client.id, now)?;
+
+    let current_sources: Vec<String> = match &reported {
+        Some(sources) => sources.clone(),
+        None => state
+            .db
+            .list_collect_sources(client.id)?
+            .into_iter()
+            .filter(|source| source.available)
+            .map(|source| source.source_key)
+            .collect(),
+    };
+
+    match request.mode {
+        PollMode::Check => {
+            let sources = state
+                .db
+                .list_collect_sources(client.id)?
+                .into_iter()
+                .map(|source| CheckSource {
+                    source_key: source.source_key,
+                    available: source.available,
+                })
+                .collect();
+            let response = PollResponse::Check {
+                client_slug: client.slug.clone(),
+                status: client.status.to_string(),
+                sources,
+            };
+            Ok(protocol_response(
+                StatusCode::OK,
+                render_poll_response(&response),
+            ))
+        }
+        PollMode::Poll => {
+            let guard = match state.collect_hub.begin_wait(client.id) {
+                Ok(guard) => guard,
+                Err(WaitError::AlreadyPolling) => {
+                    return Ok(protocol_error(StatusCode::CONFLICT, "already_polling"));
+                }
+            };
+
+            let first = take_next_job(&state.db, client.id, &current_sources, &settings, now)?;
+            if let Some(deliverable) = first {
+                let response = collect_response(&deliverable);
+                drop(guard);
+                return Ok(response);
+            }
+            if request.wait_ms == 0 {
+                let response = idle_response();
+                drop(guard);
+                return Ok(response);
+            }
+
+            let wait = Duration::from_millis(request.wait_ms.min(settings.poll_timeout_ms));
+            guard.wait(wait).await;
+
+            let second = take_next_job(
+                &state.db,
+                client.id,
+                &current_sources,
+                &settings,
+                crate::now_ms(),
+            )?;
+            match second {
+                Some(deliverable) => Ok(collect_response(&deliverable)),
+                None => Ok(idle_response()),
+            }
+        }
+    }
+}
+
+async fn send_stub() -> Response {
+    protocol_error(StatusCode::NOT_IMPLEMENTED, "internal")
+}
+
+fn idle_response() -> Response {
+    protocol_response(StatusCode::OK, render_poll_response(&PollResponse::Idle))
+}
+
+fn collect_response(deliverable: &DeliverableJob) -> Response {
+    let sources = deliverable
+        .sources
+        .iter()
+        .map(|source| JobSource {
+            source_key: source.source_key.clone(),
+            timeout_ms: source.timeout_ms,
+        })
+        .collect();
+    let response = PollResponse::Collect {
+        batch_id: deliverable.job.batch_id.unwrap_or(0),
+        job_uid: deliverable.job.job_uid.clone(),
+        budget_ms: deliverable.budget_ms,
+        deadline_ms: deliverable.job.deadline_at_ms,
+        sources,
+    };
+    protocol_response(StatusCode::OK, render_poll_response(&response))
+}
+
+fn parse_status(code: &str) -> StatusCode {
+    if code == "protocol_unsupported" {
+        StatusCode::UPGRADE_REQUIRED
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+fn protocol_response(status: StatusCode, body: String) -> Response {
+    let mut response = (status, body).into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn protocol_error(status: StatusCode, code: &str) -> Response {
+    protocol_response(
+        status,
+        render_poll_response(&PollResponse::Error {
+            code: code.to_string(),
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::header::{AUTHORIZATION, HeaderMap};
+    use axum::http::{Method, Request as HttpRequest};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::collect::auth::{NewCollectClient, create_client};
+    use crate::collect::batch::{NewBatch, create_batch};
+    use crate::collect::model::{ClientStatus, CollectTrigger, JobStatus};
+    use crate::collect::source::CollectSourcePatch;
+    use crate::config::Config;
+    use crate::store::Db;
+
+    const EVENTS: &str = "/api/agent/v1/events";
+    const SEND: &str = "/api/agent/v1/send";
+
+    fn test_state(enabled: bool) -> (AppState, String, i64) {
+        let db = Db::in_memory().unwrap();
+        db.set_setting("collect_enabled", if enabled { "true" } else { "false" })
+            .unwrap();
+        let (client, token) = create_client(
+            &db,
+            &NewCollectClient {
+                slug: "cli_a".into(),
+                name: "A".into(),
+            },
+            1_000,
+        )
+        .unwrap();
+        let config = Config {
+            bind_addr: "127.0.0.1:0".into(),
+            database_path: ":memory:".into(),
+            push_schedules: vec!["00:00:00".into()],
+            newapi_timeout_secs: 5,
+            push_max_attempts: 2,
+            push_retry_delay_ms: 1,
+        };
+        let state = AppState::new(config, db).unwrap();
+        (state, token, client.id)
+    }
+
+    fn enable_source(db: &Db, client_id: i64, key: &str) {
+        db.upsert_collect_sources(client_id, &[key.into()], 2_000)
+            .unwrap();
+        db.update_collect_source(
+            client_id,
+            key,
+            &CollectSourcePatch {
+                enabled: Some(true),
+                ingest_source: None,
+                models: Some(vec!["m".into()]),
+            },
+            2_000,
+        )
+        .unwrap();
+    }
+
+    fn queue_job(db: &Db, client_id: i64) -> i64 {
+        create_batch(
+            db,
+            &NewBatch {
+                label: None,
+                client_ids: vec![client_id],
+                source_keys: None,
+                trigger: CollectTrigger::Manual,
+                parent_batch_id: None,
+                requested_by: None,
+            },
+            &CollectSettings::default(),
+            crate::now_ms(),
+        )
+        .unwrap()
+        .batch
+        .id
+    }
+
+    async fn call(
+        app: &Router,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut builder = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8");
+        if let Some(token) = token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn assert_text_no_store(headers: &HeaderMap) {
+        assert_eq!(
+            headers.get(CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-store");
+    }
+
+    #[tokio::test]
+    async fn check_returns_sources_without_claiming_job() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_source(&db, client_id, "a");
+        let batch_id = queue_job(&db, client_id);
+        let app = crate::api::router(state);
+
+        let (status, headers, body) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            "PROTOCOL 1\nCHECK\nSOURCES a\nEND\n",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_text_no_store(&headers);
+        assert_eq!(
+            body,
+            "PROTOCOL 1\nOK cli_a active\nSOURCE a available\nEND\n"
+        );
+        let jobs = db.collect_batch_jobs(batch_id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn poll_returns_idle_when_no_job() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, headers, body) =
+            call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn poll_wakes_immediately_when_job_is_created() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_source(&db, client_id, "a");
+        let app = crate::api::router(state.clone());
+
+        let poll_app = app.clone();
+        let poll_token = token.clone();
+        let handle = tokio::spawn(async move {
+            call(
+                &poll_app,
+                EVENTS,
+                Some(&poll_token),
+                "PROTOCOL 1\nPOLL 5000\nEND\n",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let batch_id = queue_job(&db, client_id);
+        state.collect_hub.notify(client_id);
+
+        let (status, _, body) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.starts_with("PROTOCOL 1\nCOLLECT "),
+            "unexpected body: {body}"
+        );
+        let jobs = db.collect_batch_jobs(batch_id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Delivered);
+    }
+
+    #[tokio::test]
+    async fn second_concurrent_poll_returns_already_polling() {
+        let (state, token, client_id) = test_state(true);
+        let app = crate::api::router(state.clone());
+
+        let poll_app = app.clone();
+        let poll_token = token.clone();
+        let handle = tokio::spawn(async move {
+            call(
+                &poll_app,
+                EVENTS,
+                Some(&poll_token),
+                "PROTOCOL 1\nPOLL 5000\nEND\n",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (status, headers, body) =
+            call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 5000\nEND\n").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nERROR already_polling\nEND\n");
+
+        state.collect_hub.notify(client_id);
+        let (first_status, _, first_body) = handle.await.unwrap();
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(first_body, "PROTOCOL 1\nIDLE\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn disabled_flag_returns_404() {
+        let (state, token, _) = test_state(false);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unauthorized_returns_401_and_disabled_returns_403() {
+        let (state, token, client_id) = test_state(true);
+        let app = crate::api::router(state.clone());
+
+        let (status, _, body) = call(&app, EVENTS, None, "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
+
+        let (status, _, body) =
+            call(&app, EVENTS, Some("bad-token"), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
+
+        state
+            .db
+            .set_collect_client_status(client_id, ClientStatus::Disabled, crate::now_ms())
+            .unwrap();
+        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, "PROTOCOL 1\nERROR disabled\nEND\n");
+
+        state
+            .db
+            .set_collect_client_status(client_id, ClientStatus::Revoked, crate::now_ms())
+            .unwrap();
+        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn first_poll_updates_last_seen_from_null() {
+        let (state, token, _) = test_state(true);
+        let db = state.db.clone();
+        let app = crate::api::router(state);
+
+        let (status, _, _) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let stored = db.collect_client_by_slug("cli_a").unwrap().unwrap();
+        assert!(stored.last_seen_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn poll_body_over_8k_returns_413() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+        let body = format!("PROTOCOL 1\nPOLL 0\n{}\nEND\n", "x".repeat(9_000));
+
+        let (status, headers, body) = call(&app, EVENTS, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn agent_body_limit_overrides_the_api_limit() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+        let body = format!("PROTOCOL 1\nPOLL 0\n{}\nEND\n", "x".repeat(70_000));
+
+        let (status, _, body) = call(&app, EVENTS, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn poll_rate_limit_returns_429() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        for _ in 0..POLL_RATE_LIMIT {
+            let (status, _, _) =
+                call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn protocol_version_mismatch_returns_426() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 2\nPOLL 0\nEND\n").await;
+
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(body, "PROTOCOL 1\nERROR protocol_unsupported\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn malformed_body_returns_400() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, EVENTS, Some(&token), "nope\n").await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
+    async fn poll_without_sources_keeps_availability() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_source(&db, client_id, "a");
+        db.upsert_collect_sources(client_id, &["b".into()], 2_000)
+            .unwrap();
+        db.mark_collect_sources_missing(client_id, &["a".into()], 3_000)
+            .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
+
+        let sources = db.list_collect_sources(client_id).unwrap();
+        let a = sources
+            .iter()
+            .find(|source| source.source_key == "a")
+            .unwrap();
+        let b = sources
+            .iter()
+            .find(|source| source.source_key == "b")
+            .unwrap();
+        assert!(a.available);
+        assert!(!b.available);
+    }
+
+    #[tokio::test]
+    async fn poll_stores_agent_version() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        let app = crate::api::router(state);
+
+        let (status, _, _) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            "PROTOCOL 1\nPOLL 0\nAGENT_VERSION 0.1.0\nEND\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let stored = db.collect_client(client_id).unwrap().unwrap();
+        assert_eq!(stored.agent_version.as_deref(), Some("0.1.0"));
+    }
+
+    #[tokio::test]
+    async fn send_stub_returns_501() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, SEND, Some(&token), "PROTOCOL 1\nRESULT j\nEND\n").await;
+
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body, "PROTOCOL 1\nERROR internal\nEND\n");
+    }
+}

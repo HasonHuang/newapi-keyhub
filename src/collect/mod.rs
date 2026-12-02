@@ -1,7 +1,10 @@
+pub mod api;
 pub mod auth;
 pub mod batch;
+pub mod hub;
 pub mod model;
 pub mod protocol;
+pub mod rate_limit;
 pub mod runner;
 pub mod settings;
 pub mod source;
@@ -9,7 +12,9 @@ mod store;
 
 pub use auth::*;
 pub use batch::*;
+pub use hub::*;
 pub use model::*;
 pub use protocol::*;
+pub use rate_limit::*;
 pub use settings::*;
 pub use source::*;

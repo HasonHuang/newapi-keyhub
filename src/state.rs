@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use crate::collect::hub::CollectHub;
 use crate::collect::runner;
 use crate::collect::settings::CollectSettings;
 use crate::config::Config;
@@ -15,6 +16,7 @@ pub struct AppState {
     pub db: Db,
     pub config: Arc<Config>,
     pub push_lock: Arc<tokio::sync::Mutex<()>>,
+    pub collect_hub: Arc<CollectHub>,
     pub started_at: Instant,
     pub version: &'static str,
 }
@@ -53,6 +55,7 @@ impl AppState {
             db,
             config: Arc::new(config),
             push_lock: Arc::new(tokio::sync::Mutex::new(())),
+            collect_hub: Arc::new(CollectHub::new()),
             started_at: Instant::now(),
             version: env!("CARGO_PKG_VERSION"),
         })

@@ -173,6 +173,24 @@ impl Db {
         })
     }
 
+    /// Store the agent version that one client reported.
+    pub fn set_collect_client_agent_version(
+        &self,
+        client_id: i64,
+        agent_version: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_clients
+                    SET agent_version = ?2, updated_at_ms = ?3
+                  WHERE id = ?1",
+                params![client_id, agent_version, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Record the sources that one client reported.
     ///
     /// A new source starts disabled and available. An existing source becomes

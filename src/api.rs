@@ -61,6 +61,8 @@ pub fn router(state: AppState) -> Router {
             require_ingest,
         ));
 
+    let agent = crate::collect::api::agent_router(state.clone());
+
     Router::new()
         .route("/", get(index))
         .route("/static/style.css", get(style))
@@ -70,6 +72,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .nest("/api/admin", admin)
         .merge(ingest)
+        .nest("/api/agent/v1", agent)
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(security_headers))
@@ -199,7 +202,7 @@ fn store_error(error: anyhow::Error) -> ApiError {
 
 /* ---------- Auth ---------- */
 
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, token) = raw.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
