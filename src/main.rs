@@ -2,6 +2,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use newapi_keyhub::api;
+use newapi_keyhub::collect;
 use newapi_keyhub::config::Config;
 use newapi_keyhub::credentials;
 use newapi_keyhub::scheduler;
@@ -74,13 +75,15 @@ async fn main() -> ExitCode {
     tracing::info!("admin console listening on http://{address}/");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let scheduler_task = tokio::spawn(scheduler::run(state, shutdown_rx));
+    let scheduler_task = tokio::spawn(scheduler::run(state.clone(), shutdown_rx.clone()));
+    let expirer_task = tokio::spawn(collect::runner::run_expirer(state, shutdown_rx));
 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;
     let _ = shutdown_tx.send(true);
     let _ = scheduler_task.await;
+    let _ = expirer_task.await;
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

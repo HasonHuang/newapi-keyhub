@@ -437,6 +437,238 @@ impl Db {
         })
     }
 
+    /// Find the oldest queued job of one client.
+    pub(crate) fn next_queued_collect_job(&self, client_id: i64) -> Result<Option<CollectJob>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_jobs
+                      WHERE client_id = ?1 AND status = 'queued'
+                      ORDER BY created_at_ms ASC, id ASC
+                      LIMIT 1",
+                    params![client_id],
+                    map_collect_job,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Find a delivered job that is due for redelivery.
+    ///
+    /// The job must be delivered at or before `cutoff_ms`. The deadline must
+    /// still be in the future at `now_ms`.
+    pub(crate) fn next_redeliverable_collect_job(
+        &self,
+        client_id: i64,
+        cutoff_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<CollectJob>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_jobs
+                      WHERE client_id = ?1 AND status = 'delivered'
+                        AND delivered_at_ms IS NOT NULL
+                        AND delivered_at_ms <= ?2
+                        AND deadline_at_ms > ?3
+                      ORDER BY delivered_at_ms ASC, id ASC
+                      LIMIT 1",
+                    params![client_id, cutoff_ms, now_ms],
+                    map_collect_job,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Mark one job as delivered and increment its attempt counter.
+    ///
+    /// The job must be queued or delivered.
+    pub fn mark_collect_job_delivered(
+        &self,
+        job_id: i64,
+        delivered_at_ms: i64,
+    ) -> Result<CollectJob> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE collect_jobs
+                    SET status = 'delivered',
+                        delivered_at_ms = ?2,
+                        attempt = attempt + 1
+                  WHERE id = ?1 AND status IN ('queued', 'delivered')",
+                params![job_id, delivered_at_ms],
+            )?;
+            if changed == 0 {
+                bail!("任务 {job_id} 不存在或状态已变更");
+            }
+            conn.query_row(
+                "SELECT * FROM collect_jobs WHERE id = ?1",
+                params![job_id],
+                map_collect_job,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Insert one skipped item when the item does not exist.
+    ///
+    /// An existing item never changes.
+    pub(crate) fn insert_skipped_collect_item(
+        &self,
+        job_id: i64,
+        source: &RequestedSource,
+        now_ms: i64,
+    ) -> Result<()> {
+        let models = serde_json::to_string(&source.models)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO collect_job_items
+                    (job_id, source_key, ingest_source, status, models,
+                     error_code, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'skipped', ?4, 'unavailable', ?5)
+                 ON CONFLICT(job_id, source_key) DO NOTHING",
+                params![
+                    job_id,
+                    source.source_key,
+                    source.ingest_source,
+                    models,
+                    now_ms
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Fail one job because no requested source is available.
+    pub(crate) fn fail_collect_job_no_available_sources(
+        &self,
+        job_id: i64,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_jobs
+                    SET status = 'failed',
+                        error_code = 'no_available_sources',
+                        finished_at_ms = ?2
+                  WHERE id = ?1 AND status IN ('queued', 'delivered')",
+                params![job_id, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Set a queued batch to running.
+    ///
+    /// The first start time is kept when it exists.
+    pub(crate) fn start_collect_batch_if_queued(&self, batch_id: i64, now_ms: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_batches
+                    SET status = 'running',
+                        started_at_ms = COALESCE(started_at_ms, ?2)
+                  WHERE id = ?1 AND status = 'queued'",
+                params![batch_id, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Expire queued and delivered jobs after the deadline plus grace.
+    ///
+    /// Returns the affected batch ids in ascending order.
+    pub fn expire_collect_jobs(&self, grace_ms: i64, now_ms: i64) -> Result<Vec<i64>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let batch_ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT batch_id FROM collect_jobs
+                      WHERE status IN ('queued', 'delivered')
+                        AND deadline_at_ms + ?1 <= ?2
+                        AND batch_id IS NOT NULL
+                      ORDER BY batch_id",
+                )?;
+                stmt.query_map(params![grace_ms, now_ms], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+                "UPDATE collect_jobs
+                    SET status = 'expired', finished_at_ms = ?2
+                  WHERE status IN ('queued', 'delivered')
+                    AND deadline_at_ms + ?1 <= ?2",
+                params![grace_ms, now_ms],
+            )?;
+            tx.commit()?;
+            Ok(batch_ids)
+        })
+    }
+
+    /// Fail delivered jobs after a service restart.
+    ///
+    /// Queued jobs do not change. Returns the affected batch ids in
+    /// ascending order.
+    pub fn recover_collect_orphans(&self, now_ms: i64) -> Result<Vec<i64>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let batch_ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT batch_id FROM collect_jobs
+                      WHERE status = 'delivered'
+                        AND batch_id IS NOT NULL
+                      ORDER BY batch_id",
+                )?;
+                stmt.query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+                "UPDATE collect_jobs
+                    SET status = 'failed',
+                        error_code = 'server_restart',
+                        finished_at_ms = ?1
+                  WHERE status = 'delivered'",
+                params![now_ms],
+            )?;
+            tx.commit()?;
+            Ok(batch_ids)
+        })
+    }
+
+    /// Cancel one batch and its active jobs.
+    ///
+    /// Only a queued or running batch can be canceled.
+    pub fn cancel_collect_batch(&self, batch_id: i64, now_ms: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM collect_batches WHERE id = ?1",
+                    params![batch_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(status) = status else {
+                bail!("批次 {batch_id} 不存在");
+            };
+            if status != "queued" && status != "running" {
+                bail!("批次 {batch_id} 状态为 {status}，不能取消");
+            }
+            tx.execute(
+                "UPDATE collect_jobs
+                    SET status = 'canceled', finished_at_ms = ?2
+                  WHERE batch_id = ?1 AND status IN ('queued', 'delivered')",
+                params![batch_id, now_ms],
+            )?;
+            tx.execute(
+                "UPDATE collect_batches
+                    SET status = 'canceled',
+                        finished_at_ms = COALESCE(finished_at_ms, ?2)
+                  WHERE id = ?1",
+                params![batch_id, now_ms],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn collect_batch(&self, id: i64) -> Result<Option<CollectBatch>> {
         self.with_conn(|conn| {
             Ok(conn

@@ -3,6 +3,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use crate::collect::runner;
+use crate::collect::settings::CollectSettings;
 use crate::config::Config;
 use crate::credentials;
 use crate::newapi::{NewApiClient, NewApiError};
@@ -25,6 +27,26 @@ impl AppState {
         let recovered = db.recover_orphan_runs(crate::now_ms())?;
         if recovered > 0 {
             tracing::warn!(recovered, "marked interrupted push runs as failed");
+        }
+
+        match CollectSettings::load(&db) {
+            Ok(settings) => {
+                if settings.enabled {
+                    match runner::recover_orphans(&db, &settings, crate::now_ms()) {
+                        Ok(batches) if !batches.is_empty() => {
+                            tracing::warn!(
+                                batches = batches.len(),
+                                "recovered interrupted collect jobs"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "cannot recover collect jobs");
+                        }
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "cannot load collect settings"),
         }
 
         Ok(Self {
