@@ -107,10 +107,15 @@ mod tests {
 
     #[tokio::test]
     async fn notify_wakes_waiter() {
-        let hub = CollectHub::new();
+        let hub = std::sync::Arc::new(CollectHub::new());
         let guard = hub.begin_wait(1).unwrap();
-        hub.notify(1);
-        assert!(guard.wait(Duration::from_millis(200)).await);
+        let waiter_hub = std::sync::Arc::clone(&hub);
+        let waiter = tokio::spawn(async move { guard.wait(Duration::from_secs(5)).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waiter_hub.notify(1);
+
+        assert!(waiter.await.unwrap());
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Extension, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
@@ -10,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 
 use crate::collect::auth::authenticate;
-use crate::collect::hub::WaitError;
+use crate::collect::hub::{CollectHub, WaitError};
 use crate::collect::model::{ClientStatus, CollectClient};
 use crate::collect::protocol::{
     CheckSource, JobSource, PollMode, PollResponse, parse_poll_request, render_poll_response,
@@ -70,8 +71,11 @@ async fn require_agent(
 async fn events(
     State(state): State<AppState>,
     Extension(client): Extension<CollectClient>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    let Ok(body) = body else {
+        return protocol_error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request");
+    };
     match handle_events(&state, &client, &body).await {
         Ok(response) => response,
         Err(error) => {
@@ -128,17 +132,6 @@ async fn handle_events(
 
     state.db.touch_collect_client_seen(client.id, now)?;
 
-    let current_sources: Vec<String> = match &reported {
-        Some(sources) => sources.clone(),
-        None => state
-            .db
-            .list_collect_sources(client.id)?
-            .into_iter()
-            .filter(|source| source.available)
-            .map(|source| source.source_key)
-            .collect(),
-    };
-
     match request.mode {
         PollMode::Check => {
             let sources = state
@@ -161,6 +154,16 @@ async fn handle_events(
             ))
         }
         PollMode::Poll => {
+            let current_sources: Vec<String> = match &reported {
+                Some(sources) => sources.clone(),
+                None => state
+                    .db
+                    .list_collect_sources(client.id)?
+                    .into_iter()
+                    .filter(|source| source.available)
+                    .map(|source| source.source_key)
+                    .collect(),
+            };
             let guard = match state.collect_hub.begin_wait(client.id) {
                 Ok(guard) => guard,
                 Err(WaitError::AlreadyPolling) => {
@@ -183,13 +186,15 @@ async fn handle_events(
             let wait = Duration::from_millis(request.wait_ms.min(settings.poll_timeout_ms));
             guard.wait(wait).await;
 
-            let second = take_next_job(
-                &state.db,
-                client.id,
-                &current_sources,
-                &settings,
-                crate::now_ms(),
-            )?;
+            let second = second_poll_check(&state.collect_hub, client.id, || {
+                take_next_job(
+                    &state.db,
+                    client.id,
+                    &current_sources,
+                    &settings,
+                    crate::now_ms(),
+                )
+            })?;
             match second {
                 Some(deliverable) => Ok(collect_response(&deliverable)),
                 None => Ok(idle_response()),
@@ -198,7 +203,30 @@ async fn handle_events(
     }
 }
 
-async fn send_stub() -> Response {
+/// Run the second job check while one waiter guards the client.
+///
+/// A different poll that owns the client now makes this request return Idle.
+fn second_poll_check<F>(
+    hub: &CollectHub,
+    client_id: i64,
+    take: F,
+) -> anyhow::Result<Option<DeliverableJob>>
+where
+    F: FnOnce() -> anyhow::Result<Option<DeliverableJob>>,
+{
+    let guard = match hub.begin_wait(client_id) {
+        Ok(guard) => guard,
+        Err(WaitError::AlreadyPolling) => return Ok(None),
+    };
+    let result = take()?;
+    drop(guard);
+    Ok(result)
+}
+
+async fn send_stub(body: Result<Bytes, BytesRejection>) -> Response {
+    if body.is_err() {
+        return protocol_error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request");
+    }
     protocol_error(StatusCode::NOT_IMPLEMENTED, "internal")
 }
 
@@ -381,7 +409,7 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nCHECK\nSOURCES a\nEND\n",
+            "PROTOCOL 1\nCHECK\nSOURCES a b\nEND\n",
         )
         .await;
 
@@ -389,10 +417,115 @@ mod tests {
         assert_text_no_store(&headers);
         assert_eq!(
             body,
-            "PROTOCOL 1\nOK cli_a active\nSOURCE a available\nEND\n"
+            "PROTOCOL 1\nOK cli_a active\nSOURCE a available\nSOURCE b available\nEND\n"
         );
+        let sources = db.list_collect_sources(client_id).unwrap();
+        assert!(sources.iter().any(|source| source.source_key == "a"));
+        assert!(sources.iter().any(|source| source.source_key == "b"));
         let jobs = db.collect_batch_jobs(batch_id).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Queued);
+    }
+
+    #[test]
+    fn second_poll_check_holds_the_waiter_during_take() {
+        let hub = CollectHub::new();
+        let mut waiter_present = false;
+
+        let outcome = second_poll_check(&hub, 7, || {
+            waiter_present = matches!(hub.begin_wait(7), Err(WaitError::AlreadyPolling));
+            Ok(None)
+        })
+        .unwrap();
+
+        assert!(outcome.is_none());
+        assert!(waiter_present, "the second take must run with a waiter");
+        assert!(hub.begin_wait(7).is_ok());
+    }
+
+    #[test]
+    fn second_poll_check_returns_idle_when_another_poll_owns_the_client() {
+        let hub = CollectHub::new();
+        let other = hub.begin_wait(7).unwrap();
+
+        let outcome = second_poll_check(&hub, 7, || panic!("take must not run")).unwrap();
+
+        assert!(outcome.is_none());
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn poll_filters_sources_from_the_job() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_source(&db, client_id, "a");
+        enable_source(&db, client_id, "b");
+        let batch_id = queue_job(&db, client_id);
+        let job_id = db.collect_batch_jobs(batch_id).unwrap()[0].id;
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            "PROTOCOL 1\nPOLL 0\nSOURCES a\nEND\n",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("\nSOURCE a 5000\n"),
+            "unexpected body: {body}"
+        );
+        assert!(
+            !body.contains("\nSOURCE b "),
+            "b must not be delivered: {body}"
+        );
+        let items = db.collect_job_items(job_id).unwrap();
+        let b = items
+            .iter()
+            .find(|item| item.source_key == "b")
+            .expect("b item must exist");
+        assert_eq!(b.status, crate::collect::model::ItemStatus::Skipped);
+        assert_eq!(b.error_code.as_deref(), Some("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn long_poll_returns_idle_after_the_configured_timeout() {
+        let (state, token, _) = test_state(true);
+        state
+            .db
+            .set_setting("collect_poll_timeout_ms", "50")
+            .unwrap();
+        let app = crate::api::router(state);
+
+        let started = std::time::Instant::now();
+        let (status, _, body) =
+            call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 10000\nEND\n").await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "returned too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "returned too late: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_body_over_128k_returns_protocol_413() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+        let body = "x".repeat(140_000);
+
+        let (status, headers, body) = call(&app, EVENTS, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_text_no_store(&headers);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
     }
 
     #[tokio::test]
