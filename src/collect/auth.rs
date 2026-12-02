@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 
 use crate::collect::model::{ClientStatus, CollectClient};
+use crate::collect::source::validate_client_slug;
 use crate::credentials::{generate_token, hash_token, verify_token};
 use crate::store::Db;
 
@@ -11,35 +12,13 @@ pub struct NewCollectClient {
     pub name: String,
 }
 
-/// Temporary Task 2 copy of the slug check.
-///
-/// Task 3 replaces this check with `collect::source::validate_client_slug`.
-/// The accepted characters are `[a-z0-9_-]`. The underscore is necessary
-/// because the task fixtures and the design examples use slugs such as
-/// `cli_a` and `cli_ab12`.
-fn validate_slug(slug: &str) -> Result<()> {
-    let bytes = slug.as_bytes();
-    let valid_first = bytes
-        .first()
-        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-    let valid_rest = bytes.get(1..).is_some_and(|rest| {
-        rest.iter().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'_'
-        })
-    });
-    if !valid_first || !valid_rest || bytes.len() > 32 {
-        bail!("客户端 slug 必须匹配 ^[a-z0-9][a-z0-9_-]{{0,31}}$");
-    }
-    Ok(())
-}
-
 /// Create one client and return the plaintext token exactly once.
 pub fn create_client(
     db: &Db,
     input: &NewCollectClient,
     now_ms: i64,
 ) -> Result<(CollectClient, String)> {
-    validate_slug(&input.slug)?;
+    validate_client_slug(&input.slug)?;
     let token = generate_token();
     let token_hash = hash_token(&token);
     let client = db.create_collect_client(&input.slug, &input.name, &token_hash, now_ms)?;

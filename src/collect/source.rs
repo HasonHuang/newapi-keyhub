@@ -1,0 +1,336 @@
+use anyhow::{Result, bail};
+
+/// One partial update of a source row.
+///
+/// `None` keeps the stored value. `Some` replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectSourcePatch {
+    pub enabled: Option<bool>,
+    pub ingest_source: Option<String>,
+    pub models: Option<Vec<String>>,
+}
+
+/// Check one client slug.
+///
+/// The slug must match `^[a-z0-9][a-z0-9_-]{0,31}$`.
+pub fn validate_client_slug(slug: &str) -> Result<()> {
+    let bytes = slug.as_bytes();
+    let valid_first = bytes
+        .first()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let valid_rest = bytes.get(1..).is_some_and(|rest| {
+        rest.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'_'
+        })
+    });
+    if !valid_first || !valid_rest || bytes.len() > 32 {
+        bail!("客户端 slug 必须匹配 ^[a-z0-9][a-z0-9_-]{{0,31}}$");
+    }
+    Ok(())
+}
+
+/// Check one source key.
+///
+/// The key must match `^[A-Za-z0-9._-]{1,64}$` and must not contain `..`.
+pub fn validate_source_key(key: &str) -> Result<()> {
+    let valid_len = (1..=64).contains(&key.len());
+    let valid_chars = key
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid_len || !valid_chars || key.contains("..") {
+        bail!("来源 key 必须匹配 ^[A-Za-z0-9._-]{{1,64}}$，且不能包含 `..`");
+    }
+    Ok(())
+}
+
+/// Build the default ingest source for one client source.
+pub fn default_ingest_source(slug: &str, source_key: &str) -> String {
+    format!("{slug}/{source_key}")
+}
+
+/// Check that one ingest source belongs to this client.
+///
+/// The prefix must be `<slug>/`. The suffix must pass
+/// [`validate_source_key`].
+pub fn validate_ingest_source(slug: &str, ingest_source: &str) -> Result<()> {
+    let prefix = format!("{slug}/");
+    let Some(suffix) = ingest_source.strip_prefix(&prefix) else {
+        bail!("ingest_source 必须以前缀 `{slug}/` 开头");
+    };
+    validate_source_key(suffix)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collect::auth::{NewCollectClient, create_client};
+    use crate::store::Db;
+
+    fn client(db: &Db, slug: &str) -> crate::collect::model::CollectClient {
+        let (client, _) = create_client(
+            db,
+            &NewCollectClient {
+                slug: slug.into(),
+                name: format!("N-{slug}"),
+            },
+            1,
+        )
+        .unwrap();
+        client
+    }
+
+    #[test]
+    fn first_report_creates_disabled_sources() {
+        let db = Db::in_memory().unwrap();
+        let (client, _) = create_client(
+            &db,
+            &NewCollectClient {
+                slug: "cli_a".into(),
+                name: "A".into(),
+            },
+            1,
+        )
+        .unwrap();
+        db.upsert_collect_sources(client.id, &["claude".into(), "codex".into()], 10)
+            .unwrap();
+        let rows = db.list_collect_sources(client.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.enabled && r.available));
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.source_key == "claude")
+                .unwrap()
+                .ingest_source,
+            "cli_a/claude"
+        );
+    }
+
+    #[test]
+    fn missing_and_empty_sources_update_availability() {
+        let db = Db::in_memory().unwrap();
+        let (client, _) = create_client(
+            &db,
+            &NewCollectClient {
+                slug: "cli_a".into(),
+                name: "A".into(),
+            },
+            1,
+        )
+        .unwrap();
+        db.upsert_collect_sources(client.id, &["a".into(), "b".into()], 10)
+            .unwrap();
+        db.mark_collect_sources_missing(client.id, &["a".into()], 20)
+            .unwrap();
+        assert!(
+            !db.list_collect_sources(client.id)
+                .unwrap()
+                .iter()
+                .find(|r| r.source_key == "b")
+                .unwrap()
+                .available
+        );
+        db.mark_all_collect_sources_unavailable(client.id, 30)
+            .unwrap();
+        assert!(
+            db.list_collect_sources(client.id)
+                .unwrap()
+                .iter()
+                .all(|r| !r.available)
+        );
+    }
+
+    #[test]
+    fn source_key_charset_is_restricted() {
+        assert!(validate_source_key("claude-main").is_ok());
+        assert!(validate_source_key("a/b").is_err());
+        assert!(validate_source_key("a b").is_err());
+        assert!(validate_source_key("../x").is_err());
+        assert!(validate_ingest_source("cli_a", "cli_a/a/b").is_err());
+    }
+
+    #[test]
+    fn enabling_source_requires_models() {
+        let db = Db::in_memory().unwrap();
+        let (client, _) = create_client(
+            &db,
+            &NewCollectClient {
+                slug: "cli_a".into(),
+                name: "A".into(),
+            },
+            1,
+        )
+        .unwrap();
+        db.upsert_collect_sources(client.id, &["a".into()], 10)
+            .unwrap();
+        assert!(
+            db.update_collect_source(
+                client.id,
+                "a",
+                &CollectSourcePatch {
+                    enabled: Some(true),
+                    ingest_source: None,
+                    models: None,
+                },
+                20
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_client_slug_uses_the_fixed_pattern() {
+        assert!(validate_client_slug("cli_a").is_ok());
+        assert!(validate_client_slug("cli_ab12").is_ok());
+        assert!(validate_client_slug("a-b_c9").is_ok());
+        assert!(validate_client_slug(&"a".repeat(32)).is_ok());
+        assert!(validate_client_slug(&"a".repeat(33)).is_err());
+        assert!(validate_client_slug("").is_err());
+        assert!(validate_client_slug("Upper").is_err());
+        assert!(validate_client_slug("_leading").is_err());
+        assert!(validate_client_slug("-leading").is_err());
+        assert!(validate_client_slug("white space").is_err());
+        assert!(validate_client_slug("工具").is_err());
+    }
+
+    #[test]
+    fn validate_source_key_accepts_dots_and_rejects_dotdot() {
+        assert!(validate_source_key("A.b_c-9").is_ok());
+        assert!(validate_source_key(&"a".repeat(64)).is_ok());
+        assert!(validate_source_key(&"a".repeat(65)).is_err());
+        assert!(validate_source_key("").is_err());
+        assert!(validate_source_key("..").is_err());
+        assert!(validate_source_key("a..b").is_err());
+        assert!(validate_source_key("a\nb").is_err());
+    }
+
+    #[test]
+    fn ingest_source_requires_the_client_prefix_and_safe_suffix() {
+        assert!(validate_ingest_source("cli_a", "cli_a/claude-main").is_ok());
+        assert!(validate_ingest_source("cli_a", "cli_a/").is_err());
+        assert!(validate_ingest_source("cli_a", "cli_a2/claude-main").is_err());
+        assert!(validate_ingest_source("cli_a", "/claude-main").is_err());
+        assert!(validate_ingest_source("cli_a", "cli_a/../x").is_err());
+        assert_eq!(
+            default_ingest_source("cli_a", "claude-main"),
+            "cli_a/claude-main"
+        );
+    }
+
+    #[test]
+    fn list_collect_sources_is_ordered_and_maps_null_models_to_empty() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_sources(client.id, &["b".into(), "a".into(), "c".into()], 10)
+            .unwrap();
+        let rows = db.list_collect_sources(client.id).unwrap();
+        let keys: Vec<&str> = rows.iter().map(|row| row.source_key.as_str()).collect();
+        assert_eq!(keys, ["a", "b", "c"]);
+        assert!(rows.iter().all(|row| row.models.is_empty()));
+        assert!(rows.iter().all(|row| row.reported_models.is_empty()));
+        assert!(rows.iter().all(|row| row.kind == "unknown"));
+    }
+
+    #[test]
+    fn mark_missing_with_empty_list_marks_every_source_unavailable() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_sources(client.id, &["a".into(), "b".into()], 10)
+            .unwrap();
+        db.mark_collect_sources_missing(client.id, &[], 20).unwrap();
+        assert!(
+            db.list_collect_sources(client.id)
+                .unwrap()
+                .iter()
+                .all(|row| !row.available)
+        );
+    }
+
+    #[test]
+    fn update_enables_source_and_preserves_it_on_later_report() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_sources(client.id, &["a".into()], 10)
+            .unwrap();
+        db.update_collect_source(
+            client.id,
+            "a",
+            &CollectSourcePatch {
+                enabled: Some(true),
+                ingest_source: Some("cli_a/custom".into()),
+                models: Some(vec!["m1".into()]),
+            },
+            20,
+        )
+        .unwrap();
+
+        db.upsert_collect_sources(client.id, &["a".into()], 30)
+            .unwrap();
+        let row = db
+            .list_collect_sources(client.id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.source_key == "a")
+            .unwrap();
+        assert!(row.enabled);
+        assert_eq!(row.ingest_source, "cli_a/custom");
+        assert_eq!(row.models, vec!["m1".to_string()]);
+        assert_eq!(row.last_seen_ms, Some(30));
+    }
+
+    #[test]
+    fn update_rejects_foreign_ingest_prefix() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_sources(client.id, &["a".into()], 10)
+            .unwrap();
+        assert!(
+            db.update_collect_source(
+                client.id,
+                "a",
+                &CollectSourcePatch {
+                    enabled: Some(false),
+                    ingest_source: Some("cli_b/a".into()),
+                    models: None,
+                },
+                20
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn update_unknown_source_is_an_error() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        assert!(
+            db.update_collect_source(
+                client.id,
+                "missing",
+                &CollectSourcePatch {
+                    enabled: None,
+                    ingest_source: None,
+                    models: None,
+                },
+                20
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn upsert_rejects_invalid_source_keys() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        assert!(
+            db.upsert_collect_sources(client.id, &["a/b".into()], 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn upsert_unknown_client_is_an_error() {
+        let db = Db::in_memory().unwrap();
+        assert!(db.upsert_collect_sources(999, &["a".into()], 10).is_err());
+    }
+}
