@@ -3310,7 +3310,7 @@ function openModal({ title, body, actions = [], onClose = null }) {
   window.setTimeout(() => {
     const focusable =
       $('#modal-body').querySelector(
-        'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])',
+        'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]):not(.field-help)',
       ) || dialog.querySelector('[data-modal-close]');
     if (focusable) focusable.focus();
   }, 30);
@@ -3685,6 +3685,7 @@ function bindStaticEvents() {
     if (help) showHelpTooltip(help);
   });
   $('#modal-body').addEventListener('pointerout', (event) => {
+    if (event.pointerType === 'touch') return;
     if (event.target.closest('.field-help')) hideHelpTooltip();
   });
   $('#modal-body').addEventListener('focusin', (event) => {
@@ -3696,7 +3697,14 @@ function bindStaticEvents() {
   });
   window.addEventListener('scroll', hideHelpTooltip, true);
   window.addEventListener('resize', hideHelpTooltip);
-  document.addEventListener('pointerdown', hideHelpTooltip, true);
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (event.target.closest && event.target.closest('.field-help')) return;
+      hideHelpTooltip();
+    },
+    true,
+  );
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') hideHelpTooltip();
   });
