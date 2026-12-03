@@ -294,6 +294,10 @@ curl -X POST http://localhost:8080/api/v1/keys \
 | `key_mode` | 是 | `replace`（覆盖）或 `append`（追加）。新建表单默认选中 `replace`，但必须提交。 |
 | `enabled` | 否 | 默认 `true`。停用规则不参与推送。 |
 
+`POST /api/admin/rules/batch` 使用 `models`（字符串数组）代替 `model`。该接口在一个事务中为每个模型创建一条规则。相同 `source`、`model` 和 `channel_id` 的已有规则会被跳过，并在 `skipped` 中返回。管理台的多模型输入使用该接口。每条规则仍只包含一个模型模式。`models` 最多 32 项，按去重前的数组长度计；逐项去除首尾空白并去重。
+
+`PUT /api/admin/rules/{id}/batch` 把一条规则更新为一组模型。当前规则改为 `models` 的第一项；其余模型在同一事务中创建。已有相同组合的规则会被跳过。如果第一项已被其他规则使用，返回 409 `duplicate_record`，`field` 为 `models`。管理台编辑规则时使用该接口。
+
 `*` 匹配零个或多个字符，可以与文本组合：
 
 | 规则 | 匹配 |
@@ -491,6 +495,8 @@ final = R ∪ A
 | `POST /api/admin/keys` | 管理台添加 Key。 |
 | `POST /api/admin/keys/{id}/invalidate` | 手动作废。 |
 | `GET/POST /api/admin/rules` | 规则列表/创建。创建和修改必须携带 `key_mode`。 |
+| `POST /api/admin/rules/batch` | 批量创建规则。body 使用 `models` 数组；为每个模型创建一条规则，跳过已存在的组合。 |
+| `PUT /api/admin/rules/{id}/batch` | 批量更新规则。当前规则改为 `models` 第一项；其余模型创建为新规则。 |
 | `PUT/DELETE /api/admin/rules/{id}` | 修改/删除规则。 |
 | `GET /api/admin/newapi/channels` | NewAPI 渠道列表。含 `is_multi_key`、`multi_key_size`、`multi_key_mode`。 |
 | `GET/PUT /api/admin/schedules` | 读取/保存调度。 |

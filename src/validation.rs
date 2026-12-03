@@ -62,6 +62,19 @@ pub struct RuleInput {
     pub key_mode: KeyMode,
 }
 
+/// Input for a batch rule create.
+///
+/// The batch creates one rule for each model. The database keeps the
+/// "one rule, one model pattern" invariant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleBatchInput {
+    pub source: String,
+    pub models: Vec<String>,
+    pub channel_id: i64,
+    pub enabled: bool,
+    pub key_mode: KeyMode,
+}
+
 pub fn validate_ingest(
     key: &str,
     source: &str,
@@ -69,7 +82,7 @@ pub fn validate_ingest(
 ) -> Result<NormalizedIngest, ValidationError> {
     let key = clean_text("key", key, MAX_KEY_LEN)?;
     let source = clean_text("source", source, MAX_SOURCE_LEN)?;
-    let models = clean_models(models)?;
+    let models = clean_models(models, "model")?;
     Ok(NormalizedIngest {
         key,
         source,
@@ -77,23 +90,23 @@ pub fn validate_ingest(
     })
 }
 
-fn clean_models(models: Vec<String>) -> Result<Vec<String>, ValidationError> {
+fn clean_models(models: Vec<String>, field: &'static str) -> Result<Vec<String>, ValidationError> {
     if models.is_empty() {
         return Err(ValidationError::new(
-            "model",
+            field,
             "must contain at least one model",
         ));
     }
     if models.len() > MAX_MODELS {
         return Err(ValidationError::new(
-            "model",
+            field,
             format!("must contain at most {MAX_MODELS} models"),
         ));
     }
 
     let mut cleaned = Vec::new();
     for value in models {
-        let value = clean_text("model", &value, MAX_MODEL_LEN)?;
+        let value = clean_text(field, &value, MAX_MODEL_LEN)?;
         if !cleaned.contains(&value) {
             cleaned.push(value);
         }
@@ -135,6 +148,34 @@ pub fn validate_rule_edit(
 ) -> Result<RuleInput, ValidationError> {
     let _ = rule;
     validate_rule(source, model, channel_id, enabled, key_mode)
+}
+
+/// Validate a batch rule create.
+///
+/// The function cleans and deduplicates the model patterns. It keeps the
+/// request order.
+pub fn validate_rule_batch(
+    source: &str,
+    models: Vec<String>,
+    channel_id: i64,
+    enabled: bool,
+    key_mode: KeyMode,
+) -> Result<RuleBatchInput, ValidationError> {
+    let source = clean_text("source", source, MAX_SOURCE_LEN)?;
+    let models = clean_models(models, "models")?;
+    if channel_id <= 0 {
+        return Err(ValidationError::new(
+            "channel_id",
+            "must be a positive integer",
+        ));
+    }
+    Ok(RuleBatchInput {
+        source,
+        models,
+        channel_id,
+        enabled,
+        key_mode,
+    })
 }
 
 fn clean_text(field: &'static str, value: &str, max_len: usize) -> Result<String, ValidationError> {
@@ -256,6 +297,55 @@ mod tests {
                 .unwrap_err()
                 .field,
             "channel_id"
+        );
+    }
+
+    #[test]
+    fn rule_batch_trims_and_deduplicates_models() {
+        let batch = validate_rule_batch(
+            " n101 ",
+            vec![" plus ".into(), "pro".into(), "plus".into()],
+            1,
+            true,
+            KeyMode::Append,
+        )
+        .unwrap();
+        assert_eq!(batch.source, "n101");
+        assert_eq!(batch.models, vec!["plus", "pro"]);
+        assert_eq!(batch.channel_id, 1);
+        assert!(batch.enabled);
+        assert_eq!(batch.key_mode, KeyMode::Append);
+    }
+
+    #[test]
+    fn rule_batch_rejects_bad_models_and_channel() {
+        assert_eq!(
+            validate_rule_batch("src", vec![], 1, true, KeyMode::Replace)
+                .unwrap_err()
+                .field,
+            "models"
+        );
+        assert_eq!(
+            validate_rule_batch("src", vec![" ".into()], 1, true, KeyMode::Replace)
+                .unwrap_err()
+                .field,
+            "models"
+        );
+        assert_eq!(
+            validate_rule_batch("src", vec!["m".into()], 0, true, KeyMode::Replace)
+                .unwrap_err()
+                .field,
+            "channel_id"
+        );
+        assert!(
+            validate_rule_batch(
+                "src",
+                (0..=MAX_MODELS).map(|index| format!("m{index}")).collect(),
+                1,
+                true,
+                KeyMode::Replace,
+            )
+            .is_err()
         );
     }
 }

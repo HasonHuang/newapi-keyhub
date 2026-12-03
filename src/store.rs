@@ -11,7 +11,7 @@ use crate::model::{
     ApiKey, ChannelApproval, ChannelRule, IngestOutcome, KeyMode, KeyStatus, KeySummary,
     PushAttempt, PushRun, RunStatus, Trigger,
 };
-use crate::validation::{NormalizedIngest, RuleInput};
+use crate::validation::{NormalizedIngest, RuleBatchInput, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
 pub const SCHEMA_VERSION: i64 = 3;
@@ -130,6 +130,25 @@ pub struct PlanSnapshot {
     pub keys: Vec<ApiKey>,
     pub rules: Vec<ChannelRule>,
     pub approvals: Vec<ChannelApproval>,
+}
+
+/// Result of a batch rule create.
+#[derive(Debug, Default)]
+pub struct CreateRulesOutcome {
+    pub items: Vec<ChannelRule>,
+    pub skipped_models: Vec<String>,
+}
+
+/// Result of a batch rule update.
+///
+/// The current rule becomes the first model. The remaining models become new
+/// rules. A conflict means the first model is already used by another rule.
+#[derive(Debug, Default)]
+pub struct UpdateRulesOutcome {
+    pub updated: Option<ChannelRule>,
+    pub created: Vec<ChannelRule>,
+    pub skipped_models: Vec<String>,
+    pub conflict_model: Option<String>,
 }
 
 /// Reasons that checked approval rejects a write.
@@ -415,9 +434,9 @@ impl Db {
     pub fn list_rules(&self, enabled_only: bool) -> Result<Vec<ChannelRule>> {
         let conn = self.lock();
         let sql = if enabled_only {
-            "SELECT * FROM channel_rules WHERE enabled = 1 ORDER BY source, model, channel_id"
+            "SELECT * FROM channel_rules WHERE enabled = 1 ORDER BY id DESC"
         } else {
-            "SELECT * FROM channel_rules ORDER BY source, model, channel_id"
+            "SELECT * FROM channel_rules ORDER BY id DESC"
         };
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt
@@ -458,6 +477,169 @@ impl Db {
             map_rule,
         )
         .map_err(Into::into)
+    }
+
+    /// Create one rule for each model in one transaction.
+    ///
+    /// A model with an existing rule for the same source and channel is
+    /// skipped. The result reports the created rules and the skipped models.
+    pub fn create_rules(&self, input: RuleBatchInput, now_ms: i64) -> Result<CreateRulesOutcome> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcome = CreateRulesOutcome::default();
+
+        for model in input.models {
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM channel_rules
+                      WHERE source = ?1 AND model = ?2 AND channel_id = ?3",
+                    params![input.source, model, input.channel_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if exists {
+                outcome.skipped_models.push(model);
+                continue;
+            }
+
+            tx.execute(
+                "INSERT INTO channel_rules
+                    (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![
+                    input.source,
+                    model,
+                    input.channel_id,
+                    i64::from(input.enabled),
+                    input.key_mode.as_str(),
+                    now_ms
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let rule = tx.query_row(
+                "SELECT * FROM channel_rules WHERE id = ?1",
+                params![id],
+                map_rule,
+            )?;
+            outcome.items.push(rule);
+        }
+
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Update one rule to a set of models.
+    ///
+    /// The current rule becomes the first model. The remaining models become
+    /// new rules in the same transaction. A model that already has a rule for
+    /// the same source and channel is skipped. If the first model is used by
+    /// another rule, no write happens and `conflict_model` reports the model.
+    pub fn update_rules(
+        &self,
+        id: i64,
+        input: RuleBatchInput,
+        now_ms: i64,
+    ) -> Result<Option<UpdateRulesOutcome>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM channel_rules WHERE id = ?1",
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(None);
+        }
+
+        let Some((first, rest)) = input.models.split_first() else {
+            return Ok(Some(UpdateRulesOutcome::default()));
+        };
+
+        let conflict = tx
+            .query_row(
+                "SELECT 1 FROM channel_rules
+                  WHERE source = ?1 AND model = ?2 AND channel_id = ?3 AND id <> ?4",
+                params![input.source, first, input.channel_id, id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if conflict {
+            return Ok(Some(UpdateRulesOutcome {
+                conflict_model: Some(first.clone()),
+                ..UpdateRulesOutcome::default()
+            }));
+        }
+
+        tx.execute(
+            "UPDATE channel_rules
+                SET source = ?1, model = ?2, channel_id = ?3, enabled = ?4,
+                    key_mode = ?5, updated_at_ms = ?6
+              WHERE id = ?7",
+            params![
+                input.source,
+                first,
+                input.channel_id,
+                i64::from(input.enabled),
+                input.key_mode.as_str(),
+                now_ms,
+                id
+            ],
+        )?;
+        let updated = tx.query_row(
+            "SELECT * FROM channel_rules WHERE id = ?1",
+            params![id],
+            map_rule,
+        )?;
+
+        let mut outcome = UpdateRulesOutcome {
+            updated: Some(updated),
+            ..UpdateRulesOutcome::default()
+        };
+        for model in rest {
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM channel_rules
+                      WHERE source = ?1 AND model = ?2 AND channel_id = ?3",
+                    params![input.source, model, input.channel_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if exists {
+                outcome.skipped_models.push(model.clone());
+                continue;
+            }
+
+            tx.execute(
+                "INSERT INTO channel_rules
+                    (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![
+                    input.source,
+                    model,
+                    input.channel_id,
+                    i64::from(input.enabled),
+                    input.key_mode.as_str(),
+                    now_ms
+                ],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            let rule = tx.query_row(
+                "SELECT * FROM channel_rules WHERE id = ?1",
+                params![new_id],
+                map_rule,
+            )?;
+            outcome.created.push(rule);
+        }
+
+        tx.commit()?;
+        Ok(Some(outcome))
     }
 
     pub fn update_rule(
@@ -1612,6 +1794,138 @@ mod tests {
         let db = db();
         db.create_rule(rule("repo", "m1", 2), 1_000).unwrap();
         assert!(db.create_rule(rule("repo", "m1", 2), 2_000).is_err());
+    }
+
+    #[test]
+    fn batch_rules_create_and_skip_existing() {
+        let db = db();
+        let batch = |models: Vec<String>| RuleBatchInput {
+            source: "repo".into(),
+            models,
+            channel_id: 2,
+            enabled: true,
+            key_mode: KeyMode::Append,
+        };
+
+        let outcome = db
+            .create_rules(batch(vec!["m1".into(), "m2".into()]), 1_000)
+            .unwrap();
+        assert_eq!(outcome.items.len(), 2);
+        assert_eq!(outcome.items[0].model, "m1");
+        assert!(outcome.items[0].enabled);
+        assert_eq!(outcome.items[0].key_mode, KeyMode::Append);
+        assert_eq!(outcome.items[1].model, "m2");
+        assert!(outcome.items[1].enabled);
+        assert_eq!(outcome.items[1].key_mode, KeyMode::Append);
+        assert!(outcome.skipped_models.is_empty());
+        assert_eq!(db.count_rules().unwrap(), 2);
+
+        let skipped_id = outcome.items[0].id;
+        let outcome = db
+            .create_rules(batch(vec!["m1".into(), "m3".into()]), 2_000)
+            .unwrap();
+        assert_eq!(outcome.items.len(), 1);
+        assert_eq!(outcome.items[0].model, "m3");
+        assert_eq!(outcome.skipped_models, vec!["m1"]);
+        assert_eq!(db.count_rules().unwrap(), 3);
+
+        let unchanged = db.get_rule(skipped_id).unwrap().unwrap();
+        assert_eq!(unchanged.model, "m1");
+        assert!(unchanged.enabled);
+        assert_eq!(unchanged.key_mode, KeyMode::Append);
+        assert_eq!(unchanged.updated_at_ms, 1_000);
+    }
+
+    #[test]
+    fn batch_rules_update_moves_first_model_and_creates_rest() {
+        let db = db();
+        let created = db
+            .create_rules(
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m1".into()],
+                    channel_id: 2,
+                    enabled: true,
+                    key_mode: KeyMode::Replace,
+                },
+                1_000,
+            )
+            .unwrap();
+        let id = created.items[0].id;
+        db.create_rule(rule("repo", "m2", 2), 1_100).unwrap();
+
+        let outcome = db
+            .update_rules(
+                id,
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m3".into(), "m1".into(), "m2".into()],
+                    channel_id: 2,
+                    enabled: false,
+                    key_mode: KeyMode::Append,
+                },
+                2_000,
+            )
+            .unwrap()
+            .unwrap();
+
+        let updated = outcome.updated.unwrap();
+        assert_eq!(updated.id, id);
+        assert_eq!(updated.model, "m3");
+        assert!(!updated.enabled);
+        assert_eq!(updated.key_mode, KeyMode::Append);
+        assert_eq!(outcome.created.len(), 1);
+        assert_eq!(outcome.created[0].model, "m1");
+        assert_eq!(outcome.skipped_models, vec!["m2"]);
+        assert_eq!(db.count_rules().unwrap(), 3);
+
+        let m1 = db
+            .list_rules(false)
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.model == "m1")
+            .unwrap();
+        assert!(!m1.enabled);
+        assert_eq!(m1.key_mode, KeyMode::Append);
+    }
+
+    #[test]
+    fn batch_rules_update_reports_first_model_conflict() {
+        let db = db();
+        let first = db
+            .create_rules(
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m1".into()],
+                    channel_id: 2,
+                    enabled: true,
+                    key_mode: KeyMode::Replace,
+                },
+                1_000,
+            )
+            .unwrap();
+        let second = db.create_rule(rule("repo", "m2", 2), 1_100).unwrap();
+
+        let outcome = db
+            .update_rules(
+                second.id,
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m1".into(), "m3".into()],
+                    channel_id: 2,
+                    enabled: true,
+                    key_mode: KeyMode::Replace,
+                },
+                2_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.conflict_model.as_deref(), Some("m1"));
+        assert!(outcome.updated.is_none());
+        assert!(outcome.created.is_empty());
+        assert_eq!(db.count_rules().unwrap(), 2);
+        assert_eq!(db.get_rule(first.items[0].id).unwrap().unwrap().model, "m1");
+        assert_eq!(db.get_rule(second.id).unwrap().unwrap().model, "m2");
     }
 
     #[test]

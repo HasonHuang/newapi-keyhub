@@ -131,11 +131,11 @@ function toggleTheme() {
 }
 
 function updateThemeLabel() {
-  const button = $('#theme-toggle');
-  if (!button) return;
   const label = effectiveTheme() === 'dark' ? '切换为浅色主题' : '切换为深色主题';
-  button.setAttribute('aria-label', label);
-  button.title = label;
+  $$('.theme-toggle').forEach((button) => {
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  });
 }
 
 /* ---------- Auth ---------- */
@@ -154,9 +154,14 @@ function showLogin(message = '') {
   const app = $('#app');
   const login = $('#login-view');
   const boot = $('#boot-screen');
+  const skip = $('.skip-link');
   if (boot) boot.hidden = true;
   app.hidden = true;
   login.hidden = false;
+  if (skip) {
+    skip.href = '#login-token';
+    skip.textContent = '跳到登录表单';
+  }
   const error = $('#login-error');
   if (message) {
     error.textContent = message;
@@ -169,9 +174,14 @@ function showLogin(message = '') {
 
 function showApp() {
   const boot = $('#boot-screen');
+  const skip = $('.skip-link');
   if (boot) boot.hidden = true;
   $('#login-view').hidden = true;
   $('#app').hidden = false;
+  if (skip) {
+    skip.href = '#main-content';
+    skip.textContent = '跳到主要内容';
+  }
   if (!location.hash.startsWith('#/')) {
     location.hash = '#/overview';
   }
@@ -209,6 +219,17 @@ function logout(message = '') {
   state.ingestRevealed = false;
   localStorage.removeItem(TOKEN_KEY);
   showLogin(message);
+}
+
+function requestLogout() {
+  confirmAction({
+    title: '退出登录？',
+    message: '浏览器中的管理员令牌会被清除。',
+    confirmLabel: '退出',
+    danger: false,
+  }).then((confirmed) => {
+    if (confirmed) logout();
+  });
 }
 
 async function handleLoginSubmit(event) {
@@ -337,6 +358,14 @@ async function switchView(view) {
       link.removeAttribute('aria-current');
     }
   });
+  const activeLink = $('.nav-link[aria-current="page"]');
+  if (
+    activeLink &&
+    activeLink.scrollIntoView &&
+    window.matchMedia('(max-width: 1160px)').matches
+  ) {
+    activeLink.scrollIntoView({ block: 'nearest', inline: 'center' });
+  }
   $$('[data-view-panel]').forEach((panel) => {
     panel.hidden = panel.dataset.viewPanel !== view;
   });
@@ -348,6 +377,7 @@ async function switchView(view) {
   } catch (err) {
     if (seq !== state.viewSeq) return;
     if (err instanceof ApiError && err.status === 401) return;
+    clearAllTableBusy();
     toast(err.message || '加载失败。', 'error');
   }
 }
@@ -478,6 +508,7 @@ function nextScheduledRun(stats) {
 }
 
 function renderRecentRuns() {
+  clearTableBusy('#recent-runs-body');
   const body = $('#recent-runs-body');
   const empty = $('#recent-runs-empty');
   const runs = state.recentRuns || [];
@@ -624,6 +655,8 @@ async function loadKeys(seq = state.viewSeq, refresh = false) {
 }
 
 function renderKeys() {
+  clearTableBusy('#keys-tbody');
+  hideKeyTooltip();
   const { items, total, limit, offset, status, q, revealed } = state.keys;
   const body = $('#keys-tbody');
   const empty = $('#keys-empty');
@@ -654,15 +687,17 @@ function renderKeys() {
         <td><div class="row-primary"><strong>${esc(item.source)}</strong><small>#${item.id}</small></div></td>
         <td>${modelChips(item.models, item.model)}</td>
         <td>
-          <span class="key-value ${isRevealed ? 'is-revealed' : ''}" data-key-display="${item.id}">${esc(keyText)}</span>
-          <span class="row-actions">
-            <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="reveal" data-id="${item.id}" aria-label="${isRevealed ? '隐藏 Key' : '显示 Key'}" title="${isRevealed ? '隐藏 Key' : '显示 Key'}">
-              <svg class="icon" aria-hidden="true"><use href="#${isRevealed ? 'i-eye-off' : 'i-eye'}"></use></svg>
-            </button>
-            <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="copy" data-id="${item.id}" aria-label="复制 Key" title="复制 Key">
-              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
-            </button>
-          </span>
+          <div class="key-field">
+            <span class="key-value ${isRevealed ? 'is-revealed' : ''}" data-key-display="${item.id}">${esc(keyText)}</span>
+            <span class="row-actions">
+              <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="reveal" data-id="${item.id}" aria-label="${isRevealed ? '隐藏 Key' : '显示 Key'}" title="${isRevealed ? '隐藏 Key' : '显示 Key'}">
+                <svg class="icon" aria-hidden="true"><use href="#${isRevealed ? 'i-eye-off' : 'i-eye'}"></use></svg>
+              </button>
+              <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="copy" data-id="${item.id}" aria-label="复制 Key" title="复制 Key">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              </button>
+            </span>
+          </div>
         </td>
         <td class="nowrap">${esc(formatDateTime(item.reported_at_ms))}</td>
         <td>${keyStatusBadge(item.status)}</td>
@@ -683,7 +718,8 @@ function modelChips(models, fallback) {
   return `<span class="model-list">${list.map((model) => `<span class="mono">${esc(model)}</span>`).join('')}</span>`;
 }
 
-function handleKeysTableClick(event) {  const button = event.target.closest('button[data-action]');
+function handleKeysTableClick(event) {
+  const button = event.target.closest('button[data-action]');
   if (!button) return;
   const id = Number(button.dataset.id);
   const item = state.keys.items.find((key) => key.id === id);
@@ -691,13 +727,19 @@ function handleKeysTableClick(event) {  const button = event.target.closest('but
   const action = button.dataset.action;
 
   if (action === 'reveal') {
+    const fromKeyboard = event.detail === 0;
     if (state.keys.revealed.has(id)) state.keys.revealed.delete(id);
     else state.keys.revealed.add(id);
     renderKeys();
+    if (fromKeyboard) {
+      $('#keys-tbody')
+        .querySelector(`button[data-action="reveal"][data-id="${id}"]`)
+        ?.focus({ preventScroll: true });
+    }
     return;
   }
   if (action === 'copy') {
-    copyText(item.key, 'Key 已复制。');
+    copyText(item.key, 'Key 已复制。', button);
     return;
   }
   if (action === 'invalidate') {
@@ -720,6 +762,84 @@ function handleKeysTableClick(event) {  const button = event.target.closest('but
       }
     });
   }
+}
+
+let keyTooltipTimer = 0;
+
+function hideKeyTooltip() {
+  window.clearTimeout(keyTooltipTimer);
+  const tooltip = $('#key-tooltip');
+  if (!tooltip) return;
+  tooltip.classList.remove('is-visible');
+  tooltip.setAttribute('aria-hidden', 'true');
+}
+
+function positionFloatingTooltip(tooltip, anchor, margin = 8) {
+  const rect = anchor.getBoundingClientRect();
+  const width = tooltip.offsetWidth;
+  const height = tooltip.offsetHeight;
+  let left = rect.left + rect.width / 2 - width / 2;
+  left = Math.min(Math.max(left, margin), window.innerWidth - width - margin);
+  let top = rect.top - height - margin;
+  if (top < margin) top = rect.bottom + margin;
+  if (top + height > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - height - margin);
+  }
+  tooltip.style.left = `${Math.round(left)}px`;
+  tooltip.style.top = `${Math.round(top)}px`;
+}
+
+function showKeyTooltip(anchor) {
+  const tooltip = $('#key-tooltip');
+  if (!tooltip) return;
+  tooltip.textContent = anchor.textContent;
+  tooltip.style.maxWidth = `${Math.min(520, window.innerWidth - 16)}px`;
+  tooltip.classList.add('is-visible');
+  tooltip.setAttribute('aria-hidden', 'false');
+  positionFloatingTooltip(tooltip, anchor, 8);
+}
+
+function hideHelpTooltip() {
+  const tooltip = $('#help-tooltip');
+  if (!tooltip) return;
+  tooltip.classList.remove('is-visible');
+  tooltip.setAttribute('aria-hidden', 'true');
+  if (
+    typeof tooltip.hidePopover === 'function' &&
+    tooltip.matches(':popover-open')
+  ) {
+    tooltip.hidePopover();
+  }
+}
+
+function showHelpTooltip(anchor) {
+  const tooltip = $('#help-tooltip');
+  if (!tooltip) return;
+  const text = anchor.dataset.help || '';
+  if (!text) return;
+  tooltip.textContent = text;
+  if (
+    typeof tooltip.showPopover === 'function' &&
+    !tooltip.matches(':popover-open')
+  ) {
+    tooltip.showPopover();
+  }
+  tooltip.classList.add('is-visible');
+  tooltip.setAttribute('aria-hidden', 'false');
+  positionFloatingTooltip(tooltip, anchor, 6);
+}
+
+function handleKeyTooltipEnter(event) {
+  const anchor = event.target.closest('.key-value');
+  if (!anchor || !anchor.closest('#keys-tbody')) return;
+  window.clearTimeout(keyTooltipTimer);
+  keyTooltipTimer = window.setTimeout(() => {
+    if (anchor.isConnected) showKeyTooltip(anchor);
+  }, 220);
+}
+
+function handleKeyTooltipLeave(event) {
+  if (event.target.closest('.key-value')) hideKeyTooltip();
 }
 
 function openAddKeyModal() {
@@ -812,6 +932,7 @@ async function loadRules(seq = state.viewSeq, refresh = false) {
 }
 
 function renderRules() {
+  clearTableBusy('#rules-tbody');
   const body = $('#rules-tbody');
   const empty = $('#rules-empty');
   const scrolling = body.closest('.table-scroll');
@@ -834,7 +955,7 @@ function renderRules() {
         ? channelLedgerText(state.channelAuth.get(rule.channel_id), true)
         : '';
       return `<tr>
-        <td><div class="rule-mapping">${ruleChip(rule.source)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model)}</div></td>
+        <td><div class="row-primary"><div class="rule-mapping">${ruleChip(rule.source)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model, true)}</div><small>规则 #${rule.id}</small></div></td>
         <td><div class="row-primary"><span class="nowrap">${channelLabel(rule.channel_id)}</span>${ledger ? `<small>${esc(ledger)}</small>` : ''}</div></td>
         <td>${keyModeChip(rule.key_mode)}</td>
         <td>${ruleAuthStatus(rule.channel_id)}</td>
@@ -859,10 +980,28 @@ function renderRules() {
     .join('');
 }
 
-function ruleChip(value) {
-  return value === '*'
-    ? '<span class="badge badge-info">任意 *</span>'
-    : `<span class="mono">${esc(value)}</span>`;
+const MODEL_TOKEN_DELIMITER = /[\n\r,，、]/;
+
+function splitModelTokens(value) {
+  return value
+    .split(MODEL_TOKEN_DELIMITER)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function hasModelDelimiter(value) {
+  return /[,，、]/.test(value);
+}
+
+function ruleChip(value, warnComma = false) {
+  if (value === '*') {
+    return '<span class="badge badge-info">任意 *</span>';
+  }
+  const warning =
+    warnComma && hasModelDelimiter(value)
+      ? `<span class="rule-model-warning" role="img" aria-label="模型包含分隔符，可能不是预期写法" title="模型包含逗号或顿号。请编辑这条规则，把模型分开填写。"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span>`
+      : '';
+  return `<span class="mono">${esc(value)}</span>${warning}`;
 }
 
 function channelLabel(channelId) {
@@ -955,6 +1094,10 @@ const RULE_MODE_WARNING = [
   '保存规则不会授权渠道。请到“渠道授权”页完成授权。',
 ];
 
+function ruleHelpButton(text, warning = false) {
+  return `<button type="button" class="field-help${warning ? ' field-help-warning' : ''}" data-help="${escAttr(text)}" aria-label="${escAttr(text)}">${warning ? '!' : '?'}</button>`;
+}
+
 function channelMetadataFresh() {
   return state.channelMetaLoaded && !state.channelMetaStale;
 }
@@ -994,57 +1137,77 @@ function openRuleModal(rule = null) {
         )
         .join('')
     : '';
-  const channelNotice = metadataFresh
-    ? ''
-    : `<p class="field-hint">${
-        state.channelMetaStale
-          ? '渠道列表可能不是最新。请手动输入渠道 ID。'
-          : '无法从 NewAPI 读取渠道列表。请手动输入渠道 ID。'
-      }</p>`;
+  const sourceHint = '* 匹配任意字符。可与文本组合，例如 repo-*。';
+  const modelHint = editing
+    ? '可添加 1 个或多个模型。保存后每条规则只包含一个模型；新增的模型会创建新规则。* 可与文本组合，例如 gpt*。Key 有多个模型时，任意一个匹配即可。'
+    : '可添加 1 个或多个模型；用逗号、顿号或 Enter 分隔。* 可与文本组合，例如 gpt*。Key 有多个模型时，任意一个匹配即可。';
+  const channelHint = metadataFresh
+    ? '从 NewAPI 列表选择渠道，或手动输入渠道 ID。'
+    : state.channelMetaStale
+      ? '渠道列表可能不是最新。请手动输入渠道 ID。'
+      : '无法从 NewAPI 读取渠道列表。请手动输入渠道 ID。';
+  const channelIdHint = '手动输入 NewAPI 渠道 ID。渠道 ID 必须为正整数。';
 
   const body = `<form id="rule-form" class="modal-form" novalidate>
     ${editing ? `<input type="hidden" id="rule-id" value="${rule.id}">` : ''}
     <div class="form-row">
       <div class="field">
-        <label for="rule-source">来源 <span class="required">*</span></label>
-        <input id="rule-source" name="source" autocomplete="off" value="${escAttr(rule ? rule.source : '*')}" placeholder="例如 github-repo 或 gpt*" required>
-        <p class="field-hint"><code>*</code> 匹配任意字符。可与文本组合，例如 <code>repo-*</code>。</p>
+        <div class="field-label-row">
+          <label for="rule-source">来源 <span class="required">*</span></label>
+          ${ruleHelpButton(sourceHint)}
+        </div>
+        <input id="rule-source" name="source" autocomplete="off" value="${escAttr(rule ? rule.source : '*')}" placeholder="例如 github-repo 或 gpt*" aria-describedby="rule-source-hint" required>
+        <p id="rule-source-hint" class="sr-only">${esc(sourceHint)}</p>
       </div>
       <div class="field">
-        <label for="rule-model">模型 <span class="required">*</span></label>
-        <input id="rule-model" name="model" autocomplete="off" value="${escAttr(rule ? rule.model : '*')}" placeholder="例如 gpt-4o 或 gpt*" required>
-        <p class="field-hint"><code>*</code> 可与文本组合，例如 <code>gpt*</code>。Key 有多个模型时，任意一个匹配即可。</p>
+        <div class="field-label-row">
+          <label for="rule-model-input">模型 <span class="required">*</span></label>
+          ${ruleHelpButton(modelHint)}
+        </div>
+        <div class="chip-input" id="rule-model-chips-box">
+          <div class="chip-list" id="rule-model-chips" role="list"></div>
+          <input id="rule-model-input" autocomplete="off" placeholder="输入模型，Enter 添加" required aria-required="true" aria-describedby="rule-model-hint rule-model-error">
+        </div>
+        <p class="sr-only" id="rule-model-hint">${esc(modelHint)}</p>
+        <p id="rule-model-error" class="field-error" role="alert" hidden></p>
+        <p id="rule-model-summary" class="field-hint"></p><span id="rule-model-announce" class="sr-only" role="status" aria-live="polite"></span>
       </div>
     </div>
     <div class="form-row">
       <div class="field">
-        <label for="rule-channel-select">从 NewAPI 选择渠道</label>
-        <select id="rule-channel-select" ${metadataFresh && state.channels.length ? '' : 'disabled'}>
+        <div class="field-label-row">
+          <label for="rule-channel-select">从 NewAPI 选择渠道</label>
+          ${ruleHelpButton(channelHint, !metadataFresh)}
+        </div>
+        <select id="rule-channel-select" aria-describedby="rule-channel-hint" ${metadataFresh && state.channels.length ? '' : 'disabled'}>
           <option value="">手动输入渠道 ID</option>
           ${channelOptions}
         </select>
-        ${channelNotice}
+        <p id="rule-channel-hint" class="sr-only">${esc(channelHint)}</p>
       </div>
       <div class="field">
-        <label for="rule-channel">渠道 ID <span class="required">*</span></label>
-        <input id="rule-channel" name="channel_id" type="number" min="1" step="1" inputmode="numeric" value="${rule ? rule.channel_id : ''}" placeholder="例如 2" required>
+        <div class="field-label-row">
+          <label for="rule-channel">渠道 ID <span class="required">*</span></label>
+          ${ruleHelpButton(channelIdHint)}
+        </div>
+        <input id="rule-channel" name="channel_id" type="number" min="1" step="1" inputmode="numeric" value="${rule ? rule.channel_id : ''}" placeholder="例如 2" aria-describedby="rule-channel-id-hint rule-channel-capability" required>
+        <p id="rule-channel-id-hint" class="sr-only">${esc(channelIdHint)}</p>
         <p class="field-hint" id="rule-channel-capability">模式未知</p>
       </div>
     </div>
     <fieldset class="mode-fieldset" id="rule-mode-fieldset">
-      <legend>写入方式 <span class="required">*</span></legend>
+      <legend><span class="field-label-row">写入方式 <span class="required">*</span>${ruleHelpButton(RULE_MODE_WARNING.join(' '), true)}</span></legend>
       <div class="mode-options">
         <label class="mode-option" id="rule-mode-replace-option">
           <input type="radio" name="key_mode" value="replace" ${initialMode === 'replace' ? 'checked' : ''} required>
           <span class="mode-option-copy">
-            <span class="mode-option-title"><strong>覆盖</strong>：本渠道任一启用覆盖规则命中 Key，就整渠道替换；追加命中的 Key 也写入</span>
+            <span class="mode-option-title"><strong>覆盖</strong>：整渠道替换 Key 列表</span>
           </span>
         </label>
         <label class="mode-option" id="rule-mode-append-option">
           <input type="radio" name="key_mode" value="append" ${initialMode === 'append' ? 'checked' : ''} required>
           <span class="mode-option-copy">
-            <span class="mode-option-title"><strong>追加</strong>：仅当本渠道无覆盖规则命中时保留旧 Key；有覆盖命中时旧 Key 仍会丢失</span>
-            <small class="mode-option-note">单 Key 渠道不可选</small>
+            <span class="mode-option-title"><strong>追加</strong>：仅无覆盖命中时保留旧 Key</span>
             <small class="mode-option-note" id="rule-mode-append-note" hidden></small>
           </span>
         </label>
@@ -1052,16 +1215,15 @@ function openRuleModal(rule = null) {
       <div id="rule-mode-preserved" class="notice notice-warning" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
         <div class="notice-lines">
-          <p><strong>这条规则已保存为“追加”。</strong></p>
-          <p id="rule-mode-preserved-reason"></p>
-          <p>保留“追加”可以继续保存，但推送预检会拒绝这个渠道。请确认渠道模式，或改为“覆盖”。</p>
+          <p><strong>这条规则已保存为“追加”。</strong><span id="rule-mode-preserved-reason"></span></p>
+          <p>可以继续保存；推送预检会拒绝这个渠道。请确认渠道模式，或改为“覆盖”。</p>
         </div>
       </div>
       <div id="rule-mode-conflict" class="notice notice-info" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
         <p id="rule-mode-conflict-text"></p>
       </div>
-      <div id="rule-mode-replace-confirm" class="notice notice-warning" hidden>
+      <div id="rule-mode-replace-confirm" class="notice notice-warning rule-mode-confirm" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
         <div class="notice-lines">
           <p><strong>写入方式已从“追加”改为“覆盖”。</strong>覆盖会整体替换渠道的 Key 列表。</p>
@@ -1079,12 +1241,11 @@ function openRuleModal(rule = null) {
         <p id="rule-channel-result-text"></p>
       </div>
     </div>
-    <label class="check-row">
+    <label class="check-row rule-enabled-row">
       <input type="checkbox" id="rule-enabled" ${!rule || rule.enabled ? 'checked' : ''}>
       <span><strong>启用这条规则</strong><small>停用的规则不参与推送。</small></span>
     </label>
     <p id="rule-error" class="form-error" role="alert" hidden></p>
-    ${warningNotice(RULE_MODE_WARNING)}
   </form>`;
 
   openModal({
@@ -1114,38 +1275,112 @@ function openRuleModal(rule = null) {
             if (confirmInput) confirmInput.focus();
             return false;
           }
+          const source = form.source.value.trim();
+          const channelId = Number(form.channel_id.value);
+          const enabled = $('#rule-enabled').checked;
+
+          modelFieldError('');
+          if (!commitModelInput()) {
+            modelInputEl.focus();
+            return false;
+          }
+          if (!modelValues.length) {
+            modelFieldError('请至少添加一个模型。');
+            modelInputEl.focus();
+            return false;
+          }
+          if (source) {
+            if (editing) {
+              const first = modelValues[0];
+              const conflict = state.rules.some(
+                (item) =>
+                  item.id !== rule.id &&
+                  item.source === source &&
+                  item.model === first &&
+                  item.channel_id === channelId,
+              );
+              if (conflict) {
+                modelFieldError(`模型 ${first} 已被其他规则使用。请调整模型顺序或删除重复规则。`);
+                modelInputEl.focus();
+                return false;
+              }
+            } else {
+              const duplicates = modelValues.filter((model) =>
+                state.rules.some(
+                  (item) =>
+                    item.source === source &&
+                    item.model === model &&
+                    item.channel_id === channelId,
+                ),
+              );
+              if (duplicates.length) {
+                modelFieldError(`已存在相同来源、模型和渠道的规则：${duplicates.join('、')}。`);
+                modelInputEl.focus();
+                return false;
+              }
+            }
+          }
           const payload = {
-            source: form.source.value,
-            model: form.model.value,
-            channel_id: Number(form.channel_id.value),
-            enabled: $('#rule-enabled').checked,
+            source,
+            models: [...modelValues],
+            channel_id: channelId,
+            enabled,
             key_mode: keyMode,
           };
           try {
+            const auth = state.channelAuth.get(payload.channel_id);
+            const needsAuth = state.channelAuthLoaded && (!auth || !auth.approved);
+            const authHint = needsAuth ? '请到“渠道授权”页完成授权。' : '';
             if (editing) {
-              await adminApi(`/rules/${rule.id}`, { method: 'PUT', body: payload });
-              toast('规则已更新。');
+              const result = await adminApi(`/rules/${rule.id}/batch`, {
+                method: 'PUT',
+                body: payload,
+              });
+              const created = result.items.length;
+              const skipped = result.skipped.length;
+              let message = '规则已更新。';
+              if (created) message += ` 新增 ${formatNumber(created)} 条规则。`;
+              if (skipped) message += ` ${formatNumber(skipped)} 条已存在，未重复创建。`;
+              message += authHint;
+              toast(message, skipped || needsAuth ? 'warning' : 'success');
             } else {
-              await adminApi('/rules', { method: 'POST', body: payload });
-              const auth = state.channelAuth.get(payload.channel_id);
-              const needsAuth = state.channelAuthLoaded && auth && !auth.approved;
-              toast(
-                needsAuth ? '规则已创建。请到“渠道授权”页完成授权。' : '规则已创建。',
-                needsAuth ? 'warning' : 'success',
-              );
+              const result = await adminApi('/rules/batch', { method: 'POST', body: payload });
+              const created = result.items.length;
+              const skipped = result.skipped.length;
+              if (!created && skipped) {
+                toast(`未创建规则：所选模型都已存在（${formatNumber(skipped)} 条）。`, 'warning');
+              } else if (skipped) {
+                toast(
+                  `已创建 ${formatNumber(created)} 条规则；${formatNumber(skipped)} 条已存在，未重复创建。${authHint}`,
+                  needsAuth ? 'warning' : 'success',
+                );
+              } else {
+                toast(
+                  `规则已创建（${formatNumber(created)} 条）。${authHint}`,
+                  needsAuth ? 'warning' : 'success',
+                );
+              }
             }
             await loadRules(state.viewSeq);
             loadStatsQuietly();
             return true;
           } catch (err) {
-            error.textContent = err.message;
-            error.hidden = false;
             const field = err.field;
-            if (field === 'channel_id') form.channel_id.focus();
-            else if (field === 'key_mode') {
-              const target = form.querySelector('input[name="key_mode"]:not(:disabled)');
-              if (target) target.focus();
-            } else if (field && form[field]) form[field].focus();
+            if (err.code === 'duplicate_record') {
+              modelFieldError('已存在相同来源、模型和渠道的规则。请调整模型顺序或删除重复规则。');
+              modelInputEl.focus();
+            } else if (field === 'models' || field === 'model') {
+              modelFieldError(err.message);
+              modelInputEl.focus();
+            } else {
+              error.textContent = err.message;
+              error.hidden = false;
+              if (field === 'channel_id') form.channel_id.focus();
+              else if (field === 'key_mode') {
+                const target = form.querySelector('input[name="key_mode"]:not(:disabled)');
+                if (target) target.focus();
+              } else if (field && form[field]) form[field].focus();
+            }
             return false;
           }
         },
@@ -1158,6 +1393,159 @@ function openRuleModal(rule = null) {
   const channelInput = $('#rule-channel');
   const appendInput = form.querySelector('input[name="key_mode"][value="append"]');
   const appendOption = $('#rule-mode-append-option');
+  const modelInputEl = $('#rule-model-input');
+  const modelChipsBox = $('#rule-model-chips-box');
+  const modelChipsEl = $('#rule-model-chips');
+  const modelErrorEl = $('#rule-model-error');
+  const modelSummaryEl = $('#rule-model-summary');
+  const modelAnnounceEl = $('#rule-model-announce');
+  // Keep these limits in sync with MAX_MODELS and MAX_MODEL_LEN in validation.rs.
+  const MAX_RULE_MODELS = 32;
+  const MAX_RULE_MODEL_LEN = 256;
+  let modelValues = editing ? splitModelTokens(rule.model) : [];
+  let announcedModelCount = null;
+
+  function modelFieldError(message) {
+    if (!modelErrorEl) return;
+    modelErrorEl.textContent = message || '';
+    modelErrorEl.hidden = !message;
+    if (modelChipsBox) modelChipsBox.classList.toggle('is-invalid', Boolean(message));
+    if (message) modelInputEl.setAttribute('aria-invalid', 'true');
+    else modelInputEl.removeAttribute('aria-invalid');
+  }
+
+  function clearModelErrorIfIdle() {
+    if (!modelInputEl.value.trim()) modelFieldError('');
+  }
+
+  function updateModelSummary() {
+    if (!modelSummaryEl) return;
+    const source = form.source.value.trim() || '*';
+    const channelId = Number(channelInput.value);
+    const mode = checkedMode() === 'append' ? '追加' : '覆盖';
+    const preview = [...modelValues];
+    for (const value of splitModelTokens(modelInputEl.value)) {
+      if (!preview.includes(value)) preview.push(value);
+    }
+    if (!preview.length) {
+      modelSummaryEl.textContent = '请至少添加一个模型。';
+    } else {
+      const channel =
+        Number.isInteger(channelId) && channelId > 0 ? `渠道 #${channelId}` : '渠道（未填写）';
+      modelSummaryEl.textContent = editing
+        ? `保存后：${source} + ${preview.join('、')} → ${channel}（${mode}）；新增模型会创建新规则。`
+        : `将创建 ${formatNumber(preview.length)} 条规则：${source} + ${preview.join('、')} → ${channel}（${mode}）。`;
+    }
+    if (announcedModelCount !== null && announcedModelCount !== modelValues.length) {
+      modelAnnounceEl.textContent = modelValues.length
+        ? `当前有 ${formatNumber(modelValues.length)} 个模型。`
+        : '当前没有模型。';
+    }
+    announcedModelCount = modelValues.length;
+  }
+
+  function renderModelChips() {
+    if (!modelChipsEl) return;
+    modelChipsEl.innerHTML = modelValues
+      .map(
+        (value, index) =>
+          `<span class="chip" role="listitem">
+            <span class="chip-label">${esc(value)}</span>
+            <button type="button" class="chip-remove" data-index="${index}" aria-label="移除模型 ${escAttr(value)}" title="移除模型">×</button>
+          </span>`,
+      )
+      .join('');
+    updateModelSummary();
+  }
+
+  function commitModelInput() {
+    if (!modelInputEl) return true;
+    const raw = modelInputEl.value;
+    if (!raw.trim()) return true;
+    const parts = splitModelTokens(raw);
+    const rejected = [];
+    let hadError = false;
+
+    for (const value of parts) {
+      if (value.length > MAX_RULE_MODEL_LEN) {
+        modelFieldError(`模型不能超过 ${MAX_RULE_MODEL_LEN} 个字符。`);
+        rejected.push(value);
+        hadError = true;
+        continue;
+      }
+      if (/[\u0000-\u001f\u007f]/.test(value)) {
+        modelFieldError('模型不能包含控制字符。');
+        rejected.push(value);
+        hadError = true;
+        continue;
+      }
+      if (modelValues.includes(value)) continue;
+      if (modelValues.length >= MAX_RULE_MODELS) {
+        modelFieldError(`最多添加 ${MAX_RULE_MODELS} 个模型。`);
+        rejected.push(value);
+        hadError = true;
+        continue;
+      }
+      modelValues.push(value);
+    }
+
+    if (hadError) {
+      modelInputEl.value = rejected.join('，');
+      renderModelChips();
+      return false;
+    }
+    modelInputEl.value = '';
+    modelFieldError('');
+    renderModelChips();
+    return true;
+  }
+
+  modelChipsEl.addEventListener('mousedown', (event) => {
+    if (event.target.closest('button[data-index]')) event.preventDefault();
+  });
+  modelChipsEl.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-index]');
+    if (!button) return;
+    const index = Number(button.dataset.index);
+    if (!Number.isInteger(index)) return;
+    modelValues.splice(index, 1);
+    renderModelChips();
+    clearModelErrorIfIdle();
+    modelInputEl.focus();
+  });
+  modelChipsBox.addEventListener('click', (event) => {
+    if (event.target === modelChipsBox || event.target === modelChipsEl) modelInputEl.focus();
+  });
+  modelInputEl.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (['Enter', ',', '，', '、'].includes(event.key)) {
+      event.preventDefault();
+      commitModelInput();
+    } else if (event.key === 'Backspace' && !modelInputEl.value && modelValues.length) {
+      event.preventDefault();
+      modelValues.pop();
+      renderModelChips();
+      clearModelErrorIfIdle();
+    }
+  });
+  modelInputEl.addEventListener('blur', (event) => {
+    const next = event.relatedTarget;
+    if (next && next.nodeType === 1 && modelChipsBox.contains(next)) return;
+    commitModelInput();
+  });
+  modelInputEl.addEventListener('paste', (event) => {
+    const text = event.clipboardData ? event.clipboardData.getData('text') : '';
+    if (!text || !MODEL_TOKEN_DELIMITER.test(text)) return;
+    event.preventDefault();
+    modelInputEl.value = modelInputEl.value + text;
+    commitModelInput();
+  });
+  modelInputEl.addEventListener('input', updateModelSummary);
+  form.source.addEventListener('input', () => {
+    clearModelErrorIfIdle();
+    updateModelSummary();
+  });
+  renderModelChips();
 
   function checkedMode() {
     const checked = form.querySelector('input[name="key_mode"]:checked');
@@ -1189,8 +1577,11 @@ function openRuleModal(rule = null) {
     appendInput.disabled = !availability.allowed;
     appendOption.classList.toggle('is-disabled', appendInput.disabled);
 
+    const preservedVisible =
+      preserveAppend && selected === 'append' && !availability.allowed && validChannel;
+
     const note = $('#rule-mode-append-note');
-    if (!availability.allowed && validChannel) {
+    if (!availability.allowed && validChannel && !preservedVisible) {
       note.textContent = availability.reason;
       note.hidden = false;
     } else {
@@ -1198,12 +1589,7 @@ function openRuleModal(rule = null) {
     }
 
     const preserved = $('#rule-mode-preserved');
-    if (
-      preserveAppend &&
-      selected === 'append' &&
-      !availability.allowed &&
-      validChannel
-    ) {
+    if (preservedVisible) {
       $('#rule-mode-preserved-reason').textContent = `${availability.reason}。`;
       preserved.hidden = false;
     } else {
@@ -1243,10 +1629,10 @@ function openRuleModal(rule = null) {
         const channelResult = state.channelAuth.get(channelId);
         if (channelResult && channelResult.key_mode) {
           resultText.textContent = channelLedgerText(channelResult);
+          resultBlock.hidden = false;
         } else {
-          resultText.textContent = '当前没有已保存的渠道结果。上报 Key 后显示。';
+          resultBlock.hidden = true;
         }
-        resultBlock.hidden = false;
       }
     }
 
@@ -1254,6 +1640,9 @@ function openRuleModal(rule = null) {
     const confirmBlock = $('#rule-mode-replace-confirm');
     confirmBlock.hidden = !confirming;
     if (!confirming) $('#rule-mode-replace-confirmed').checked = false;
+
+    clearModelErrorIfIdle();
+    updateModelSummary();
   }
 
   if (select) {
@@ -1306,16 +1695,22 @@ function renderSchedules(items, timezone) {
   list.innerHTML = items
     .map((item, index) => {
       const invalid = item.error ? ' is-invalid' : '';
+      const soon =
+        !item.error &&
+        item.next_run_ms &&
+        item.next_run_ms > Date.now() &&
+        item.next_run_ms - Date.now() <= 3600000;
       const nextText = item.error
         ? `无效：${esc(item.error)}`
         : item.next_run_ms
           ? `下次：${esc(formatDateTime(item.next_run_ms))}（${esc(relativeTime(item.next_run_ms))}）`
           : '尚未计算下一次执行';
       return `<div class="schedule-item${invalid}" data-index="${index}">
+        <span class="schedule-index" aria-hidden="true">${index + 1}</span>
         <div class="schedule-main">
           <label class="sr-only" for="schedule-input-${index}">推送时间 ${index + 1}</label>
           <input id="schedule-input-${index}" class="schedule-input" value="${escAttr(item.expression)}" spellcheck="false" autocomplete="off" data-index="${index}" placeholder="00:00:00 或 cron">
-          <span class="schedule-next ${item.error ? 'is-error' : ''}">${nextText}</span>
+          <span class="schedule-next ${item.error ? 'is-error' : ''}${soon ? ' is-soon' : ''}">${nextText}</span>
         </div>
         <button type="button" class="btn btn-icon btn-ghost btn-danger-ghost" data-remove-schedule="${index}" aria-label="删除这个推送时间" title="删除">
           <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
@@ -1364,6 +1759,8 @@ function addSchedule(value = '') {
 function setSchedulesDirty(dirty) {
   state.schedulesDirty = dirty;
   $('#schedules-dirty').hidden = !dirty;
+  const panel = $('#schedules-list').closest('.panel');
+  if (panel) panel.classList.toggle('is-dirty', dirty);
 }
 
 async function saveSchedules() {
@@ -1405,6 +1802,7 @@ async function loadRuns(seq = state.viewSeq, refresh = false) {
 }
 
 function renderRuns() {
+  clearTableBusy('#runs-tbody');
   const { items, total, limit, offset } = state.runs;
   const body = $('#runs-tbody');
   const empty = $('#runs-empty');
@@ -1710,38 +2108,80 @@ async function rotateIngestToken() {
   }
 }
 
+function setAdminTokenHint(selector, message, isError) {
+  const hint = $(selector);
+  if (!hint) return;
+  hint.textContent = message;
+  hint.classList.toggle('field-error', isError);
+  hint.classList.toggle('field-hint', !isError);
+}
+
+function validateAdminTokenFields() {
+  const input = $('#admin-new-token');
+  const confirm = $('#admin-confirm-token');
+  if (!input || !confirm) return;
+  const token = input.value.trim();
+  const confirmation = confirm.value.trim();
+  const error = $('#admin-token-error');
+  if (error) {
+    error.hidden = true;
+    error.textContent = '';
+  }
+
+  if (token.length > 0 && token.length < 6) {
+    input.setAttribute('aria-invalid', 'true');
+    setAdminTokenHint(
+      '#admin-new-token-hint',
+      `还需 ${6 - token.length} 个字符。`,
+      true,
+    );
+  } else {
+    input.removeAttribute('aria-invalid');
+    setAdminTokenHint('#admin-new-token-hint', '至少 6 个字符，建议 32 位以上。', false);
+  }
+
+  if (confirmation.length > 0 && confirmation !== token) {
+    confirm.setAttribute('aria-invalid', 'true');
+    setAdminTokenHint('#admin-confirm-token-hint', '两次输入不一致。', true);
+  } else {
+    confirm.removeAttribute('aria-invalid');
+    setAdminTokenHint('#admin-confirm-token-hint', '再次输入以确认。', false);
+  }
+}
+
 async function saveAdminToken() {
   const input = $('#admin-new-token');
   const confirm = $('#admin-confirm-token');
   const error = $('#admin-token-error');
   const token = input.value.trim();
   error.hidden = true;
+  validateAdminTokenFields();
   if (token.length < 6) {
     error.textContent = '管理员令牌至少需要 6 个字符，建议使用 32 位以上随机字符。';
     error.hidden = false;
+    input.setAttribute('aria-invalid', 'true');
     input.focus();
     return;
   }
   if (token !== confirm.value.trim()) {
     error.textContent = '两次输入不一致。';
     error.hidden = false;
+    confirm.setAttribute('aria-invalid', 'true');
     confirm.focus();
     return;
   }
   try {
-    const result = await adminApi('/admin-token', { method: 'POST', body: { new_token: token } });
+    await adminApi('/admin-token', { method: 'POST', body: { new_token: token } });
     state.token = token;
     localStorage.setItem(TOKEN_KEY, token);
     input.value = '';
     confirm.value = '';
-    if (result.credentials_file_errors && result.credentials_file_errors.length) {
-      toast('管理员令牌已修改，但初始凭据文件未删除。请手动删除。', 'warning');
-    } else {
-      toast('管理员令牌已修改。旧令牌已失效。');
-    }
+    validateAdminTokenFields();
+    toast('管理员令牌已修改。旧令牌已失效。');
   } catch (err) {
     error.textContent = err.message;
     error.hidden = false;
+    input.setAttribute('aria-invalid', 'true');
     input.focus();
   }
 }
@@ -1896,6 +2336,7 @@ async function loadAuthorizations(seq = state.viewSeq, refresh = false) {
 function renderAuthorizations() {
   const body = $('#channels-tbody');
   if (!body) return;
+  clearTableBusy('#channels-tbody');
   const scroll = body.closest('.table-scroll');
   const empty = $('#channels-empty');
   const error = $('#channels-error');
@@ -1974,18 +2415,30 @@ function renderAuthorizations() {
 function authorizationRow(item) {
   const meta = state.channelMetaLoaded ? state.channelMeta.get(item.channel_id) : null;
   const name = meta && meta.name ? ` · ${esc(meta.name)}` : '';
+  const stateClass =
+    item.state === 'ready_to_authorize'
+      ? 'auth-row-ready'
+      : item.state === 'requires_reauthorization'
+        ? 'auth-row-reauth'
+        : item.state === 'waiting_for_keys'
+          ? 'auth-row-waiting'
+          : item.state === 'rules_disabled'
+            ? 'auth-row-disabled'
+            : String(item.state || '').startsWith('approved')
+              ? 'auth-row-approved'
+              : 'auth-row-unknown';
   const disabledRules =
     Number(item.disabled_rule_count) > 0
       ? `<small>${formatNumber(item.disabled_rule_count)} 停用</small>`
       : '';
-  return `<tr>
-    <td><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${esc(channelCapabilityLabel(meta))}</small></div></td>
-    <td><div class="row-primary"><strong>${formatNumber(item.enabled_rule_count)} 启用</strong>${disabledRules}</div></td>
-    <td><div class="row-primary"><strong>${formatNumber(item.matching_key_count)}</strong>${item.key_mode ? `<small>${esc(channelSourceCounts(item))}</small>` : ''}</div></td>
-    <td><div class="row-primary">${keyModeChip(item.key_mode)}${!item.key_mode && item.preauthorize_key_mode ? `<small>预授权 ${keyModeText(item.preauthorize_key_mode)}</small>` : ''}</div></td>
-    <td>${keyModeChip(item.approved_key_mode)}</td>
-    <td>${authStatusChip(item.state)}</td>
-    <td class="cell-actions">${authorizationActions(item)}</td>
+  return `<tr class="${stateClass}" role="row">
+    <td role="cell" data-label="渠道"><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${esc(channelCapabilityLabel(meta))}</small></div></td>
+    <td role="cell" data-label="规则"><div class="row-primary"><strong>${formatNumber(item.enabled_rule_count)} 启用</strong>${disabledRules}</div></td>
+    <td role="cell" data-label="写入 Key"><div class="row-primary"><strong>${formatNumber(item.matching_key_count)}</strong>${item.key_mode ? `<small>${esc(channelSourceCounts(item))}</small>` : ''}</div></td>
+    <td role="cell" data-label="当前方式"><div class="row-primary">${keyModeChip(item.key_mode)}${!item.key_mode && item.preauthorize_key_mode ? `<small>预授权 ${keyModeText(item.preauthorize_key_mode)}</small>` : ''}</div></td>
+    <td role="cell" data-label="授权方式">${keyModeChip(item.approved_key_mode)}</td>
+    <td role="cell" data-label="状态">${authStatusChip(item.state)}</td>
+    <td role="cell" data-label="操作" class="cell-actions">${authorizationActions(item)}</td>
   </tr>`;
 }
 
@@ -2123,7 +2576,7 @@ function updateAuthTabs(items) {
     if (count) count.textContent = counts ? formatNumber(counts[filter] || 0) : '—';
     const active = filter === state.channelAuthFilter;
     tab.classList.toggle('is-active', active);
-    tab.setAttribute('aria-selected', String(active));
+    tab.setAttribute('aria-pressed', String(active));
     tab.disabled = Boolean(state.channelAuthError);
   });
 }
@@ -2425,10 +2878,6 @@ const PUSH_APPEND_WARNING = [
   '需要清理时，请让本渠道出现覆盖命中，或在 NewAPI 中手动处理。',
 ];
 
-function previewKeyCount(channels) {
-  return channels.reduce((sum, channel) => sum + ((channel.keys || []).length), 0);
-}
-
 function previewTotals(channels) {
   return channels.reduce(
     (totals, channel) => {
@@ -2451,72 +2900,188 @@ function previewKeyItem(key) {
   return `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`;
 }
 
-function previewChannelCard(channel, authLabel = '', reason = '') {
+function wildcardMatch(pattern, value) {
+  const p = Array.from(pattern);
+  const v = Array.from(value);
+  let pi = 0;
+  let vi = 0;
+  let star = -1;
+  let mark = 0;
+  while (vi < v.length) {
+    if (pi < p.length && p[pi] === v[vi]) {
+      pi += 1;
+      vi += 1;
+    } else if (pi < p.length && p[pi] === '*') {
+      star = pi;
+      pi += 1;
+      mark = vi;
+    } else if (star !== -1) {
+      pi = star + 1;
+      mark += 1;
+      vi = mark;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === '*') pi += 1;
+  return pi === p.length;
+}
+
+function ruleMatchesKey(rule, key) {
+  if (!rule.enabled) return false;
+  const models = key.models && key.models.length ? key.models : [key.model];
+  return (
+    wildcardMatch(rule.source, key.source) &&
+    models.some((model) => wildcardMatch(rule.model, model))
+  );
+}
+
+function matchedRulesForChannel(channel, rules) {
+  const found = new Map();
+  for (const rule of rules) {
+    if (rule.channel_id !== channel.channel_id || !rule.enabled) continue;
+    if ((channel.keys || []).some((key) => ruleMatchesKey(rule, key))) {
+      found.set(rule.id, rule);
+    }
+  }
+  return Array.from(found.values());
+}
+
+function previewRuleRow(rule) {
+  return `<li class="preview-rule">
+    <span class="preview-rule-id">#${rule.id}</span>
+    <span class="preview-rule-pattern"><span class="mono">${esc(rule.source)}</span><span class="rule-mapping-arrow" aria-hidden="true">→</span><span class="mono">${esc(rule.model)}</span></span>
+    ${keyModeChip(rule.key_mode)}
+  </li>`;
+}
+
+function previewEquation(channel) {
+  const replace = Number(channel.replace_key_count) || 0;
+  const append = Number(channel.append_key_count) || 0;
+  const write = Number.isFinite(Number(channel.matching_key_count))
+    ? Number(channel.matching_key_count)
+    : (channel.keys || []).length;
+  const duplicate = Math.max(0, replace + append - write);
+  return `覆盖命中 ${formatNumber(replace)} + 追加命中 ${formatNumber(append)} → 写入 ${formatNumber(write)}${
+    duplicate > 0 ? `（去重 ${formatNumber(duplicate)}）` : ''
+  }`;
+}
+
+function previewChannelCard(channel, rules = []) {
   const keys = channel.keys || [];
-  const visible = keys.slice(0, 5);
+  const visible = keys.slice(0, 8);
   const remaining = keys.slice(visible.length);
   const name = channelDisplayName(channel.channel_id);
   const nameSuffix = name ? ` · ${esc(name)}` : '';
-  const reauthNote = channel.requires_reauthorization
-    ? `<span class="preview-mode-note">当前${keyModeText(channel.key_mode)}，已授权${keyModeText(channel.approved_key_mode)}</span>`
+  const matchedRules = rules.length
+    ? `<div class="preview-rules">
+        <span class="preview-label">命中规则</span>
+        <ul class="preview-rule-list">${rules.map(previewRuleRow).join('')}</ul>
+      </div>`
     : '';
-  const reasonNote = reason
-    ? `<span class="preview-mode-note">${esc(reason)}</span>`
+  const keyList = keys.length
+    ? `<ul class="preview-keys">${visible.map(previewKeyItem).join('')}</ul>
+      ${
+        remaining.length
+          ? `<details class="preview-more">
+              <summary>展开其余 ${formatNumber(remaining.length)} 个 Key，共 ${formatNumber(keys.length)} 个</summary>
+              <ul class="preview-keys">${remaining.map(previewKeyItem).join('')}</ul>
+            </details>`
+          : ''
+      }`
+    : '<p class="preview-group-empty">没有匹配 Key。</p>';
+  const modeNote = channel.key_mode
+    ? `<p class="preview-mode-outcome">${
+        channel.key_mode === 'replace'
+          ? '覆盖写入会删除名单外旧 Key。'
+          : '追加写入会保留旧 Key。'
+      }</p>`
     : '';
-  const authAction = authLabel
-    ? `<button type="button" class="btn btn-sm btn-secondary" data-preview-auth="${channel.channel_id}">${authLabel}</button>`
-    : '';
-  const ledger = channelLedgerText(channel);
-  return `<div class="preview-channel">
+  return `<article class="preview-channel" aria-label="渠道 #${channel.channel_id}">
     <div class="preview-channel-head">
       <div class="preview-channel-title">
         <strong>#${channel.channel_id}${nameSuffix}</strong>
         ${keyModeChip(channel.key_mode)}
-        ${reauthNote}
-        ${reasonNote}
       </div>
       <div class="preview-channel-actions">
-        <span class="badge badge-info">${formatNumber(keys.length)} 个 Key</span>
-        ${authAction}
+        <span class="preview-key-count">${formatNumber(keys.length)} 个 Key</span>
       </div>
     </div>
-    ${ledger ? `<p class="channel-ledger">${esc(ledger)}</p>` : ''}
-    ${
-      keys.length
-        ? `<ul class="preview-keys">${visible.map(previewKeyItem).join('')}</ul>
-          ${
-            remaining.length
-              ? `<details class="preview-more">
-                  <summary>展开其余 ${formatNumber(remaining.length)} 个 Key，共 ${formatNumber(keys.length)} 个</summary>
-                  <ul class="preview-keys">${remaining.map(previewKeyItem).join('')}</ul>
-                </details>`
-              : ''
-          }`
-        : '<p class="preview-group-empty">没有匹配 Key。</p>'
-    }
+    <div class="preview-channel-body">
+      ${matchedRules}
+      <div class="preview-content">
+        <div class="preview-content-head">
+          <span class="preview-label">推送内容</span>
+          <span class="preview-equation">${esc(previewEquation(channel))}</span>
+        </div>
+        ${keyList}
+      </div>
+      ${modeNote}
+    </div>
+  </article>`;
+}
+
+function previewSkipRow(channel, reason, authLabel = '') {
+  const name = channelDisplayName(channel.channel_id);
+  const nameSuffix = name ? ` · ${esc(name)}` : '';
+  const keys = (channel.keys || []).length;
+  const action = authLabel
+    ? `<button type="button" class="btn btn-sm btn-secondary" data-preview-auth="${channel.channel_id}">${authLabel}</button>`
+    : '';
+  return `<div class="preview-skip-row">
+    <div class="preview-skip-channel">
+      <span class="preview-skip-title"><strong>#${channel.channel_id}${nameSuffix}</strong>${keyModeChip(channel.key_mode)}</span>
+      <span>${esc(reason)} · ${formatNumber(keys)} 个 Key</span>
+    </div>
+    ${action}
   </div>`;
 }
 
-function previewGroup(title, hint, channels, authLabel = '', reasonFor = null) {
-  return `<section class="preview-group" aria-label="${escAttr(title)}">
-    <div class="preview-group-head">
-      <strong>${title}</strong>
-      <span>${hint}</span>
+function previewSkippedSection({
+  skipChannels,
+  reauthChannels,
+  unpushableChannels,
+  unmatched,
+  totalActive,
+  totalChannels,
+  open,
+}) {
+  const parts = [];
+  if (skipChannels.length) parts.push(`待授权 ${formatNumber(skipChannels.length)}`);
+  if (reauthChannels.length) parts.push(`需重新授权 ${formatNumber(reauthChannels.length)}`);
+  if (unpushableChannels.length) parts.push(`不可推送 ${formatNumber(unpushableChannels.length)}`);
+  if (unmatched.length) parts.push(`未匹配 ${formatNumber(unmatched.length)}`);
+  if (!parts.length) return '';
+  const hasSkippedChannels =
+    skipChannels.length + reauthChannels.length + unpushableChannels.length > 0;
+  const summaryText = hasSkippedChannels
+    ? unmatched.length
+      ? `未推送与未匹配（${parts.join(' · ')}）`
+      : `未推送渠道（${parts.join(' · ')}）`
+    : `未匹配 Key（${formatNumber(unmatched.length)} 个），不会写入`;
+  const rows = [
+    ...skipChannels.map((channel) => previewSkipRow(channel, '待授权', '去授权')),
+    ...reauthChannels.map((channel) => previewSkipRow(channel, '需重新授权', '重新授权')),
+    ...unpushableChannels.map((channel) =>
+      previewSkipRow(channel, previewChannelPushability(channel).reason),
+    ),
+  ].join('');
+  const unmatchedBlock = unmatched.length
+    ? `<details class="preview-unmatched">
+        <summary>未匹配 Key（${formatNumber(unmatched.length)} 个），不会写入</summary>
+        <div class="preview-channel">
+          <ul class="preview-keys">${unmatched.map(previewKeyItem).join('')}</ul>
+        </div>
+      </details>`
+    : '';
+  return `<details class="preview-skipped"${open ? ' open' : ''}>
+    <summary>${summaryText}</summary>
+    <div class="preview-skipped-body">
+      ${rows ? `<div class="preview-skip-list">${rows}</div>` : ''}
+      ${unmatchedBlock}
+      <p class="preview-footnote">有效 Key ${formatNumber(totalActive)} · 涉及渠道 ${formatNumber(totalChannels)}</p>
     </div>
-    ${
-      channels.length
-        ? `<div class="preview-group-list">${channels
-            .map((channel) =>
-              previewChannelCard(
-                channel,
-                authLabel,
-                reasonFor ? reasonFor(channel) : '',
-              ),
-            )
-            .join('')}</div>`
-        : '<p class="preview-group-empty">没有渠道。</p>'
-    }
-  </section>`;
+  </details>`;
 }
 
 async function refreshAfterPush() {
@@ -2559,8 +3124,14 @@ function pushResultToast(run, unapprovedCount) {
 
 async function openPushPreview({ allowPush = true } = {}) {
   let preview;
+  let rules = [];
   try {
-    preview = await adminApi('/push/preview');
+    const [previewResult, rulesResult] = await Promise.all([
+      adminApi('/push/preview'),
+      adminApi('/rules').catch(() => null),
+    ]);
+    preview = previewResult;
+    rules = rulesResult && Array.isArray(rulesResult.items) ? rulesResult.items : [];
   } catch (err) {
     toast(err.message, 'error');
     return;
@@ -2569,7 +3140,7 @@ async function openPushPreview({ allowPush = true } = {}) {
   if (!channels.length) {
     openModal({
       title: '没有可推送的 Key',
-      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><h3>本次没有可推送的 Key</h3><p>没有有效 Key 匹配已启用的规则。服务不会向任何渠道发送空列表。</p><p>请先上报 Key，或检查规则匹配。</p></div>
+      body: `<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><h3>没有匹配结果</h3><p>没有有效 Key 匹配已启用规则。请先上报 Key 或检查规则。</p></div>
         <dl class="mini-list">
           <div><dt>有效 Key</dt><dd>${formatNumber(preview.total_active_keys)}</dd></div>
           <div><dt>未匹配</dt><dd>${formatNumber((preview.unmatched || []).length)}</dd></div>
@@ -2606,80 +3177,60 @@ async function openPushPreview({ allowPush = true } = {}) {
   const pushTotals = previewTotals(pushChannels);
   const unmatched = preview.unmatched || [];
 
-  const body = `${
-    allowPush
-      ? ''
-      : `<div class="notice notice-info">
-          <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-          <p><strong>只读预览。</strong>此操作不会写入 NewAPI。核对 Key 和渠道结果后，请使用“立即推送”执行写入。</p>
-        </div>`
-  }
-    <div class="preview-summary">
-      <span>有效 Key：<strong>${formatNumber(preview.total_active_keys)}</strong></span>
-      <span>未匹配：<strong>${formatNumber(unmatched.length)}</strong></span>
-      <span>涉及渠道：<strong>${formatNumber(channels.length)}</strong></span>
-      <span>将写入 Key（按渠道）：<strong>${formatNumber(pushTotals.write)}</strong></span>
+  const body = `<div class="preview-decision">
+    <div>
+      <span class="preview-label">本次推送</span>
+      <p class="preview-decision-main">${
+        pushChannels.length
+          ? `写入 <strong>${formatNumber(pushChannels.length)}</strong> 个渠道，<strong>${formatNumber(pushTotals.write)}</strong> 个 Key`
+          : '没有可推送渠道'
+      }</p>
     </div>
-    <div class="preview-summary preview-summary-secondary">
-      <span>可推送渠道：<strong>${formatNumber(pushChannels.length)}</strong></span>
-      <span>待授权：<strong>${formatNumber(skipChannels.length)}</strong></span>
-      <span>需重新授权：<strong>${formatNumber(reauthChannels.length)}</strong></span>
-      <span>不可推送：<strong>${formatNumber(unpushableChannels.length)}</strong></span>
+    <div class="preview-decision-meta">
+      ${pushTotals.replace ? `<span>覆盖 ${formatNumber(pushTotals.replace)}</span>` : ''}
+      ${pushTotals.append ? `<span>追加 ${formatNumber(pushTotals.append)}</span>` : ''}
+      ${pushTotals.duplicate ? `<span>去重 ${formatNumber(pushTotals.duplicate)}</span>` : ''}
+      ${allowPush ? '' : '<span class="preview-readonly">只读预览，不会写入</span>'}
     </div>
+  </div>
     ${
       pushChannels.length
-        ? `<p class="preview-rollup">将推送渠道合计：覆盖命中 ${formatNumber(pushTotals.replace)} + 追加命中 ${formatNumber(pushTotals.append)} → 写入 ${formatNumber(pushTotals.write)}（去重 ${formatNumber(pushTotals.duplicate)}）。</p>`
-        : ''
-    }
-    ${
-      pushChannels.length
-        ? ''
-        : '<div class="notice notice-info"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><p>没有可推送渠道。请先处理“不可推送”“待授权”或“需要重新授权”中的渠道。</p></div>'
-    }
-    ${warningBlocks.map(warningNotice).join('')}
-    <div class="preview-groups">
-      ${previewGroup(
-        '将推送',
-        `${formatNumber(pushChannels.length)} 个渠道，${formatNumber(previewKeyCount(pushChannels))} 个 Key`,
-        pushChannels,
-      )}
-      ${previewGroup(
-        '不可推送',
-        `${formatNumber(unpushableChannels.length)} 个渠道，${formatNumber(previewKeyCount(unpushableChannels))} 个 Key，不会写入`,
-        unpushableChannels,
-        '',
-        (channel) => previewChannelPushability(channel).reason,
-      )}
-      ${previewGroup(
-        '待授权',
-        `${formatNumber(skipChannels.length)} 个渠道，${formatNumber(previewKeyCount(skipChannels))} 个 Key`,
-        skipChannels,
-        '去授权',
-      )}
-      ${previewGroup(
-        '需要重新授权',
-        `${formatNumber(reauthChannels.length)} 个渠道，${formatNumber(previewKeyCount(reauthChannels))} 个 Key`,
-        reauthChannels,
-        '重新授权',
-      )}
-    </div>
-    ${
-      unmatched.length
-        ? `<details class="preview-unmatched">
-            <summary>未匹配 Key（${formatNumber(unmatched.length)} 个），不会写入</summary>
-            <div class="preview-channel">
-              <ul class="preview-keys">${unmatched.map(previewKeyItem).join('')}</ul>
+        ? `<section class="preview-group" aria-label="可推送渠道">
+            <div class="preview-group-head">
+              <strong>可推送渠道</strong>
             </div>
+            <div class="preview-group-list">${pushChannels
+              .map((channel) => previewChannelCard(channel, matchedRulesForChannel(channel, rules)))
+              .join('')}</div>
+          </section>`
+        : '<div class="notice notice-info"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><p>没有可推送渠道。请先处理待授权、需重新授权或不可推送的渠道。</p></div>'
+    }
+    ${
+      warningBlocks.length
+        ? `<details class="preview-notes">
+            <summary>写入说明</summary>
+            <div class="preview-notes-body">${warningBlocks.map(warningNotice).join('')}</div>
           </details>`
         : ''
-    }`;
+    }
+    ${previewSkippedSection({
+      skipChannels,
+      reauthChannels,
+      unpushableChannels,
+      unmatched,
+      totalActive: preview.total_active_keys,
+      totalChannels: channels.length,
+      open: pushChannels.length === 0,
+    })}`;
 
   const actions = [
     { label: allowPush ? '取消' : '关闭', variant: allowPush ? 'ghost' : 'secondary' },
   ];
   if (allowPush) {
     actions.push({
-      label: '推送已授权渠道',
+      label: pushChannels.length
+        ? `推送 ${formatNumber(pushChannels.length)} 个渠道`
+        : '推送',
       variant: 'primary',
       disabled: pushChannels.length === 0,
       onClick: async () => {
@@ -2719,6 +3270,7 @@ function previewPush() {
 /* ---------- Modal, confirm, toast ---------- */
 
 function openModal({ title, body, actions = [], onClose = null }) {
+  hideHelpTooltip();
   const dialog = $('#modal');
   state.modalOnClose = onClose;
   if (!dialog.open) {
@@ -2733,7 +3285,7 @@ function openModal({ title, body, actions = [], onClose = null }) {
   list.forEach((action) => {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = `btn ${action.variant || 'secondary'}`;
+    button.className = `btn btn-${action.variant || 'secondary'}`;
     button.textContent = action.label;
     if (action.disabled) button.disabled = true;
     button.addEventListener('click', async () => {
@@ -2770,6 +3322,7 @@ function closeModal() {
 }
 
 function onModalClosed() {
+  hideHelpTooltip();
   const resolve = state.modalOnClose;
   state.modalOnClose = null;
   if (resolve) resolve();
@@ -2861,7 +3414,19 @@ function setTablePlaceholder(selector, columns) {
   if (!body) return;
   const scroll = body.closest('.table-scroll');
   if (scroll) scroll.hidden = false;
-  body.innerHTML = `<tr><td colspan="${columns}" class="table-placeholder"><span class="spinner"></span> 加载中…</td></tr>`;
+  body.setAttribute('aria-busy', 'true');
+  body.innerHTML = `<tr><td colspan="${columns}" class="table-placeholder"><span class="sr-only" role="status">正在加载数据…</span><span class="skeleton-lines" aria-hidden="true"><span class="skeleton-line"></span><span class="skeleton-line"></span><span class="skeleton-line"></span></span></td></tr>`;
+}
+
+function clearTableBusy(selector) {
+  const body = $(selector);
+  if (body) body.removeAttribute('aria-busy');
+}
+
+function clearAllTableBusy() {
+  ['#recent-runs-body', '#keys-tbody', '#rules-tbody', '#channels-tbody', '#runs-tbody'].forEach(
+    clearTableBusy,
+  );
 }
 
 async function loadStatsQuietly() {
@@ -2875,7 +3440,26 @@ async function loadStatsQuietly() {
   }
 }
 
-async function copyText(text, successMessage) {
+const copyTimers = new WeakMap();
+
+function flashCopied(button) {
+  if (!button) return;
+  const use = button.querySelector('use');
+  if (!use) return;
+  window.clearTimeout(copyTimers.get(button));
+  const original = use.getAttribute('href') || '#i-copy';
+  use.setAttribute('href', '#i-check');
+  button.classList.add('is-copied');
+  copyTimers.set(
+    button,
+    window.setTimeout(() => {
+      use.setAttribute('href', original);
+      button.classList.remove('is-copied');
+    }, 1400),
+  );
+}
+
+async function copyText(text, successMessage, button = null) {
   try {
     if (navigator.clipboard && window.isSecureContext) {
       await navigator.clipboard.writeText(text);
@@ -2889,6 +3473,7 @@ async function copyText(text, successMessage) {
       document.execCommand('copy');
       helper.remove();
     }
+    flashCopied(button);
     toast(successMessage || '已复制。');
   } catch {
     toast('复制失败。请手动选择文本。', 'error');
@@ -3006,18 +3591,10 @@ function escAttr(value) {
 function bindStaticEvents() {
   $('#login-form').addEventListener('submit', handleLoginSubmit);
   $('#login-toggle').addEventListener('click', toggleLoginPassword);
+  $('#login-theme-toggle').addEventListener('click', toggleTheme);
   $('#theme-toggle').addEventListener('click', toggleTheme);
-  $('#logout-btn').addEventListener('click', () =>
-    confirmAction({
-      title: '退出登录？',
-      message: '浏览器中的管理员令牌会被清除。',
-      confirmLabel: '退出',
-      danger: false,
-    }).then((confirmed) => {
-      if (confirmed) logout();
-    }),
-  );
-  $('#settings-logout').addEventListener('click', () => logout());
+  $('#logout-btn').addEventListener('click', requestLogout);
+  $('#settings-logout').addEventListener('click', requestLogout);
   $('#newapi-save').addEventListener('click', saveNewapiSettings);
   $('#newapi-test').addEventListener('click', () => testNewapiConnection());
   $('#newapi-token-toggle').addEventListener('click', toggleNewapiToken);
@@ -3032,9 +3609,9 @@ function bindStaticEvents() {
     $('#setting-ingest-token').type = state.ingestRevealed ? 'text' : 'pass' + 'word';
     updateIngestRevealButton();
   });
-  $('#ingest-token-copy').addEventListener('click', () => {
+  $('#ingest-token-copy').addEventListener('click', (event) => {
     if (state.settings && state.settings.ingest_token) {
-      copyText(state.settings.ingest_token, '上报令牌已复制。');
+      copyText(state.settings.ingest_token, '上报令牌已复制。', event.currentTarget);
     }
   });
   $('#ingest-token-rotate').addEventListener('click', rotateIngestToken);
@@ -3043,16 +3620,28 @@ function bindStaticEvents() {
     event.preventDefault();
     saveAdminToken();
   });
+  ['#admin-new-token', '#admin-confirm-token'].forEach((selector) => {
+    $(selector).addEventListener('input', validateAdminTokenFields);
+    $(selector).addEventListener('blur', validateAdminTokenFields);
+  });
 
   $('#quick-push').addEventListener('click', startPushFlow);
   $('#preview-push').addEventListener('click', previewPush);
   $('#rules-preview-push').addEventListener('click', previewPush);
   $('#quick-add-key').addEventListener('click', openAddKeyModal);
-  $('#copy-curl-btn').addEventListener('click', () =>
-    copyText(state.ingestCommand || $('#ingest-curl').textContent, '上报命令已复制。'),
+  $('#copy-curl-btn').addEventListener('click', (event) =>
+    copyText(
+      state.ingestCommand || $('#ingest-curl').textContent,
+      '上报命令已复制。',
+      event.currentTarget,
+    ),
   );
-  $('#copy-settings-curl-btn').addEventListener('click', () =>
-    copyText(state.ingestCommand || $('#settings-curl').textContent, '上报命令已复制。'),
+  $('#copy-settings-curl-btn').addEventListener('click', (event) =>
+    copyText(
+      state.ingestCommand || $('#settings-curl').textContent,
+      '上报命令已复制。',
+      event.currentTarget,
+    ),
   );
 
   $('#keys-add-btn').addEventListener('click', openAddKeyModal);
@@ -3083,6 +3672,34 @@ function bindStaticEvents() {
     loadKeys(state.viewSeq).catch((err) => toast(err.message, 'error'));
   });
   $('#keys-tbody').addEventListener('click', handleKeysTableClick);
+  $('#keys-tbody').addEventListener('pointerover', handleKeyTooltipEnter);
+  $('#keys-tbody').addEventListener('pointerout', handleKeyTooltipLeave);
+  window.addEventListener('scroll', hideKeyTooltip, true);
+  window.addEventListener('resize', hideKeyTooltip);
+  document.addEventListener('pointerdown', hideKeyTooltip, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') hideKeyTooltip();
+  });
+  $('#modal-body').addEventListener('pointerover', (event) => {
+    const help = event.target.closest('.field-help');
+    if (help) showHelpTooltip(help);
+  });
+  $('#modal-body').addEventListener('pointerout', (event) => {
+    if (event.target.closest('.field-help')) hideHelpTooltip();
+  });
+  $('#modal-body').addEventListener('focusin', (event) => {
+    const help = event.target.closest('.field-help');
+    if (help) showHelpTooltip(help);
+  });
+  $('#modal-body').addEventListener('focusout', (event) => {
+    if (event.target.closest('.field-help')) hideHelpTooltip();
+  });
+  window.addEventListener('scroll', hideHelpTooltip, true);
+  window.addEventListener('resize', hideHelpTooltip);
+  document.addEventListener('pointerdown', hideHelpTooltip, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') hideHelpTooltip();
+  });
 
   $('#rules-add-btn').addEventListener('click', () => openRuleModal());
   $('#rules-refresh').addEventListener('click', () =>
