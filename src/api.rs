@@ -16,13 +16,15 @@ use serde_json::json;
 
 use crate::assets;
 use crate::credentials;
-use crate::model::{IngestOutcome, KeyMode, PushAttempt, PushRun};
+use crate::model::{ApiKey, IngestOutcome, KeyMode, PushAttempt, PushRun};
 use crate::newapi::{ChannelInfo, NewApiClient, NewApiError};
 use crate::push::{self, PushPreview, PushSummary};
 use crate::schedule::ScheduleSpec;
 use crate::state::AppState;
 use crate::store::{ApprovalConflict, Db, KeyFilter, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
-use crate::validation::{ModelInput, validate_ingest, validate_rule, validate_rule_batch};
+use crate::validation::{
+    ModelInput, validate_ingest, validate_key_update, validate_rule, validate_rule_batch,
+};
 
 const SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
 img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; \
@@ -33,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me))
         .route("/stats", get(stats))
         .route("/keys", get(list_keys).post(create_key))
+        .route("/keys/{id}", put(update_key))
         .route("/keys/{id}/invalidate", post(invalidate_key))
         .route("/rules", get(list_rules).post(create_rule))
         .route("/rules/batch", post(create_rules))
@@ -413,6 +416,32 @@ async fn invalidate_key(
             "This key is already invalidated.",
         )),
         None => Err(ApiError::not_found("Key not found.")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyUpdateRequest {
+    key: String,
+}
+
+async fn update_key(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Result<Json<KeyUpdateRequest>, JsonRejection>,
+) -> ApiResult<ApiKey> {
+    let request = json_body(body)?;
+    let key = validate_key_update(&request.key)
+        .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
+
+    match state.db.update_key(id, &key).map_err(ApiError::internal)? {
+        Some(record) => Ok(ok(record)),
+        None => match state.db.get_key(id).map_err(ApiError::internal)? {
+            Some(_) => Err(ApiError::conflict(
+                "key_not_active",
+                "This key is already invalidated.",
+            )),
+            None => Err(ApiError::not_found("Key not found.")),
+        },
     }
 }
 
@@ -1465,6 +1494,145 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["items"][0]["key"], "sk-secret");
+    }
+
+    #[tokio::test]
+    async fn admin_can_edit_active_key_in_place() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (_, ingest) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-old", "src", "m1")),
+        )
+        .await;
+        let id = ingest["data"]["record"]["id"].as_i64().unwrap();
+        let reported_at = ingest["data"]["record"]["reported_at_ms"].clone();
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({"key": "sk-new"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["id"], id);
+        assert_eq!(body["data"]["key"], "sk-new");
+        assert_eq!(body["data"]["source"], "src");
+        assert_eq!(body["data"]["model"], "m1");
+        assert_eq!(body["data"]["models"][0], "m1");
+        assert_eq!(body["data"]["status"], "active");
+        assert_eq!(body["data"]["reported_at_ms"], reported_at);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({
+                "key": "sk-new",
+                "source": "ignored",
+                "status": "invalidated"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["key"], "sk-new");
+        assert_eq!(body["data"]["source"], "src");
+        assert_eq!(body["data"]["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn editing_an_invalidated_key_returns_conflict() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (_, ingest) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-old", "src", "m1")),
+        )
+        .await;
+        let id = ingest["data"]["record"]["id"].as_i64().unwrap();
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &format!("/api/admin/keys/{id}/invalidate"),
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({"key": "sk-new"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "key_not_active");
+    }
+
+    #[tokio::test]
+    async fn editing_a_missing_key_returns_not_found() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/keys/99999",
+            Some(ADMIN),
+            Some(json!({"key": "sk-new"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn editing_a_key_rejects_invalid_values() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (_, ingest) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-old", "src", "m1")),
+        )
+        .await;
+        let id = ingest["data"]["record"]["id"].as_i64().unwrap();
+
+        for value in ["   ", "sk-a\nsk-b"] {
+            let (status, body) = call(
+                &app,
+                Method::PUT,
+                &format!("/api/admin/keys/{id}"),
+                Some(ADMIN),
+                Some(json!({"key": value})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["field"], "key");
+        }
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

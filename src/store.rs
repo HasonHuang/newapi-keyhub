@@ -397,6 +397,24 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Update the key value of one active record in place.
+    ///
+    /// The update keeps the id, source, models, status, and timestamps.
+    /// Invalidated and missing records return `None`.
+    pub fn update_key(&self, id: i64, key: &str) -> Result<Option<ApiKey>> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE api_keys SET key = ?1 WHERE id = ?2 AND status = 'active'",
+            params![key, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row("SELECT * FROM api_keys WHERE id = ?1", params![id], map_key)
+            .optional()?)
+    }
+
     pub fn active_keys(&self) -> Result<Vec<ApiKey>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -1711,6 +1729,47 @@ mod tests {
         assert!(second.replaced.is_none());
         assert_eq!(db.count_active_keys().unwrap(), 1);
         assert_eq!(db.count_invalidated_keys().unwrap(), 1);
+    }
+
+    #[test]
+    fn update_key_changes_only_the_value() {
+        let db = db();
+        let created = db.ingest_key(input("sk-old", "src", "m1"), 1_000).unwrap();
+        let updated = db.update_key(created.record.id, "sk-new").unwrap().unwrap();
+        assert_eq!(updated.id, created.record.id);
+        assert_eq!(updated.source, "src");
+        assert_eq!(updated.model, "m1");
+        assert_eq!(updated.models, vec!["m1".to_string()]);
+        assert_eq!(updated.status, KeyStatus::Active);
+        assert_eq!(updated.reported_at_ms, 1_000);
+        assert_eq!(updated.invalidated_at_ms, None);
+        assert_eq!(updated.replaced_by_id, None);
+        assert_eq!(updated.key, "sk-new");
+        assert_eq!(
+            db.get_key(created.record.id).unwrap().unwrap().key,
+            "sk-new"
+        );
+    }
+
+    #[test]
+    fn update_key_rejects_invalidated_records() {
+        let db = db();
+        let created = db.ingest_key(input("sk-old", "src", "m1"), 1_000).unwrap();
+        db.invalidate_key(created.record.id, 1_500).unwrap();
+        assert!(
+            db.update_key(created.record.id, "sk-new")
+                .unwrap()
+                .is_none()
+        );
+        let old = db.get_key(created.record.id).unwrap().unwrap();
+        assert_eq!(old.key, "sk-old");
+        assert_eq!(old.status, KeyStatus::Invalidated);
+    }
+
+    #[test]
+    fn update_key_returns_none_for_missing_id() {
+        let db = db();
+        assert!(db.update_key(9_999, "sk-x").unwrap().is_none());
     }
 
     #[test]

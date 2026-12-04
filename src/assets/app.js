@@ -657,7 +657,7 @@ async function loadKeys(seq = state.viewSeq, refresh = false) {
 function renderKeys() {
   clearTableBusy('#keys-tbody');
   hideKeyTooltip();
-  const { items, total, limit, offset, status, q, revealed } = state.keys;
+  const { items, total, limit, offset, q, revealed } = state.keys;
   const body = $('#keys-tbody');
   const empty = $('#keys-empty');
   const scrolling = body.closest('.table-scroll');
@@ -703,8 +703,13 @@ function renderKeys() {
         <td>${keyStatusBadge(item.status)}</td>
         <td class="cell-actions">
           ${
-            status !== 'invalidated' && item.status === 'active'
-              ? `<button type="button" class="btn btn-sm btn-danger-ghost" data-action="invalidate" data-id="${item.id}">作废</button>`
+            item.status === 'active'
+              ? `<span class="row-actions">
+                  <button type="button" class="btn btn-icon btn-ghost btn-sm" data-action="edit" data-id="${item.id}" aria-label="编辑 Key" title="编辑 Key">
+                    <svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-danger-ghost" data-action="invalidate" data-id="${item.id}">作废</button>
+                </span>`
               : '<span class="muted">—</span>'
           }
         </td>
@@ -740,6 +745,11 @@ function handleKeysTableClick(event) {
   }
   if (action === 'copy') {
     copyText(item.key, 'Key 已复制。', button);
+    return;
+  }
+  if (action === 'edit') {
+    if (item.status !== 'active') return;
+    openEditKeyModal(item);
     return;
   }
   if (action === 'invalidate') {
@@ -910,6 +920,61 @@ function openAddKeyModal() {
             if (field && form[field]) form[field].focus();
             return false;
           }
+        },
+      },
+    ],
+  });
+}
+
+function openEditKeyModal(item) {
+  const models =
+    Array.isArray(item.models) && item.models.length ? item.models : [item.model];
+  const body = `<form id="edit-key-form" class="modal-form" novalidate>
+    <div class="field">
+      <label for="edit-key-value">API Key <span class="required">*</span></label>
+      <input id="edit-key-value" name="key" autocomplete="off" spellcheck="false" value="${escAttr(item.key)}" required>
+      <p class="field-hint">不能包含换行或控制字符。保存时会去除首尾空白。</p>
+    </div>
+    <div class="form-row">
+      <div class="field">
+        <label for="edit-key-source">来源</label>
+        <input id="edit-key-source" value="${escAttr(item.source)}" readonly>
+      </div>
+      <div class="field">
+        <label for="edit-key-models">模型</label>
+        <input id="edit-key-models" value="${escAttr(models.join(', '))}" readonly>
+      </div>
+    </div>
+    <p class="field-hint">仅 Key 值可修改。来源、模型、状态和上报时间保持不变。</p>
+    <p id="edit-key-error" class="form-error" role="alert" hidden></p>
+  </form>`;
+
+  openModal({
+    title: `编辑 API Key #${item.id}`,
+    body,
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: '保存 Key',
+        variant: 'primary',
+        onClick: async () => {
+          const form = $('#edit-key-form');
+          const error = $('#edit-key-error');
+          error.hidden = true;
+          try {
+            await adminApi(`/keys/${item.id}`, {
+              method: 'PUT',
+              body: { key: form.key.value },
+            });
+          } catch (err) {
+            error.textContent = err.message;
+            error.hidden = false;
+            if (err.field && form[err.field]) form[err.field].focus();
+            return false;
+          }
+          toast('Key 已更新。');
+          loadKeys(state.viewSeq).catch((err) => toast(err.message, 'error'));
+          return true;
         },
       },
     ],

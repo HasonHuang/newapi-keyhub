@@ -90,6 +90,14 @@ pub fn validate_ingest(
     })
 }
 
+/// Validate a key-only edit.
+///
+/// The function trims the value. It rejects empty values, control
+/// characters, and values longer than `MAX_KEY_LEN`.
+pub fn validate_key_update(key: &str) -> Result<String, ValidationError> {
+    clean_text("key", key, MAX_KEY_LEN)
+}
+
 fn clean_models(models: Vec<String>, field: &'static str) -> Result<Vec<String>, ValidationError> {
     if models.is_empty() {
         return Err(ValidationError::new(
@@ -272,6 +280,15 @@ mod tests {
             validate_ingest("k", "src", vec![model]).unwrap_err().field,
             "model"
         );
+    }
+
+    #[test]
+    fn key_update_trims_and_rejects_bad_values() {
+        assert_eq!(validate_key_update("  sk-abc  ").unwrap(), "sk-abc");
+        assert_eq!(validate_key_update(" ").unwrap_err().field, "key");
+        assert_eq!(validate_key_update("sk-a\nsk-b").unwrap_err().field, "key");
+        let key = "x".repeat(MAX_KEY_LEN + 1);
+        assert_eq!(validate_key_update(&key).unwrap_err().field, "key");
     }
 
     #[test]

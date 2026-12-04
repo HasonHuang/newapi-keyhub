@@ -494,6 +494,7 @@ final = R ∪ A
 | `GET /api/admin/keys?status=active&q=&limit=50&offset=0` | Key 列表。 |
 | `POST /api/admin/keys` | 管理台添加 Key。 |
 | `POST /api/admin/keys/{id}/invalidate` | 手动作废。 |
+| `PUT /api/admin/keys/{id}` | 修改 active Key 的 Key 值。只读取 `{"key":"..."}`；其他字段忽略。来源、模型、状态与上报时间不变。已作废记录返回 409。 |
 | `GET/POST /api/admin/rules` | 规则列表/创建。创建和修改必须携带 `key_mode`。 |
 | `POST /api/admin/rules/batch` | 批量创建规则。body 使用 `models` 数组；为每个模型创建一条规则，跳过已存在的组合。 |
 | `PUT /api/admin/rules/{id}/batch` | 批量更新规则。当前规则改为 `models` 第一项；其余模型创建为新规则。 |
