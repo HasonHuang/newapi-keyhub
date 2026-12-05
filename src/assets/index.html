@@ -12,8 +12,10 @@
   <a class="skip-link" href="#main-content">跳到主要内容</a>
 
   <div id="boot-screen" class="boot-screen" role="status" aria-live="polite">
-    <span class="spinner" aria-hidden="true"></span>
-    <span>正在验证会话…</span>
+    <div class="boot-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <span>正在验证会话…</span>
+    </div>
   </div>
 
   <svg class="svg-sprite" aria-hidden="true" focusable="false">
@@ -59,22 +61,24 @@
           <p class="login-lead">收集 API Key，按规则分发到 NewAPI 渠道。</p>
         </div>
         <ul class="login-points">
-          <li><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>管理台强制令牌认证</span></li>
-          <li><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><span>来源与模型精确路由</span></li>
-          <li><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><span>每日时间或 cron 调度</span></li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>令牌认证</span></li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg><span>精确路由</span></li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><span>定时调度</span></li>
         </ul>
       </div>
       <form id="login-form" class="login-form" novalidate>
-        <div>
-          <p class="eyebrow">安全访问</p>
+        <div class="login-form-head">
           <h2>输入管理员令牌</h2>
-          <p class="muted">首次启动后，从 <code>admin_initial_credentials.txt</code> 读取管理员令牌。服务不会把令牌写入日志。</p>
+          <button type="button" class="btn btn-icon btn-ghost theme-toggle" id="login-theme-toggle" aria-label="切换深浅色主题" title="切换深浅色主题">
+            <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+            <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          </button>
         </div>
         <input type="hidden" id="login-username" value="admin" autocomplete="username">
         <div class="field">
           <label for="login-token">管理员令牌</label>
           <div class="input-group">
-            <input id="login-token" type="&#112;assword" autocomplete="current-&#112;assword" placeholder="粘贴令牌" required>
+            <input id="login-token" type="&#112;assword" autocomplete="current-&#112;assword" placeholder="粘贴令牌" aria-describedby="login-error login-foot" required>
             <button type="button" class="btn btn-icon btn-ghost" id="login-toggle" aria-label="显示令牌" aria-pressed="false">
               <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
             </button>
@@ -82,7 +86,7 @@
         </div>
         <p id="login-error" class="form-error" role="alert" hidden></p>
         <button type="submit" class="btn btn-primary btn-block" id="login-submit">进入控制台</button>
-        <p class="login-foot">令牌只保存在本浏览器。清除浏览器数据后需要重新输入。</p>
+        <p class="login-foot" id="login-foot">令牌保存在本浏览器。</p>
       </form>
     </div>
   </section>
@@ -110,7 +114,7 @@
           <span id="sidebar-status-text">已连接</span>
         </div>
         <div class="sidebar-actions">
-          <button type="button" class="btn btn-icon btn-ghost" id="theme-toggle" aria-label="切换深浅色主题" title="切换深浅色主题">
+          <button type="button" class="btn btn-icon btn-ghost theme-toggle" id="theme-toggle" aria-label="切换深浅色主题" title="切换深浅色主题">
             <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
             <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
           </button>
@@ -124,11 +128,13 @@
 
     <main id="main-content" class="main" tabindex="-1">
       <header class="topbar">
-        <div class="topbar-heading">
-          <h1 id="page-title">概览</h1>
-          <p id="page-subtitle">服务状态与最近推送。</p>
+        <div class="topbar-inner">
+          <div class="topbar-heading">
+            <h1 id="page-title">概览</h1>
+            <p id="page-subtitle">服务状态与最近推送。</p>
+          </div>
+          <div id="topbar-actions" class="topbar-actions"></div>
         </div>
-        <div id="topbar-actions" class="topbar-actions"></div>
       </header>
 
       <div id="banner" class="banner" role="status" hidden>
@@ -256,7 +262,7 @@
       <section id="view-rules" class="view" data-view-panel="rules" hidden aria-labelledby="page-title">
         <div class="notice notice-info">
           <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送按渠道汇总：任一启用覆盖规则命中 Key 时，整个渠道按覆盖写入，追加命中的 Key 也写入；无覆盖命中时只追加。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。</p>
+          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。新增或编辑规则时可一次填写多个模型；保存后每条规则只包含一个模型，多出的模型会创建新规则。逗号或顿号只用于分隔输入，不会存入模型模式。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送按渠道汇总：任一启用覆盖规则命中 Key 时，整个渠道按覆盖写入，追加命中的 Key 也写入；无覆盖命中时只追加。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。</p>
         </div>
         <div class="toolbar">
           <div class="toolbar-fields"><p class="muted" id="rules-count-label">加载中…</p></div>
@@ -294,13 +300,13 @@
         </div>
         <div class="toolbar">
           <div class="toolbar-fields">
-            <div id="channel-auth-tabs" class="auth-tabs" role="tablist" aria-label="按渠道授权状态筛选">
-              <button type="button" class="auth-tab is-active" role="tab" aria-selected="true" data-auth-filter="all">全部<span class="auth-tab-count">0</span></button>
-              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="ready_to_authorize">待授权<span class="auth-tab-count">0</span></button>
-              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="waiting_for_keys">等待匹配 Key<span class="auth-tab-count">0</span></button>
-              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="requires_reauthorization">需要重新授权<span class="auth-tab-count">0</span></button>
-              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="approved">已授权<span class="auth-tab-count">0</span></button>
-              <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-filter="rules_disabled">规则已停用<span class="auth-tab-count">0</span></button>
+            <div id="channel-auth-tabs" class="auth-tabs" role="group" aria-label="按渠道授权状态筛选">
+              <button type="button" class="auth-tab is-active" aria-pressed="true" data-auth-filter="all">全部<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" aria-pressed="false" data-auth-filter="ready_to_authorize">待授权<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" aria-pressed="false" data-auth-filter="waiting_for_keys">等待匹配 Key<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" aria-pressed="false" data-auth-filter="requires_reauthorization">需要重新授权<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" aria-pressed="false" data-auth-filter="approved">已授权<span class="auth-tab-count">0</span></button>
+              <button type="button" class="auth-tab" aria-pressed="false" data-auth-filter="rules_disabled">规则已停用<span class="auth-tab-count">0</span></button>
             </div>
           </div>
           <button type="button" class="btn btn-secondary" id="channels-refresh" aria-label="刷新列表"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
@@ -315,10 +321,10 @@
             <span id="channel-auth-config" class="pill pill-neutral">未配置</span>
           </header>
           <div class="table-scroll">
-            <table class="data-table">
+            <table class="data-table" role="table">
               <caption class="sr-only">渠道授权状态</caption>
-              <thead><tr><th scope="col">渠道</th><th scope="col">规则</th><th scope="col">写入 Key</th><th scope="col">当前方式</th><th scope="col">授权方式</th><th scope="col">状态</th><th scope="col" class="cell-actions">操作</th></tr></thead>
-              <tbody id="channels-tbody"><tr><td colspan="7" class="table-placeholder"><span class="spinner"></span> 加载中…</td></tr></tbody>
+              <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">渠道</th><th scope="col" role="columnheader">规则</th><th scope="col" role="columnheader">写入 Key</th><th scope="col" role="columnheader">当前方式</th><th scope="col" role="columnheader">授权方式</th><th scope="col" role="columnheader">状态</th><th scope="col" role="columnheader" class="cell-actions">操作</th></tr></thead>
+              <tbody id="channels-tbody" role="rowgroup"><tr role="row"><td role="cell" colspan="7" class="table-placeholder"><span class="spinner"></span> 加载中…</td></tr></tbody>
             </table>
           </div>
           <div id="channels-empty" class="empty-state" hidden>
@@ -338,7 +344,7 @@
           <section class="panel" aria-labelledby="schedules-title">
             <header class="panel-head">
               <div><h2 id="schedules-title">推送时间</h2><p>可配置多个时间点。改动保存后 1 秒内生效。</p></div>
-              <span id="schedules-dirty" class="pill pill-warning" hidden>未保存</span>
+              <span id="schedules-dirty" class="pill pill-warning" role="status" aria-live="polite" aria-atomic="true" hidden>未保存</span>
             </header>
             <div id="schedules-list" class="schedule-list"></div>
             <div class="schedule-actions">
@@ -351,7 +357,7 @@
           </section>
           <aside class="panel" aria-labelledby="presets-title">
             <header class="panel-head"><div><h2 id="presets-title">常用模板</h2><p>点击添加到列表。</p></div></header>
-            <div class="preset-list">
+            <div class="preset-grid">
               <button type="button" class="preset" data-preset="00:00:00"><span>每天 00:00:00</span><code>00:00:00</code></button>
               <button type="button" class="preset" data-preset="0 0 */6 * * *"><span>每 6 小时</span><code>0 0 */6 * * *</code></button>
               <button type="button" class="preset" data-preset="0 0 9 * * 1-5"><span>工作日 09:00</span><code>0 0 9 * * 1-5</code></button>
@@ -365,7 +371,7 @@
 
       <section id="view-runs" class="view" data-view-panel="runs" hidden aria-labelledby="page-title">
         <div class="toolbar">
-          <div class="toolbar-fields"><p class="muted">保留全部推送历史，按开始时间倒序。</p></div>
+          <div class="toolbar-fields"><p class="muted">按保留策略自动清理旧记录。按开始时间倒序。</p></div>
           <button type="button" class="btn btn-secondary" id="runs-refresh" aria-label="刷新列表"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
         </div>
         <section class="panel" aria-labelledby="runs-table-title">
@@ -404,7 +410,10 @@
         <div class="settings-grid">
           <section class="panel panel-wide" aria-labelledby="settings-newapi-title">
             <header class="panel-head">
-              <div><h2 id="settings-newapi-title">NewAPI 连接</h2><p>保存后立即生效，不需要重启服务。</p></div>
+              <div class="panel-heading">
+                <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-link"></use></svg></span>
+                <div><h2 id="settings-newapi-title">NewAPI 连接</h2><p>保存后立即生效，不需要重启服务。</p></div>
+              </div>
               <span id="setting-newapi-state" class="pill pill-neutral">未配置</span>
             </header>
             <div class="settings-form">
@@ -438,8 +447,42 @@
             </div>
           </section>
 
+          <section class="panel panel-wide" aria-labelledby="settings-retention-title">
+            <header class="panel-head">
+              <div class="panel-heading">
+                <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-history"></use></svg></span>
+                <div><h2 id="settings-retention-title">推送历史保留</h2><p>按时间和条数双上限自动清理旧推送记录。</p></div>
+              </div>
+              <span id="retention-state" class="pill pill-neutral">加载中…</span>
+            </header>
+            <div class="settings-form">
+              <div class="form-row">
+                <div class="field">
+                  <label for="retention-days">保留天数</label>
+                  <input id="retention-days" type="number" min="0" max="3650" step="1" inputmode="numeric" value="90">
+                  <p class="field-hint">0 表示不限。按 UTC 时间计算。</p>
+                </div>
+                <div class="field">
+                  <label for="retention-max-runs">最多保留条数</label>
+                  <input id="retention-max-runs" type="number" min="0" max="100000" step="1" inputmode="numeric" value="2000">
+                  <p class="field-hint">0 表示不限。按推送任务计数。</p>
+                </div>
+              </div>
+              <p class="field-error" id="retention-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary" id="retention-prune"><svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>立即清理</span></button>
+                <button type="button" class="btn btn-primary" id="retention-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>保存策略</span></button>
+                <p class="field-hint" id="retention-hint">两个上限取先到者。正在运行的推送不删除。修改在下一轮维护生效。</p>
+              </div>
+              <div class="notice notice-info">
+                <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+                <p>服务每 6 小时自动清理一次。删除后按需压缩数据库。设置为 0 且另一个也为 0 时停止自动清理。</p>
+              </div>
+            </div>
+          </section>
+
           <section class="panel" aria-labelledby="settings-runtime-title">
-            <header class="panel-head"><div><h2 id="settings-runtime-title">运行配置</h2><p>由环境变量决定，修改后需要重启。</p></div></header>
+            <header class="panel-head"><div class="panel-heading"><span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-server"></use></svg></span><div><h2 id="settings-runtime-title">运行配置</h2><p>由环境变量决定，修改后需要重启。</p></div></div></header>
             <dl class="definition-list">
               <div><dt>监听地址</dt><dd id="setting-bind">—</dd></div>
               <div><dt>数据库</dt><dd id="setting-db">—</dd></div>
@@ -454,7 +497,7 @@
           </section>
 
           <section class="panel" aria-labelledby="settings-ingest-title">
-            <header class="panel-head"><div><h2 id="settings-ingest-title">上报令牌</h2><p>客户端使用 Bearer Token 上报 Key。</p></div><span class="pill pill-success">已启用</span></header>
+            <header class="panel-head"><div class="panel-heading"><span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-key"></use></svg></span><div><h2 id="settings-ingest-title">上报令牌</h2><p>客户端使用 Bearer Token 上报 Key。</p></div></div><span class="pill pill-success">已启用</span></header>
             <div class="settings-form">
               <div class="field">
                 <label for="setting-ingest-token">当前令牌</label>
@@ -478,16 +521,18 @@
           </section>
 
           <section class="panel panel-wide" aria-labelledby="settings-admin-title">
-            <header class="panel-head"><div><h2 id="settings-admin-title">管理员令牌</h2><p>首次令牌见可执行文件同级目录、当前工作目录或 <code>ADMIN_CREDENTIALS_PATH</code> 指定的 <code>admin_initial_credentials.txt</code>。</p></div></header>
+            <header class="panel-head"><div class="panel-heading"><span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-shield"></use></svg></span><div><h2 id="settings-admin-title">管理员令牌</h2><p>修改后旧令牌立即失效。请妥善保存新令牌。</p></div></div></header>
             <form id="admin-token-form" class="settings-form" novalidate>
               <div class="form-row">
                 <div class="field">
                   <label for="admin-new-token">新令牌</label>
-                  <input id="admin-new-token" name="new_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="至少 6 个字符，建议 32 位以上">
+                  <input id="admin-new-token" name="new_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="至少 6 个字符，建议 32 位以上" aria-describedby="admin-new-token-hint admin-token-error">
+                  <p class="field-hint" id="admin-new-token-hint">至少 6 个字符，建议 32 位以上。</p>
                 </div>
                 <div class="field">
                   <label for="admin-confirm-token">再次输入</label>
-                  <input id="admin-confirm-token" name="confirm_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="再次输入新令牌">
+                  <input id="admin-confirm-token" name="confirm_token" type="&#112;assword" autocomplete="new-&#112;assword" placeholder="再次输入新令牌" aria-describedby="admin-confirm-token-hint admin-token-error">
+                  <p class="field-hint" id="admin-confirm-token-hint">再次输入以确认。</p>
                 </div>
               </div>
               <p id="admin-token-error" class="form-error" role="alert" hidden></p>
@@ -499,7 +544,7 @@
           </section>
 
           <section class="panel panel-wide" aria-labelledby="settings-api-title">
-            <header class="panel-head"><div><h2 id="settings-api-title">上报接口</h2><p>POST JSON。成功返回记录与失效信息。</p></div></header>
+            <header class="panel-head"><div class="panel-heading"><span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-info"></use></svg></span><div><h2 id="settings-api-title">上报接口</h2><p>POST JSON。成功返回记录与失效信息。</p></div></div></header>
             <div class="code-block">
               <pre id="settings-curl"><code>curl -X POST &lt;origin&gt;/api/v1/keys \
   -H 'Authorization: Bearer &lt;INGEST_TOKEN&gt;' \
@@ -532,6 +577,9 @@
       <footer id="modal-actions" class="modal-actions"></footer>
     </div>
   </dialog>
+
+  <div id="key-tooltip" class="key-tooltip" role="tooltip" aria-hidden="true"></div>
+  <div id="help-tooltip" class="key-tooltip help-tooltip" role="tooltip" aria-hidden="true" popover="manual"></div>
 
   <div id="toasts" class="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
 

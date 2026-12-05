@@ -5,6 +5,7 @@ use newapi_keyhub::api;
 use newapi_keyhub::collect;
 use newapi_keyhub::config::Config;
 use newapi_keyhub::credentials;
+use newapi_keyhub::maintenance;
 use newapi_keyhub::scheduler;
 use newapi_keyhub::state::init_state;
 use newapi_keyhub::store::Db;
@@ -76,6 +77,7 @@ async fn main() -> ExitCode {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let scheduler_task = tokio::spawn(scheduler::run(state.clone(), shutdown_rx.clone()));
+    let maintenance_task = tokio::spawn(maintenance::run(state.clone(), shutdown_rx.clone()));
     let expirer_task = tokio::spawn(collect::runner::run_expirer(state, shutdown_rx));
 
     let result = axum::serve(listener, app)
@@ -83,6 +85,7 @@ async fn main() -> ExitCode {
         .await;
     let _ = shutdown_tx.send(true);
     let _ = scheduler_task.await;
+    let _ = maintenance_task.await;
     let _ = expirer_task.await;
 
     match result {

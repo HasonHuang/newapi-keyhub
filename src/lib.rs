@@ -3,6 +3,7 @@ pub mod assets;
 pub mod collect;
 pub mod config;
 pub mod credentials;
+pub mod maintenance;
 pub mod matching;
 pub mod model;
 pub mod newapi;

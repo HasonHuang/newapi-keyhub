@@ -16,13 +16,18 @@ use serde_json::json;
 
 use crate::assets;
 use crate::credentials;
-use crate::model::{IngestOutcome, KeyMode, PushAttempt, PushRun};
+use crate::model::{ApiKey, IngestOutcome, KeyMode, PushAttempt, PushRun};
 use crate::newapi::{ChannelInfo, NewApiClient, NewApiError};
 use crate::push::{self, PushPreview, PushSummary};
 use crate::schedule::ScheduleSpec;
 use crate::state::AppState;
-use crate::store::{ApprovalConflict, Db, KeyFilter, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
-use crate::validation::{ModelInput, validate_ingest, validate_rule};
+use crate::store::{
+    ApprovalConflict, Db, KeyFilter, MAX_PUSH_HISTORY_DAYS, MAX_PUSH_HISTORY_RUNS,
+    PushHistoryRetention, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN,
+};
+use crate::validation::{
+    ModelInput, validate_ingest, validate_key_update, validate_rule, validate_rule_batch,
+};
 
 const SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
 img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; \
@@ -33,8 +38,11 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me))
         .route("/stats", get(stats))
         .route("/keys", get(list_keys).post(create_key))
+        .route("/keys/{id}", put(update_key))
         .route("/keys/{id}/invalidate", post(invalidate_key))
         .route("/rules", get(list_rules).post(create_rule))
+        .route("/rules/batch", post(create_rules))
+        .route("/rules/{id}/batch", put(update_rules))
         .route("/rules/{id}", put(update_rule).delete(delete_rule))
         .route("/newapi/channels", get(list_channels))
         .route("/newapi/test", post(test_newapi_connection))
@@ -44,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/schedules", get(get_schedules).put(put_schedules))
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
+        .route("/runs/prune", post(prune_runs))
         .route("/push/preview", get(push_preview))
         .route("/push", post(trigger_push))
         .route("/channels/authorizations", get(list_authorizations))
@@ -423,6 +432,32 @@ async fn invalidate_key(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct KeyUpdateRequest {
+    key: String,
+}
+
+async fn update_key(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Result<Json<KeyUpdateRequest>, JsonRejection>,
+) -> ApiResult<ApiKey> {
+    let request = json_body(body)?;
+    let key = validate_key_update(&request.key)
+        .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
+
+    match state.db.update_key(id, &key).map_err(ApiError::internal)? {
+        Some(record) => Ok(ok(record)),
+        None => match state.db.get_key(id).map_err(ApiError::internal)? {
+            Some(_) => Err(ApiError::conflict(
+                "key_not_active",
+                "This key is already invalidated.",
+            )),
+            None => Err(ApiError::not_found("Key not found.")),
+        },
+    }
+}
+
 async fn list_rules(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
     let items = state.db.list_rules(false).map_err(ApiError::internal)?;
     Ok(ok(json!({"items": items})))
@@ -536,6 +571,7 @@ struct SettingsView {
     newapi_token_set: bool,
     newapi_configured: bool,
     ingest_token: String,
+    push_history_retention: PushHistoryRetention,
 }
 
 fn settings_view(state: &AppState) -> Result<SettingsView, ApiError> {
@@ -552,12 +588,17 @@ fn settings_view(state: &AppState) -> Result<SettingsView, ApiError> {
     let ingest_token = credentials::ingest_token(&state.db)
         .map_err(ApiError::internal)?
         .unwrap_or_default();
+    let push_history_retention = state
+        .db
+        .push_history_retention()
+        .map_err(ApiError::internal)?;
     let token = token.trim().to_string();
     Ok(SettingsView {
         newapi_configured: !host.trim().is_empty() && !token.is_empty(),
         newapi_host: host,
         newapi_token_set: !token.is_empty(),
         ingest_token,
+        push_history_retention,
     })
 }
 
@@ -573,6 +614,35 @@ struct SettingsRequest {
     newapi_token: Option<String>,
     #[serde(default)]
     clear_newapi_token: bool,
+    #[serde(default)]
+    push_history_retention: Option<PushHistoryRetentionInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushHistoryRetentionInput {
+    days: i64,
+    max_runs: i64,
+}
+
+fn validate_push_history_retention(
+    input: PushHistoryRetentionInput,
+) -> Result<PushHistoryRetention, ApiError> {
+    if input.days < 0 || input.days > i64::from(MAX_PUSH_HISTORY_DAYS) {
+        return Err(ApiError::bad_request(format!(
+            "Retention days must be between 0 and {MAX_PUSH_HISTORY_DAYS}."
+        ))
+        .with_field("push_history_retention"));
+    }
+    if input.max_runs < 0 || input.max_runs > i64::from(MAX_PUSH_HISTORY_RUNS) {
+        return Err(ApiError::bad_request(format!(
+            "Retention run count must be between 0 and {MAX_PUSH_HISTORY_RUNS}."
+        ))
+        .with_field("push_history_retention"));
+    }
+    Ok(PushHistoryRetention {
+        days: input.days as u32,
+        max_runs: input.max_runs as u32,
+    })
 }
 
 async fn put_settings(
@@ -580,6 +650,10 @@ async fn put_settings(
     body: Result<Json<SettingsRequest>, JsonRejection>,
 ) -> ApiResult<SettingsView> {
     let request = json_body(body)?;
+    let retention = request
+        .push_history_retention
+        .map(validate_push_history_retention)
+        .transpose()?;
     if request.clear_newapi_token
         && request
             .newapi_token
@@ -630,6 +704,13 @@ async fn put_settings(
             approvals_cleared = cleared,
             "NewAPI host updated"
         );
+    }
+
+    if let Some(retention) = retention {
+        state
+            .db
+            .set_push_history_retention(retention)
+            .map_err(ApiError::internal)?;
     }
 
     settings_view(&state).map(ok)
@@ -749,6 +830,81 @@ async fn create_rule(
         .create_rule(input, crate::now_ms())
         .map_err(store_error)?;
     Ok(ok(rule))
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleBatchRequest {
+    source: String,
+    models: Vec<String>,
+    channel_id: i64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    key_mode: KeyMode,
+}
+
+async fn create_rules(
+    State(state): State<AppState>,
+    body: Result<Json<RuleBatchRequest>, JsonRejection>,
+) -> ApiResult<serde_json::Value> {
+    let request = json_body(body)?;
+    let input = validate_rule_batch(
+        &request.source,
+        request.models,
+        request.channel_id,
+        request.enabled,
+        request.key_mode,
+    )
+    .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
+    let outcome = state
+        .db
+        .create_rules(input, crate::now_ms())
+        .map_err(store_error)?;
+    let skipped: Vec<serde_json::Value> = outcome
+        .skipped_models
+        .into_iter()
+        .map(|model| json!({"model": model, "reason": "exists"}))
+        .collect();
+    Ok(ok(json!({"items": outcome.items, "skipped": skipped})))
+}
+
+async fn update_rules(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Result<Json<RuleBatchRequest>, JsonRejection>,
+) -> ApiResult<serde_json::Value> {
+    let request = json_body(body)?;
+    let input = validate_rule_batch(
+        &request.source,
+        request.models,
+        request.channel_id,
+        request.enabled,
+        request.key_mode,
+    )
+    .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
+    let Some(outcome) = state
+        .db
+        .update_rules(id, input, crate::now_ms())
+        .map_err(store_error)?
+    else {
+        return Err(ApiError::not_found("Rule not found."));
+    };
+    if let Some(model) = outcome.conflict_model {
+        return Err(ApiError::conflict(
+            "duplicate_record",
+            format!("A rule with model \"{model}\" already exists for this source and channel."),
+        )
+        .with_field("models"));
+    }
+    let skipped: Vec<serde_json::Value> = outcome
+        .skipped_models
+        .into_iter()
+        .map(|model| json!({"model": model, "reason": "exists"}))
+        .collect();
+    Ok(ok(json!({
+        "item": outcome.updated,
+        "items": outcome.created,
+        "skipped": skipped,
+    })))
 }
 
 async fn update_rule(
@@ -915,6 +1071,21 @@ async fn get_run(
         .list_push_attempts(id)
         .map_err(ApiError::internal)?;
     Ok(ok(json!({"run": run, "attempts": attempts})))
+}
+
+async fn prune_runs(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    match crate::maintenance::prune_now(&state).await {
+        Ok(Some(report)) => Ok(ok(json!({
+            "runs_deleted": report.runs_deleted,
+            "attempts_deleted": report.attempts_deleted,
+            "vacuumed": report.vacuumed,
+        }))),
+        Ok(None) => Err(ApiError::conflict(
+            "push_running",
+            "A push is running. Try again after it finishes.",
+        )),
+        Err(error) => Err(ApiError::internal(error)),
+    }
 }
 
 async fn push_preview(State(state): State<AppState>) -> ApiResult<PushPreview> {
@@ -1107,6 +1278,8 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         .map_err(ApiError::internal)?;
     let rules_total = state.db.count_rules().map_err(ApiError::internal)?;
     let rules_enabled = state.db.count_enabled_rules().map_err(ApiError::internal)?;
+    let push_runs_total = state.db.count_push_runs().map_err(ApiError::internal)?;
+    let push_attempts_total = state.db.count_push_attempts().map_err(ApiError::internal)?;
     let last_run = state.db.last_push_run().map_err(ApiError::internal)?;
     let schedules = state
         .db
@@ -1130,6 +1303,9 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         "sources": sources,
         "rules_total": rules_total,
         "rules_enabled": rules_enabled,
+        "push_runs_total": push_runs_total,
+        "push_attempts_total": push_attempts_total,
+        "database_size_bytes": database_size_bytes(&state.config.database_path),
         "last_run": last_run,
         "next_runs": inspect_schedules(&schedules),
         "schedules": schedules,
@@ -1145,6 +1321,18 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         "unapproved_channel_ids": preview.unapproved_channel_ids,
         "authorization_summary": authorization.summary,
     })))
+}
+
+fn database_size_bytes(path: &std::path::Path) -> u64 {
+    let main = std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let mut wal_path = path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let wal = std::fs::metadata(std::path::Path::new(&wal_path))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    main.saturating_add(wal)
 }
 
 /* ---------- Middleware ---------- */
@@ -1413,6 +1601,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_can_edit_active_key_in_place() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (_, ingest) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-old", "src", "m1")),
+        )
+        .await;
+        let id = ingest["data"]["record"]["id"].as_i64().unwrap();
+        let reported_at = ingest["data"]["record"]["reported_at_ms"].clone();
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({"key": "sk-new"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["id"], id);
+        assert_eq!(body["data"]["key"], "sk-new");
+        assert_eq!(body["data"]["source"], "src");
+        assert_eq!(body["data"]["model"], "m1");
+        assert_eq!(body["data"]["models"][0], "m1");
+        assert_eq!(body["data"]["status"], "active");
+        assert_eq!(body["data"]["reported_at_ms"], reported_at);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({
+                "key": "sk-new",
+                "source": "ignored",
+                "status": "invalidated"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["key"], "sk-new");
+        assert_eq!(body["data"]["source"], "src");
+        assert_eq!(body["data"]["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn editing_an_invalidated_key_returns_conflict() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (_, ingest) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-old", "src", "m1")),
+        )
+        .await;
+        let id = ingest["data"]["record"]["id"].as_i64().unwrap();
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &format!("/api/admin/keys/{id}/invalidate"),
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({"key": "sk-new"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "key_not_active");
+    }
+
+    #[tokio::test]
+    async fn editing_a_missing_key_returns_not_found() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/keys/99999",
+            Some(ADMIN),
+            Some(json!({"key": "sk-new"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn editing_a_key_rejects_invalid_values() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (_, ingest) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-old", "src", "m1")),
+        )
+        .await;
+        let id = ingest["data"]["record"]["id"].as_i64().unwrap();
+
+        for value in ["   ", "sk-a\nsk-b"] {
+            let (status, body) = call(
+                &app,
+                Method::PUT,
+                &format!("/api/admin/keys/{id}"),
+                Some(ADMIN),
+                Some(json!({"key": value})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["field"], "key");
+        }
+
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/keys/{id}"),
+            Some(ADMIN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn rules_crud_and_duplicate_conflict() {
         let mock = MockNewApi::start().await;
         let app = router(test_state(&mock));
@@ -1445,6 +1772,183 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rules_batch_creates_one_rule_per_model_and_skips_existing() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let request = json!({
+            "source": "n101",
+            "models": ["plus", "pro", "plus"],
+            "channel_id": 1,
+            "enabled": true,
+            "key_mode": "append"
+        });
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules/batch",
+            Some(ADMIN),
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(body["data"]["items"][0]["model"], "plus");
+        assert_eq!(body["data"]["items"][0]["enabled"], true);
+        assert_eq!(body["data"]["items"][0]["key_mode"], "append");
+        assert_eq!(body["data"]["items"][1]["model"], "pro");
+        assert_eq!(body["data"]["items"][1]["enabled"], true);
+        assert_eq!(body["data"]["items"][1]["key_mode"], "append");
+        assert_eq!(body["data"]["skipped"], json!([]));
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules/batch",
+            Some(ADMIN),
+            Some(request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["items"], json!([]));
+        assert_eq!(body["data"]["skipped"][0]["model"], "plus");
+        assert_eq!(body["data"]["skipped"][1]["model"], "pro");
+        assert_eq!(body["data"]["skipped"][0]["reason"], "exists");
+
+        let (status, body) = call(&app, Method::GET, "/api/admin/rules", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|item| item["enabled"] == true && item["key_mode"] == "append")
+        );
+    }
+
+    #[tokio::test]
+    async fn rules_batch_rejects_empty_models() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules/batch",
+            Some(ADMIN),
+            Some(json!({
+                "source": "n101",
+                "models": [],
+                "channel_id": 1,
+                "enabled": true,
+                "key_mode": "append"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "models");
+    }
+
+    #[tokio::test]
+    async fn rules_batch_update_sets_first_model_and_creates_rest() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (_, created) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules/batch",
+            Some(ADMIN),
+            Some(json!({
+                "source": "n101",
+                "models": ["plus"],
+                "channel_id": 1,
+                "enabled": true,
+                "key_mode": "append"
+            })),
+        )
+        .await;
+        let id = created["data"]["items"][0]["id"].as_i64().unwrap();
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/rules/{id}/batch"),
+            Some(ADMIN),
+            Some(json!({
+                "source": "n101",
+                "models": ["pro", "plus"],
+                "channel_id": 1,
+                "enabled": true,
+                "key_mode": "append"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["item"]["id"], id);
+        assert_eq!(body["data"]["item"]["model"], "pro");
+        assert_eq!(body["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"]["items"][0]["model"], "plus");
+        assert_eq!(body["data"]["skipped"], json!([]));
+
+        let (status, body) = call(&app, Method::GET, "/api/admin/rules", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item["source"] == "n101"));
+    }
+
+    #[tokio::test]
+    async fn rules_batch_update_rejects_first_model_conflict() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let request = json!({
+            "source": "n101",
+            "models": ["plus", "pro"],
+            "channel_id": 1,
+            "enabled": true,
+            "key_mode": "append"
+        });
+        let (_, created) = call(
+            &app,
+            Method::POST,
+            "/api/admin/rules/batch",
+            Some(ADMIN),
+            Some(request),
+        )
+        .await;
+        let plus_id = created["data"]["items"][0]["id"].as_i64().unwrap();
+        let pro_id = created["data"]["items"][1]["id"].as_i64().unwrap();
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/rules/{pro_id}/batch"),
+            Some(ADMIN),
+            Some(json!({
+                "source": "n101",
+                "models": ["plus", "base"],
+                "channel_id": 1,
+                "enabled": true,
+                "key_mode": "append"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "duplicate_record");
+        assert_eq!(body["error"]["field"], "models");
+
+        let (_, body) = call(&app, Method::GET, "/api/admin/rules", Some(ADMIN), None).await;
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items.iter().find(|item| item["id"] == plus_id).unwrap()["model"],
+            "plus"
+        );
+        assert_eq!(
+            items.iter().find(|item| item["id"] == pro_id).unwrap()["model"],
+            "pro"
+        );
     }
 
     #[tokio::test]
@@ -2580,5 +3084,123 @@ mod tests {
         let (status, body) = call(&app, Method::GET, "/healthz", None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn settings_include_default_push_history_retention() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) =
+            call(&app, Method::GET, "/api/admin/settings", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["push_history_retention"]["days"], 90);
+        assert_eq!(body["data"]["push_history_retention"]["max_runs"], 2000);
+    }
+
+    #[tokio::test]
+    async fn settings_save_push_history_retention_and_reject_invalid_values() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "push_history_retention": {"days": 7, "max_runs": 50}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["push_history_retention"]["days"], 7);
+        assert_eq!(body["data"]["push_history_retention"]["max_runs"], 50);
+        assert_eq!(
+            db.push_history_retention().unwrap(),
+            PushHistoryRetention {
+                days: 7,
+                max_runs: 50
+            }
+        );
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "push_history_retention": {"days": 4000, "max_runs": 50}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "push_history_retention");
+    }
+
+    #[tokio::test]
+    async fn stats_include_push_history_counts_and_database_size() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(&app, Method::GET, "/api/admin/stats", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["push_runs_total"], 0);
+        assert_eq!(body["data"]["push_attempts_total"], 0);
+        assert!(body["data"]["database_size_bytes"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn prune_runs_requires_admin_and_removes_old_history() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let old = crate::now_ms() - 100 * 86_400_000;
+        let run_id = db
+            .create_push_run(crate::model::Trigger::Manual, None, old)
+            .unwrap();
+        db.finish_push_run(
+            run_id,
+            crate::model::RunStatus::Success,
+            1,
+            1,
+            0,
+            1,
+            None,
+            old,
+        )
+        .unwrap();
+        db.insert_push_attempt(crate::store::NewPushAttempt {
+            run_id,
+            channel_id: 2,
+            key_count: 1,
+            attempts: 1,
+            http_status: Some(200),
+            success: true,
+            response: None,
+            error: None,
+            duration_ms: 1,
+            created_at_ms: old,
+        })
+        .unwrap();
+
+        let app = router(state);
+
+        let (status, _) = call(&app, Method::POST, "/api/admin/runs/prune", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/runs/prune",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["runs_deleted"], 1);
+        assert_eq!(body["data"]["attempts_deleted"], 1);
+        assert_eq!(db.count_push_runs().unwrap(), 0);
+        assert_eq!(db.count_push_attempts().unwrap(), 0);
     }
 }

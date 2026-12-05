@@ -1,4 +1,4 @@
-# ADR 0012：客户端拉取式主动采集
+# ADR 0013：客户端拉取式主动采集
 
 - 状态：已接受
 - 日期：2026-12-03
@@ -121,3 +121,4 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 - [ADR 0006：数据库模式与迁移](0006-database-schema-and-migrations.md)
 - [ADR 0007：测试策略与 Docker 验收](0007-testing-strategy.md)
 - [ADR 0011：规则写入方式与渠道授权](0011-rule-key-mode-and-channel-authorization.md)
+- [ADR 0012：推送历史保留与数据库清理](0012-push-history-retention.md)

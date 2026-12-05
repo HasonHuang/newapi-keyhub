@@ -5,18 +5,53 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use crate::matching::build_plan;
 use crate::model::{
     ApiKey, ChannelApproval, ChannelRule, IngestOutcome, KeyMode, KeyStatus, KeySummary,
     PushAttempt, PushRun, RunStatus, Trigger,
 };
-use crate::validation::{NormalizedIngest, RuleInput};
+use crate::validation::{NormalizedIngest, RuleBatchInput, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
 pub const SCHEMA_VERSION: i64 = 4;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
+pub const SETTING_PUSH_HISTORY_RETENTION: &str = "push_history_retention";
+
+pub const PUSH_HISTORY_PRUNE_BATCH: i64 = 500;
+pub const PUSH_HISTORY_VACUUM_THRESHOLD_PCT: i64 = 20;
+pub const MAX_PUSH_HISTORY_DAYS: u32 = 3650;
+pub const MAX_PUSH_HISTORY_RUNS: u32 = 100_000;
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Retention limits for push history.
+///
+/// A value of `0` means no limit for that dimension. When both values are
+/// `0`, automatic pruning is disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushHistoryRetention {
+    pub days: u32,
+    pub max_runs: u32,
+}
+
+impl Default for PushHistoryRetention {
+    fn default() -> Self {
+        Self {
+            days: 90,
+            max_runs: 2000,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PruneReport {
+    pub runs_deleted: i64,
+    pub attempts_deleted: i64,
+    pub vacuumed: bool,
+}
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE api_keys (
@@ -272,6 +307,25 @@ pub struct PlanSnapshot {
     pub keys: Vec<ApiKey>,
     pub rules: Vec<ChannelRule>,
     pub approvals: Vec<ChannelApproval>,
+}
+
+/// Result of a batch rule create.
+#[derive(Debug, Default)]
+pub struct CreateRulesOutcome {
+    pub items: Vec<ChannelRule>,
+    pub skipped_models: Vec<String>,
+}
+
+/// Result of a batch rule update.
+///
+/// The current rule becomes the first model. The remaining models become new
+/// rules. A conflict means the first model is already used by another rule.
+#[derive(Debug, Default)]
+pub struct UpdateRulesOutcome {
+    pub updated: Option<ChannelRule>,
+    pub created: Vec<ChannelRule>,
+    pub skipped_models: Vec<String>,
+    pub conflict_model: Option<String>,
 }
 
 /// Reasons that checked approval rejects a write.
@@ -542,6 +596,24 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Update the key value of one active record in place.
+    ///
+    /// The update keeps the id, source, models, status, and timestamps.
+    /// Invalidated and missing records return `None`.
+    pub fn update_key(&self, id: i64, key: &str) -> Result<Option<ApiKey>> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE api_keys SET key = ?1 WHERE id = ?2 AND status = 'active'",
+            params![key, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row("SELECT * FROM api_keys WHERE id = ?1", params![id], map_key)
+            .optional()?)
+    }
+
     pub fn active_keys(&self) -> Result<Vec<ApiKey>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -579,9 +651,9 @@ impl Db {
     pub fn list_rules(&self, enabled_only: bool) -> Result<Vec<ChannelRule>> {
         let conn = self.lock();
         let sql = if enabled_only {
-            "SELECT * FROM channel_rules WHERE enabled = 1 ORDER BY source, model, channel_id"
+            "SELECT * FROM channel_rules WHERE enabled = 1 ORDER BY id DESC"
         } else {
-            "SELECT * FROM channel_rules ORDER BY source, model, channel_id"
+            "SELECT * FROM channel_rules ORDER BY id DESC"
         };
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt
@@ -622,6 +694,169 @@ impl Db {
             map_rule,
         )
         .map_err(Into::into)
+    }
+
+    /// Create one rule for each model in one transaction.
+    ///
+    /// A model with an existing rule for the same source and channel is
+    /// skipped. The result reports the created rules and the skipped models.
+    pub fn create_rules(&self, input: RuleBatchInput, now_ms: i64) -> Result<CreateRulesOutcome> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcome = CreateRulesOutcome::default();
+
+        for model in input.models {
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM channel_rules
+                      WHERE source = ?1 AND model = ?2 AND channel_id = ?3",
+                    params![input.source, model, input.channel_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if exists {
+                outcome.skipped_models.push(model);
+                continue;
+            }
+
+            tx.execute(
+                "INSERT INTO channel_rules
+                    (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![
+                    input.source,
+                    model,
+                    input.channel_id,
+                    i64::from(input.enabled),
+                    input.key_mode.as_str(),
+                    now_ms
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let rule = tx.query_row(
+                "SELECT * FROM channel_rules WHERE id = ?1",
+                params![id],
+                map_rule,
+            )?;
+            outcome.items.push(rule);
+        }
+
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Update one rule to a set of models.
+    ///
+    /// The current rule becomes the first model. The remaining models become
+    /// new rules in the same transaction. A model that already has a rule for
+    /// the same source and channel is skipped. If the first model is used by
+    /// another rule, no write happens and `conflict_model` reports the model.
+    pub fn update_rules(
+        &self,
+        id: i64,
+        input: RuleBatchInput,
+        now_ms: i64,
+    ) -> Result<Option<UpdateRulesOutcome>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM channel_rules WHERE id = ?1",
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(None);
+        }
+
+        let Some((first, rest)) = input.models.split_first() else {
+            return Ok(Some(UpdateRulesOutcome::default()));
+        };
+
+        let conflict = tx
+            .query_row(
+                "SELECT 1 FROM channel_rules
+                  WHERE source = ?1 AND model = ?2 AND channel_id = ?3 AND id <> ?4",
+                params![input.source, first, input.channel_id, id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if conflict {
+            return Ok(Some(UpdateRulesOutcome {
+                conflict_model: Some(first.clone()),
+                ..UpdateRulesOutcome::default()
+            }));
+        }
+
+        tx.execute(
+            "UPDATE channel_rules
+                SET source = ?1, model = ?2, channel_id = ?3, enabled = ?4,
+                    key_mode = ?5, updated_at_ms = ?6
+              WHERE id = ?7",
+            params![
+                input.source,
+                first,
+                input.channel_id,
+                i64::from(input.enabled),
+                input.key_mode.as_str(),
+                now_ms,
+                id
+            ],
+        )?;
+        let updated = tx.query_row(
+            "SELECT * FROM channel_rules WHERE id = ?1",
+            params![id],
+            map_rule,
+        )?;
+
+        let mut outcome = UpdateRulesOutcome {
+            updated: Some(updated),
+            ..UpdateRulesOutcome::default()
+        };
+        for model in rest {
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM channel_rules
+                      WHERE source = ?1 AND model = ?2 AND channel_id = ?3",
+                    params![input.source, model, input.channel_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if exists {
+                outcome.skipped_models.push(model.clone());
+                continue;
+            }
+
+            tx.execute(
+                "INSERT INTO channel_rules
+                    (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![
+                    input.source,
+                    model,
+                    input.channel_id,
+                    i64::from(input.enabled),
+                    input.key_mode.as_str(),
+                    now_ms
+                ],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            let rule = tx.query_row(
+                "SELECT * FROM channel_rules WHERE id = ?1",
+                params![new_id],
+                map_rule,
+            )?;
+            outcome.created.push(rule);
+        }
+
+        tx.commit()?;
+        Ok(Some(outcome))
     }
 
     pub fn update_rule(
@@ -850,6 +1085,140 @@ impl Db {
             params![now_ms],
         )?;
         Ok(changed)
+    }
+
+    pub fn push_history_retention(&self) -> Result<PushHistoryRetention> {
+        let Some(raw) = self.get_setting(SETTING_PUSH_HISTORY_RETENTION)? else {
+            return Ok(PushHistoryRetention::default());
+        };
+        match serde_json::from_str(&raw) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                tracing::warn!(%error, "invalid push history retention setting; using defaults");
+                Ok(PushHistoryRetention::default())
+            }
+        }
+    }
+
+    pub fn set_push_history_retention(&self, value: PushHistoryRetention) -> Result<()> {
+        let raw = serde_json::to_string(&value)?;
+        self.set_setting(SETTING_PUSH_HISTORY_RETENTION, &raw)
+    }
+
+    pub fn count_push_runs(&self) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM push_runs", [], |row| row.get(0))?)
+    }
+
+    pub fn count_push_attempts(&self) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM push_attempts", [], |row| row.get(0))?)
+    }
+
+    /// Delete push history outside the retention limits.
+    ///
+    /// The age limit and the run-count limit both apply. A `0` value disables
+    /// that limit. Rows with status `running` are always kept.
+    pub fn prune_push_history(
+        &self,
+        now_ms: i64,
+        policy: PushHistoryRetention,
+        batch_size: i64,
+    ) -> Result<PruneReport> {
+        let batch_size = batch_size.max(1);
+        let attempts_before = self.count_push_attempts()?;
+        let mut runs_deleted = 0i64;
+
+        if policy.days > 0 {
+            let cutoff = now_ms.saturating_sub(i64::from(policy.days).saturating_mul(DAY_MS));
+            loop {
+                let deleted = {
+                    let conn = self.lock();
+                    conn.execute(
+                        "DELETE FROM push_runs
+                          WHERE id IN (
+                              SELECT id FROM push_runs
+                               WHERE started_at_ms < ?1 AND status != 'running'
+                               ORDER BY started_at_ms ASC
+                               LIMIT ?2
+                          )",
+                        params![cutoff, batch_size],
+                    )?
+                };
+                runs_deleted += deleted as i64;
+                if deleted == 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        if policy.max_runs > 0 {
+            let boundary = {
+                let conn = self.lock();
+                conn.query_row(
+                    "SELECT started_at_ms, id FROM push_runs
+                     ORDER BY started_at_ms DESC, id DESC
+                     LIMIT 1 OFFSET ?1",
+                    params![i64::from(policy.max_runs) - 1],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+            };
+            if let Some((boundary_ms, boundary_id)) = boundary {
+                loop {
+                    let deleted = {
+                        let conn = self.lock();
+                        conn.execute(
+                            "DELETE FROM push_runs
+                              WHERE id IN (
+                                  SELECT id FROM push_runs
+                                   WHERE (started_at_ms, id) < (?1, ?2)
+                                     AND status != 'running'
+                                   ORDER BY started_at_ms ASC
+                                   LIMIT ?3
+                              )",
+                            params![boundary_ms, boundary_id, batch_size],
+                        )?
+                    };
+                    runs_deleted += deleted as i64;
+                    if deleted == 0 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        let attempts_after = self.count_push_attempts()?;
+        Ok(PruneReport {
+            runs_deleted,
+            attempts_deleted: (attempts_before - attempts_after).max(0),
+            vacuumed: false,
+        })
+    }
+
+    /// Reclaim free pages when they exceed the threshold.
+    ///
+    /// `VACUUM` cannot run in a transaction. It can briefly block other
+    /// database calls.
+    pub fn maybe_vacuum(&self, free_page_threshold_pct: i64) -> Result<bool> {
+        let conn = self.lock();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let threshold = free_page_threshold_pct.max(1);
+        let should_vacuum = pages > 0
+            && freelist > 0
+            && freelist.saturating_mul(100) >= pages.saturating_mul(threshold);
+        if !should_vacuum {
+            conn.execute_batch("PRAGMA optimize;")?;
+            return Ok(false);
+        }
+        conn.execute_batch("VACUUM;")?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        Ok(true)
     }
 
     pub fn approved_channels(&self) -> Result<Vec<ChannelApproval>> {
@@ -1775,6 +2144,47 @@ mod tests {
     }
 
     #[test]
+    fn update_key_changes_only_the_value() {
+        let db = db();
+        let created = db.ingest_key(input("sk-old", "src", "m1"), 1_000).unwrap();
+        let updated = db.update_key(created.record.id, "sk-new").unwrap().unwrap();
+        assert_eq!(updated.id, created.record.id);
+        assert_eq!(updated.source, "src");
+        assert_eq!(updated.model, "m1");
+        assert_eq!(updated.models, vec!["m1".to_string()]);
+        assert_eq!(updated.status, KeyStatus::Active);
+        assert_eq!(updated.reported_at_ms, 1_000);
+        assert_eq!(updated.invalidated_at_ms, None);
+        assert_eq!(updated.replaced_by_id, None);
+        assert_eq!(updated.key, "sk-new");
+        assert_eq!(
+            db.get_key(created.record.id).unwrap().unwrap().key,
+            "sk-new"
+        );
+    }
+
+    #[test]
+    fn update_key_rejects_invalidated_records() {
+        let db = db();
+        let created = db.ingest_key(input("sk-old", "src", "m1"), 1_000).unwrap();
+        db.invalidate_key(created.record.id, 1_500).unwrap();
+        assert!(
+            db.update_key(created.record.id, "sk-new")
+                .unwrap()
+                .is_none()
+        );
+        let old = db.get_key(created.record.id).unwrap().unwrap();
+        assert_eq!(old.key, "sk-old");
+        assert_eq!(old.status, KeyStatus::Invalidated);
+    }
+
+    #[test]
+    fn update_key_returns_none_for_missing_id() {
+        let db = db();
+        assert!(db.update_key(9_999, "sk-x").unwrap().is_none());
+    }
+
+    #[test]
     fn key_list_supports_status_search_and_pagination() {
         let db = db();
         db.ingest_key(input("sk-alpha", "repo-alpha", "gpt-4o"), 1_000)
@@ -1858,6 +2268,138 @@ mod tests {
     }
 
     #[test]
+    fn batch_rules_create_and_skip_existing() {
+        let db = db();
+        let batch = |models: Vec<String>| RuleBatchInput {
+            source: "repo".into(),
+            models,
+            channel_id: 2,
+            enabled: true,
+            key_mode: KeyMode::Append,
+        };
+
+        let outcome = db
+            .create_rules(batch(vec!["m1".into(), "m2".into()]), 1_000)
+            .unwrap();
+        assert_eq!(outcome.items.len(), 2);
+        assert_eq!(outcome.items[0].model, "m1");
+        assert!(outcome.items[0].enabled);
+        assert_eq!(outcome.items[0].key_mode, KeyMode::Append);
+        assert_eq!(outcome.items[1].model, "m2");
+        assert!(outcome.items[1].enabled);
+        assert_eq!(outcome.items[1].key_mode, KeyMode::Append);
+        assert!(outcome.skipped_models.is_empty());
+        assert_eq!(db.count_rules().unwrap(), 2);
+
+        let skipped_id = outcome.items[0].id;
+        let outcome = db
+            .create_rules(batch(vec!["m1".into(), "m3".into()]), 2_000)
+            .unwrap();
+        assert_eq!(outcome.items.len(), 1);
+        assert_eq!(outcome.items[0].model, "m3");
+        assert_eq!(outcome.skipped_models, vec!["m1"]);
+        assert_eq!(db.count_rules().unwrap(), 3);
+
+        let unchanged = db.get_rule(skipped_id).unwrap().unwrap();
+        assert_eq!(unchanged.model, "m1");
+        assert!(unchanged.enabled);
+        assert_eq!(unchanged.key_mode, KeyMode::Append);
+        assert_eq!(unchanged.updated_at_ms, 1_000);
+    }
+
+    #[test]
+    fn batch_rules_update_moves_first_model_and_creates_rest() {
+        let db = db();
+        let created = db
+            .create_rules(
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m1".into()],
+                    channel_id: 2,
+                    enabled: true,
+                    key_mode: KeyMode::Replace,
+                },
+                1_000,
+            )
+            .unwrap();
+        let id = created.items[0].id;
+        db.create_rule(rule("repo", "m2", 2), 1_100).unwrap();
+
+        let outcome = db
+            .update_rules(
+                id,
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m3".into(), "m1".into(), "m2".into()],
+                    channel_id: 2,
+                    enabled: false,
+                    key_mode: KeyMode::Append,
+                },
+                2_000,
+            )
+            .unwrap()
+            .unwrap();
+
+        let updated = outcome.updated.unwrap();
+        assert_eq!(updated.id, id);
+        assert_eq!(updated.model, "m3");
+        assert!(!updated.enabled);
+        assert_eq!(updated.key_mode, KeyMode::Append);
+        assert_eq!(outcome.created.len(), 1);
+        assert_eq!(outcome.created[0].model, "m1");
+        assert_eq!(outcome.skipped_models, vec!["m2"]);
+        assert_eq!(db.count_rules().unwrap(), 3);
+
+        let m1 = db
+            .list_rules(false)
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.model == "m1")
+            .unwrap();
+        assert!(!m1.enabled);
+        assert_eq!(m1.key_mode, KeyMode::Append);
+    }
+
+    #[test]
+    fn batch_rules_update_reports_first_model_conflict() {
+        let db = db();
+        let first = db
+            .create_rules(
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m1".into()],
+                    channel_id: 2,
+                    enabled: true,
+                    key_mode: KeyMode::Replace,
+                },
+                1_000,
+            )
+            .unwrap();
+        let second = db.create_rule(rule("repo", "m2", 2), 1_100).unwrap();
+
+        let outcome = db
+            .update_rules(
+                second.id,
+                RuleBatchInput {
+                    source: "repo".into(),
+                    models: vec!["m1".into(), "m3".into()],
+                    channel_id: 2,
+                    enabled: true,
+                    key_mode: KeyMode::Replace,
+                },
+                2_000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.conflict_model.as_deref(), Some("m1"));
+        assert!(outcome.updated.is_none());
+        assert!(outcome.created.is_empty());
+        assert_eq!(db.count_rules().unwrap(), 2);
+        assert_eq!(db.get_rule(first.items[0].id).unwrap().unwrap().model, "m1");
+        assert_eq!(db.get_rule(second.id).unwrap().unwrap().model, "m2");
+    }
+
+    #[test]
     fn settings_and_schedules_roundtrip() {
         let db = db();
         assert!(db.get_setting("missing").unwrap().is_none());
@@ -1935,6 +2477,203 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(runs[0].id, run_id);
         assert_eq!(db.last_push_run().unwrap().unwrap().id, run_id);
+    }
+
+    fn add_run(db: &Db, started_at_ms: i64, channel_id: i64) -> i64 {
+        let run_id = db
+            .create_push_run(Trigger::Schedule, Some("00:00:00"), started_at_ms)
+            .unwrap();
+        db.finish_push_run(run_id, RunStatus::Success, 1, 1, 0, 1, None, started_at_ms)
+            .unwrap();
+        db.insert_push_attempt(NewPushAttempt {
+            run_id,
+            channel_id,
+            key_count: 1,
+            attempts: 1,
+            http_status: Some(200),
+            success: true,
+            response: None,
+            error: None,
+            duration_ms: 1,
+            created_at_ms: started_at_ms,
+        })
+        .unwrap();
+        run_id
+    }
+
+    #[test]
+    fn push_history_retention_defaults_and_roundtrips() {
+        let db = db();
+        assert_eq!(
+            db.push_history_retention().unwrap(),
+            PushHistoryRetention {
+                days: 90,
+                max_runs: 2000
+            }
+        );
+
+        let policy = PushHistoryRetention {
+            days: 7,
+            max_runs: 50,
+        };
+        db.set_push_history_retention(policy).unwrap();
+        assert_eq!(db.push_history_retention().unwrap(), policy);
+
+        db.set_setting(SETTING_PUSH_HISTORY_RETENTION, "not-json")
+            .unwrap();
+        assert_eq!(
+            db.push_history_retention().unwrap(),
+            PushHistoryRetention::default()
+        );
+    }
+
+    #[test]
+    fn prune_push_history_by_age_removes_old_runs_and_attempts() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        let old = add_run(&db, now - 100 * DAY_MS, 1);
+        let middle = add_run(&db, now - 50 * DAY_MS, 2);
+        let recent = add_run(&db, now - 10 * DAY_MS, 3);
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 30,
+                    max_runs: 0,
+                },
+                1,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 2);
+        assert_eq!(report.attempts_deleted, 2);
+        assert!(db.get_push_run(old).unwrap().is_none());
+        assert!(db.get_push_run(middle).unwrap().is_none());
+        assert!(db.get_push_run(recent).unwrap().is_some());
+        assert_eq!(db.count_push_attempts().unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_push_history_by_count_keeps_newest_runs() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        let ids: Vec<i64> = (0..5)
+            .map(|index| add_run(&db, now + index * 1_000, 1))
+            .collect();
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 0,
+                    max_runs: 2,
+                },
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 3);
+        assert_eq!(report.attempts_deleted, 3);
+        assert!(db.get_push_run(ids[0]).unwrap().is_none());
+        assert!(db.get_push_run(ids[1]).unwrap().is_none());
+        assert!(db.get_push_run(ids[2]).unwrap().is_none());
+        assert!(db.get_push_run(ids[3]).unwrap().is_some());
+        assert!(db.get_push_run(ids[4]).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_push_history_keeps_running_rows() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        let running = db
+            .create_push_run(Trigger::Manual, None, now - 100 * DAY_MS)
+            .unwrap();
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 30,
+                    max_runs: 1,
+                },
+                10,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 0);
+        assert!(db.get_push_run(running).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_push_history_with_zero_limits_is_a_noop() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        add_run(&db, 0, 1);
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 0,
+                    max_runs: 0,
+                },
+                10,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 0);
+        assert_eq!(report.attempts_deleted, 0);
+        assert_eq!(db.count_push_runs().unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_push_history_is_idempotent() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        add_run(&db, now - 100 * DAY_MS, 1);
+        let policy = PushHistoryRetention {
+            days: 30,
+            max_runs: 0,
+        };
+
+        let first = db.prune_push_history(now, policy, 10).unwrap();
+        let second = db.prune_push_history(now, policy, 10).unwrap();
+
+        assert_eq!(first.runs_deleted, 1);
+        assert_eq!(second.runs_deleted, 0);
+        assert_eq!(db.count_push_runs().unwrap(), 0);
+    }
+
+    #[test]
+    fn maybe_vacuum_is_false_when_no_space_is_free() {
+        let db = db();
+        add_run(&db, 1_000, 1);
+        assert!(!db.maybe_vacuum(PUSH_HISTORY_VACUUM_THRESHOLD_PCT).unwrap());
+    }
+
+    #[test]
+    fn maybe_vacuum_reclaims_space_after_large_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.db");
+        let db = Db::open(&path).unwrap();
+        for index in 0..500 {
+            add_run(&db, index, 1);
+        }
+
+        let report = db
+            .prune_push_history(
+                1_000,
+                PushHistoryRetention {
+                    days: 0,
+                    max_runs: 1,
+                },
+                100,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 499);
+        assert!(db.maybe_vacuum(PUSH_HISTORY_VACUUM_THRESHOLD_PCT).unwrap());
     }
 
     #[test]
