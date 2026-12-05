@@ -369,7 +369,7 @@
 
       <section id="view-runs" class="view" data-view-panel="runs" hidden aria-labelledby="page-title">
         <div class="toolbar">
-          <div class="toolbar-fields"><p class="muted">保留全部推送历史，按开始时间倒序。</p></div>
+          <div class="toolbar-fields"><p class="muted">按保留策略自动清理旧记录。按开始时间倒序。</p></div>
           <button type="button" class="btn btn-secondary" id="runs-refresh" aria-label="刷新列表"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button>
         </div>
         <section class="panel" aria-labelledby="runs-table-title">
@@ -434,6 +434,40 @@
               <div class="notice notice-warning">
                 <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
                 <p>修改 Host 会清除所有渠道授权，防止把授权状态用到另一个 NewAPI 实例。</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel panel-wide" aria-labelledby="settings-retention-title">
+            <header class="panel-head">
+              <div class="panel-heading">
+                <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-history"></use></svg></span>
+                <div><h2 id="settings-retention-title">推送历史保留</h2><p>按时间和条数双上限自动清理旧推送记录。</p></div>
+              </div>
+              <span id="retention-state" class="pill pill-neutral">加载中…</span>
+            </header>
+            <div class="settings-form">
+              <div class="form-row">
+                <div class="field">
+                  <label for="retention-days">保留天数</label>
+                  <input id="retention-days" type="number" min="0" max="3650" step="1" inputmode="numeric" value="90">
+                  <p class="field-hint">0 表示不限。按 UTC 时间计算。</p>
+                </div>
+                <div class="field">
+                  <label for="retention-max-runs">最多保留条数</label>
+                  <input id="retention-max-runs" type="number" min="0" max="100000" step="1" inputmode="numeric" value="2000">
+                  <p class="field-hint">0 表示不限。按推送任务计数。</p>
+                </div>
+              </div>
+              <p class="field-error" id="retention-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary" id="retention-prune"><svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>立即清理</span></button>
+                <button type="button" class="btn btn-primary" id="retention-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>保存策略</span></button>
+                <p class="field-hint" id="retention-hint">两个上限取先到者。正在运行的推送不删除。修改在下一轮维护生效。</p>
+              </div>
+              <div class="notice notice-info">
+                <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+                <p>服务每 6 小时自动清理一次。删除后按需压缩数据库。设置为 0 且另一个也为 0 时停止自动清理。</p>
               </div>
             </div>
           </section>

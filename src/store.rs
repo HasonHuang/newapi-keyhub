@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use crate::matching::build_plan;
 use crate::model::{
@@ -17,6 +18,40 @@ pub const SETTING_SCHEDULES: &str = "push_schedules";
 pub const SCHEMA_VERSION: i64 = 3;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
+pub const SETTING_PUSH_HISTORY_RETENTION: &str = "push_history_retention";
+
+pub const PUSH_HISTORY_PRUNE_BATCH: i64 = 500;
+pub const PUSH_HISTORY_VACUUM_THRESHOLD_PCT: i64 = 20;
+pub const MAX_PUSH_HISTORY_DAYS: u32 = 3650;
+pub const MAX_PUSH_HISTORY_RUNS: u32 = 100_000;
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Retention limits for push history.
+///
+/// A value of `0` means no limit for that dimension. When both values are
+/// `0`, automatic pruning is disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushHistoryRetention {
+    pub days: u32,
+    pub max_runs: u32,
+}
+
+impl Default for PushHistoryRetention {
+    fn default() -> Self {
+        Self {
+            days: 90,
+            max_runs: 2000,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PruneReport {
+    pub runs_deleted: i64,
+    pub attempts_deleted: i64,
+    pub vacuumed: bool,
+}
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE api_keys (
@@ -886,6 +921,140 @@ impl Db {
             params![now_ms],
         )?;
         Ok(changed)
+    }
+
+    pub fn push_history_retention(&self) -> Result<PushHistoryRetention> {
+        let Some(raw) = self.get_setting(SETTING_PUSH_HISTORY_RETENTION)? else {
+            return Ok(PushHistoryRetention::default());
+        };
+        match serde_json::from_str(&raw) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                tracing::warn!(%error, "invalid push history retention setting; using defaults");
+                Ok(PushHistoryRetention::default())
+            }
+        }
+    }
+
+    pub fn set_push_history_retention(&self, value: PushHistoryRetention) -> Result<()> {
+        let raw = serde_json::to_string(&value)?;
+        self.set_setting(SETTING_PUSH_HISTORY_RETENTION, &raw)
+    }
+
+    pub fn count_push_runs(&self) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM push_runs", [], |row| row.get(0))?)
+    }
+
+    pub fn count_push_attempts(&self) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM push_attempts", [], |row| row.get(0))?)
+    }
+
+    /// Delete push history outside the retention limits.
+    ///
+    /// The age limit and the run-count limit both apply. A `0` value disables
+    /// that limit. Rows with status `running` are always kept.
+    pub fn prune_push_history(
+        &self,
+        now_ms: i64,
+        policy: PushHistoryRetention,
+        batch_size: i64,
+    ) -> Result<PruneReport> {
+        let batch_size = batch_size.max(1);
+        let attempts_before = self.count_push_attempts()?;
+        let mut runs_deleted = 0i64;
+
+        if policy.days > 0 {
+            let cutoff = now_ms.saturating_sub(i64::from(policy.days).saturating_mul(DAY_MS));
+            loop {
+                let deleted = {
+                    let conn = self.lock();
+                    conn.execute(
+                        "DELETE FROM push_runs
+                          WHERE id IN (
+                              SELECT id FROM push_runs
+                               WHERE started_at_ms < ?1 AND status != 'running'
+                               ORDER BY started_at_ms ASC
+                               LIMIT ?2
+                          )",
+                        params![cutoff, batch_size],
+                    )?
+                };
+                runs_deleted += deleted as i64;
+                if deleted == 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        if policy.max_runs > 0 {
+            let boundary = {
+                let conn = self.lock();
+                conn.query_row(
+                    "SELECT started_at_ms, id FROM push_runs
+                     ORDER BY started_at_ms DESC, id DESC
+                     LIMIT 1 OFFSET ?1",
+                    params![i64::from(policy.max_runs) - 1],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+            };
+            if let Some((boundary_ms, boundary_id)) = boundary {
+                loop {
+                    let deleted = {
+                        let conn = self.lock();
+                        conn.execute(
+                            "DELETE FROM push_runs
+                              WHERE id IN (
+                                  SELECT id FROM push_runs
+                                   WHERE (started_at_ms, id) < (?1, ?2)
+                                     AND status != 'running'
+                                   ORDER BY started_at_ms ASC
+                                   LIMIT ?3
+                              )",
+                            params![boundary_ms, boundary_id, batch_size],
+                        )?
+                    };
+                    runs_deleted += deleted as i64;
+                    if deleted == 0 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        let attempts_after = self.count_push_attempts()?;
+        Ok(PruneReport {
+            runs_deleted,
+            attempts_deleted: (attempts_before - attempts_after).max(0),
+            vacuumed: false,
+        })
+    }
+
+    /// Reclaim free pages when they exceed the threshold.
+    ///
+    /// `VACUUM` cannot run in a transaction. It can briefly block other
+    /// database calls.
+    pub fn maybe_vacuum(&self, free_page_threshold_pct: i64) -> Result<bool> {
+        let conn = self.lock();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let threshold = free_page_threshold_pct.max(1);
+        let should_vacuum = pages > 0
+            && freelist > 0
+            && freelist.saturating_mul(100) >= pages.saturating_mul(threshold);
+        if !should_vacuum {
+            conn.execute_batch("PRAGMA optimize;")?;
+            return Ok(false);
+        }
+        conn.execute_batch("VACUUM;")?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        conn.execute_batch("PRAGMA optimize;")?;
+        Ok(true)
     }
 
     pub fn approved_channels(&self) -> Result<Vec<ChannelApproval>> {
@@ -2065,6 +2234,203 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(runs[0].id, run_id);
         assert_eq!(db.last_push_run().unwrap().unwrap().id, run_id);
+    }
+
+    fn add_run(db: &Db, started_at_ms: i64, channel_id: i64) -> i64 {
+        let run_id = db
+            .create_push_run(Trigger::Schedule, Some("00:00:00"), started_at_ms)
+            .unwrap();
+        db.finish_push_run(run_id, RunStatus::Success, 1, 1, 0, 1, None, started_at_ms)
+            .unwrap();
+        db.insert_push_attempt(NewPushAttempt {
+            run_id,
+            channel_id,
+            key_count: 1,
+            attempts: 1,
+            http_status: Some(200),
+            success: true,
+            response: None,
+            error: None,
+            duration_ms: 1,
+            created_at_ms: started_at_ms,
+        })
+        .unwrap();
+        run_id
+    }
+
+    #[test]
+    fn push_history_retention_defaults_and_roundtrips() {
+        let db = db();
+        assert_eq!(
+            db.push_history_retention().unwrap(),
+            PushHistoryRetention {
+                days: 90,
+                max_runs: 2000
+            }
+        );
+
+        let policy = PushHistoryRetention {
+            days: 7,
+            max_runs: 50,
+        };
+        db.set_push_history_retention(policy).unwrap();
+        assert_eq!(db.push_history_retention().unwrap(), policy);
+
+        db.set_setting(SETTING_PUSH_HISTORY_RETENTION, "not-json")
+            .unwrap();
+        assert_eq!(
+            db.push_history_retention().unwrap(),
+            PushHistoryRetention::default()
+        );
+    }
+
+    #[test]
+    fn prune_push_history_by_age_removes_old_runs_and_attempts() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        let old = add_run(&db, now - 100 * DAY_MS, 1);
+        let middle = add_run(&db, now - 50 * DAY_MS, 2);
+        let recent = add_run(&db, now - 10 * DAY_MS, 3);
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 30,
+                    max_runs: 0,
+                },
+                1,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 2);
+        assert_eq!(report.attempts_deleted, 2);
+        assert!(db.get_push_run(old).unwrap().is_none());
+        assert!(db.get_push_run(middle).unwrap().is_none());
+        assert!(db.get_push_run(recent).unwrap().is_some());
+        assert_eq!(db.count_push_attempts().unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_push_history_by_count_keeps_newest_runs() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        let ids: Vec<i64> = (0..5)
+            .map(|index| add_run(&db, now + index * 1_000, 1))
+            .collect();
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 0,
+                    max_runs: 2,
+                },
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 3);
+        assert_eq!(report.attempts_deleted, 3);
+        assert!(db.get_push_run(ids[0]).unwrap().is_none());
+        assert!(db.get_push_run(ids[1]).unwrap().is_none());
+        assert!(db.get_push_run(ids[2]).unwrap().is_none());
+        assert!(db.get_push_run(ids[3]).unwrap().is_some());
+        assert!(db.get_push_run(ids[4]).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_push_history_keeps_running_rows() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        let running = db
+            .create_push_run(Trigger::Manual, None, now - 100 * DAY_MS)
+            .unwrap();
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 30,
+                    max_runs: 1,
+                },
+                10,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 0);
+        assert!(db.get_push_run(running).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_push_history_with_zero_limits_is_a_noop() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        add_run(&db, 0, 1);
+
+        let report = db
+            .prune_push_history(
+                now,
+                PushHistoryRetention {
+                    days: 0,
+                    max_runs: 0,
+                },
+                10,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 0);
+        assert_eq!(report.attempts_deleted, 0);
+        assert_eq!(db.count_push_runs().unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_push_history_is_idempotent() {
+        let db = db();
+        let now = 1_000 * DAY_MS;
+        add_run(&db, now - 100 * DAY_MS, 1);
+        let policy = PushHistoryRetention {
+            days: 30,
+            max_runs: 0,
+        };
+
+        let first = db.prune_push_history(now, policy, 10).unwrap();
+        let second = db.prune_push_history(now, policy, 10).unwrap();
+
+        assert_eq!(first.runs_deleted, 1);
+        assert_eq!(second.runs_deleted, 0);
+        assert_eq!(db.count_push_runs().unwrap(), 0);
+    }
+
+    #[test]
+    fn maybe_vacuum_is_false_when_no_space_is_free() {
+        let db = db();
+        add_run(&db, 1_000, 1);
+        assert!(!db.maybe_vacuum(PUSH_HISTORY_VACUUM_THRESHOLD_PCT).unwrap());
+    }
+
+    #[test]
+    fn maybe_vacuum_reclaims_space_after_large_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.db");
+        let db = Db::open(&path).unwrap();
+        for index in 0..500 {
+            add_run(&db, index, 1);
+        }
+
+        let report = db
+            .prune_push_history(
+                1_000,
+                PushHistoryRetention {
+                    days: 0,
+                    max_runs: 1,
+                },
+                100,
+            )
+            .unwrap();
+
+        assert_eq!(report.runs_deleted, 499);
+        assert!(db.maybe_vacuum(PUSH_HISTORY_VACUUM_THRESHOLD_PCT).unwrap());
     }
 
     #[test]

@@ -2044,7 +2044,111 @@ function renderSettings(stats, settings = state.settings) {
   ingestInput.type = state.ingestRevealed ? 'text' : 'pass' + 'word';
   updateIngestRevealButton();
   updateIngestSnippet();
+  renderRetentionSettings(settings, stats);
   renderStats();
+}
+
+function renderRetentionSettings(settings, stats) {
+  const retention = settings.push_history_retention || { days: 90, max_runs: 2000 };
+  $('#retention-days').value = String(retention.days);
+  $('#retention-max-runs').value = String(retention.max_runs);
+  clearRetentionError();
+  renderRetentionState(stats);
+}
+
+function renderRetentionState(stats) {
+  const label = $('#retention-state');
+  if (!label) return;
+  const runs = stats && Number.isFinite(stats.push_runs_total) ? stats.push_runs_total : 0;
+  const bytes =
+    stats && Number.isFinite(stats.database_size_bytes) ? stats.database_size_bytes : 0;
+  label.textContent = `共 ${formatNumber(runs)} 次推送 · ${formatBytes(bytes)}`;
+}
+
+function clearRetentionError() {
+  const error = $('#retention-error');
+  if (!error) return;
+  error.textContent = '';
+  error.hidden = true;
+}
+
+function showRetentionError(message) {
+  const error = $('#retention-error');
+  if (!error) return;
+  error.textContent = message;
+  error.hidden = false;
+}
+
+async function saveRetentionSettings() {
+  const daysInput = $('#retention-days');
+  const maxRunsInput = $('#retention-max-runs');
+  const days = Number(daysInput.value);
+  const maxRuns = Number(maxRunsInput.value);
+  clearRetentionError();
+
+  if (!Number.isInteger(days) || days < 0 || days > 3650) {
+    showRetentionError('保留天数必须是 0 到 3650 的整数。');
+    daysInput.focus();
+    return;
+  }
+  if (!Number.isInteger(maxRuns) || maxRuns < 0 || maxRuns > 100000) {
+    showRetentionError('最多保留条数必须是 0 到 100000 的整数。');
+    maxRunsInput.focus();
+    return;
+  }
+
+  try {
+    state.settings = await adminApi('/settings', {
+      method: 'PUT',
+      body: { push_history_retention: { days, max_runs: maxRuns } },
+    });
+    toast('推送历史保留策略已保存。');
+    await loadSettings(state.viewSeq);
+    loadStatsQuietly();
+  } catch (err) {
+    toast(err.message, 'error');
+    showRetentionError(err.message);
+  }
+}
+
+async function pruneRuns() {
+  const confirmed = await confirmAction({
+    title: '立即清理推送历史？',
+    message: '按当前保留策略删除旧推送记录。此操作不可撤销。',
+    confirmLabel: '开始清理',
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  const button = $('#retention-prune');
+  setBusy(button, true);
+  try {
+    const report = await adminApi('/runs/prune', { method: 'POST' });
+    const compressed = report.vacuumed ? '，数据库已压缩' : '';
+    toast(
+      `已删除 ${formatNumber(report.runs_deleted)} 次推送（${formatNumber(report.attempts_deleted)} 条渠道记录）${compressed}。`,
+    );
+    state.runs.offset = 0;
+    await loadSettings(state.viewSeq);
+    loadStatsQuietly();
+    if (state.view === 'runs') await loadRuns(state.viewSeq);
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
 function updateIngestRevealButton() {
@@ -3663,6 +3767,8 @@ function bindStaticEvents() {
   $('#newapi-save').addEventListener('click', saveNewapiSettings);
   $('#newapi-test').addEventListener('click', () => testNewapiConnection());
   $('#newapi-token-toggle').addEventListener('click', toggleNewapiToken);
+  $('#retention-save').addEventListener('click', saveRetentionSettings);
+  $('#retention-prune').addEventListener('click', pruneRuns);
   ['#newapi-host', '#newapi-token'].forEach((selector) => {
     $(selector).addEventListener('input', () => {
       clearNewapiTokenError();

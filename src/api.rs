@@ -21,7 +21,10 @@ use crate::newapi::{ChannelInfo, NewApiClient, NewApiError};
 use crate::push::{self, PushPreview, PushSummary};
 use crate::schedule::ScheduleSpec;
 use crate::state::AppState;
-use crate::store::{ApprovalConflict, Db, KeyFilter, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN};
+use crate::store::{
+    ApprovalConflict, Db, KeyFilter, MAX_PUSH_HISTORY_DAYS, MAX_PUSH_HISTORY_RUNS,
+    PushHistoryRetention, SETTING_NEWAPI_HOST, SETTING_NEWAPI_TOKEN,
+};
 use crate::validation::{
     ModelInput, validate_ingest, validate_key_update, validate_rule, validate_rule_batch,
 };
@@ -49,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/schedules", get(get_schedules).put(put_schedules))
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
+        .route("/runs/prune", post(prune_runs))
         .route("/push/preview", get(push_preview))
         .route("/push", post(trigger_push))
         .route("/channels/authorizations", get(list_authorizations))
@@ -558,6 +562,7 @@ struct SettingsView {
     newapi_token_set: bool,
     newapi_configured: bool,
     ingest_token: String,
+    push_history_retention: PushHistoryRetention,
 }
 
 fn settings_view(state: &AppState) -> Result<SettingsView, ApiError> {
@@ -574,12 +579,17 @@ fn settings_view(state: &AppState) -> Result<SettingsView, ApiError> {
     let ingest_token = credentials::ingest_token(&state.db)
         .map_err(ApiError::internal)?
         .unwrap_or_default();
+    let push_history_retention = state
+        .db
+        .push_history_retention()
+        .map_err(ApiError::internal)?;
     let token = token.trim().to_string();
     Ok(SettingsView {
         newapi_configured: !host.trim().is_empty() && !token.is_empty(),
         newapi_host: host,
         newapi_token_set: !token.is_empty(),
         ingest_token,
+        push_history_retention,
     })
 }
 
@@ -595,6 +605,35 @@ struct SettingsRequest {
     newapi_token: Option<String>,
     #[serde(default)]
     clear_newapi_token: bool,
+    #[serde(default)]
+    push_history_retention: Option<PushHistoryRetentionInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushHistoryRetentionInput {
+    days: i64,
+    max_runs: i64,
+}
+
+fn validate_push_history_retention(
+    input: PushHistoryRetentionInput,
+) -> Result<PushHistoryRetention, ApiError> {
+    if input.days < 0 || input.days > i64::from(MAX_PUSH_HISTORY_DAYS) {
+        return Err(ApiError::bad_request(format!(
+            "Retention days must be between 0 and {MAX_PUSH_HISTORY_DAYS}."
+        ))
+        .with_field("push_history_retention"));
+    }
+    if input.max_runs < 0 || input.max_runs > i64::from(MAX_PUSH_HISTORY_RUNS) {
+        return Err(ApiError::bad_request(format!(
+            "Retention run count must be between 0 and {MAX_PUSH_HISTORY_RUNS}."
+        ))
+        .with_field("push_history_retention"));
+    }
+    Ok(PushHistoryRetention {
+        days: input.days as u32,
+        max_runs: input.max_runs as u32,
+    })
 }
 
 async fn put_settings(
@@ -602,6 +641,10 @@ async fn put_settings(
     body: Result<Json<SettingsRequest>, JsonRejection>,
 ) -> ApiResult<SettingsView> {
     let request = json_body(body)?;
+    let retention = request
+        .push_history_retention
+        .map(validate_push_history_retention)
+        .transpose()?;
     if request.clear_newapi_token
         && request
             .newapi_token
@@ -652,6 +695,13 @@ async fn put_settings(
             approvals_cleared = cleared,
             "NewAPI host updated"
         );
+    }
+
+    if let Some(retention) = retention {
+        state
+            .db
+            .set_push_history_retention(retention)
+            .map_err(ApiError::internal)?;
     }
 
     settings_view(&state).map(ok)
@@ -1014,6 +1064,21 @@ async fn get_run(
     Ok(ok(json!({"run": run, "attempts": attempts})))
 }
 
+async fn prune_runs(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    match crate::maintenance::prune_now(&state).await {
+        Ok(Some(report)) => Ok(ok(json!({
+            "runs_deleted": report.runs_deleted,
+            "attempts_deleted": report.attempts_deleted,
+            "vacuumed": report.vacuumed,
+        }))),
+        Ok(None) => Err(ApiError::conflict(
+            "push_running",
+            "A push is running. Try again after it finishes.",
+        )),
+        Err(error) => Err(ApiError::internal(error)),
+    }
+}
+
 async fn push_preview(State(state): State<AppState>) -> ApiResult<PushPreview> {
     let preview = push::preview(&state.db).map_err(ApiError::internal)?;
     Ok(ok(preview))
@@ -1191,6 +1256,8 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         .map_err(ApiError::internal)?;
     let rules_total = state.db.count_rules().map_err(ApiError::internal)?;
     let rules_enabled = state.db.count_enabled_rules().map_err(ApiError::internal)?;
+    let push_runs_total = state.db.count_push_runs().map_err(ApiError::internal)?;
+    let push_attempts_total = state.db.count_push_attempts().map_err(ApiError::internal)?;
     let last_run = state.db.last_push_run().map_err(ApiError::internal)?;
     let schedules = state
         .db
@@ -1214,6 +1281,9 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         "sources": sources,
         "rules_total": rules_total,
         "rules_enabled": rules_enabled,
+        "push_runs_total": push_runs_total,
+        "push_attempts_total": push_attempts_total,
+        "database_size_bytes": database_size_bytes(&state.config.database_path),
         "last_run": last_run,
         "next_runs": inspect_schedules(&schedules),
         "schedules": schedules,
@@ -1229,6 +1299,18 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         "unapproved_channel_ids": preview.unapproved_channel_ids,
         "authorization_summary": authorization.summary,
     })))
+}
+
+fn database_size_bytes(path: &std::path::Path) -> u64 {
+    let main = std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let mut wal_path = path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let wal = std::fs::metadata(std::path::Path::new(&wal_path))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    main.saturating_add(wal)
 }
 
 /* ---------- Middleware ---------- */
@@ -2980,5 +3062,123 @@ mod tests {
         let (status, body) = call(&app, Method::GET, "/healthz", None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn settings_include_default_push_history_retention() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) =
+            call(&app, Method::GET, "/api/admin/settings", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["push_history_retention"]["days"], 90);
+        assert_eq!(body["data"]["push_history_retention"]["max_runs"], 2000);
+    }
+
+    #[tokio::test]
+    async fn settings_save_push_history_retention_and_reject_invalid_values() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "push_history_retention": {"days": 7, "max_runs": 50}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["push_history_retention"]["days"], 7);
+        assert_eq!(body["data"]["push_history_retention"]["max_runs"], 50);
+        assert_eq!(
+            db.push_history_retention().unwrap(),
+            PushHistoryRetention {
+                days: 7,
+                max_runs: 50
+            }
+        );
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/settings",
+            Some(ADMIN),
+            Some(json!({
+                "push_history_retention": {"days": 4000, "max_runs": 50}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "push_history_retention");
+    }
+
+    #[tokio::test]
+    async fn stats_include_push_history_counts_and_database_size() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let (status, body) = call(&app, Method::GET, "/api/admin/stats", Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["push_runs_total"], 0);
+        assert_eq!(body["data"]["push_attempts_total"], 0);
+        assert!(body["data"]["database_size_bytes"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn prune_runs_requires_admin_and_removes_old_history() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let old = crate::now_ms() - 100 * 86_400_000;
+        let run_id = db
+            .create_push_run(crate::model::Trigger::Manual, None, old)
+            .unwrap();
+        db.finish_push_run(
+            run_id,
+            crate::model::RunStatus::Success,
+            1,
+            1,
+            0,
+            1,
+            None,
+            old,
+        )
+        .unwrap();
+        db.insert_push_attempt(crate::store::NewPushAttempt {
+            run_id,
+            channel_id: 2,
+            key_count: 1,
+            attempts: 1,
+            http_status: Some(200),
+            success: true,
+            response: None,
+            error: None,
+            duration_ms: 1,
+            created_at_ms: old,
+        })
+        .unwrap();
+
+        let app = router(state);
+
+        let (status, _) = call(&app, Method::POST, "/api/admin/runs/prune", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/runs/prune",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["runs_deleted"], 1);
+        assert_eq!(body["data"]["attempts_deleted"], 1);
+        assert_eq!(db.count_push_runs().unwrap(), 0);
+        assert_eq!(db.count_push_attempts().unwrap(), 0);
     }
 }

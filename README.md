@@ -19,6 +19,7 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 - 渠道授权页：按 NewAPI Host + 渠道授权。支持撤销、重新授权和无匹配 Key 提前授权。
 - NewAPI 连接测试：可手动检查当前 Host 与令牌。测试不影响保存。令牌留空保持不变，输入新令牌则替换。
 - 定时推送：支持多个 `HH:MM:SS` 或 cron。
+- 推送历史保留：默认保留 90 天和 2000 条，双上限取先到者。设置页可修改，支持立即清理。删除后按需压缩数据库。
 - 管理台：概览、Key、规则、渠道授权、调度、推送记录、设置。
 - 列表页刷新按钮：保留搜索、筛选和页码。刷新失败时保留旧数据。
 - 静态页头、深色/浅色主题、响应式布局、键盘可达。
@@ -637,12 +638,13 @@ POST /api/v1/keys
 - [ADR 0009：运行时设置与凭据引导](docs/adr/0009-runtime-settings-and-credentials.md)
 - [ADR 0010：多模型上报与通配符规则](docs/adr/0010-multi-model-and-wildcards.md)
 - [ADR 0011：规则写入方式与渠道授权](docs/adr/0011-rule-key-mode-and-channel-authorization.md)
+- [ADR 0012：推送历史保留与数据库清理](docs/adr/0012-push-history-retention.md)
 
 ## 已知限制
 
 - 单实例。不要多个进程共享同一 SQLite 文件。
 - 不支持多用户、角色或 per-source Token。
-- 无自动数据保留策略。推送记录和 Key 历史会持续增长。
+- 推送历史有自动保留策略。默认保留 90 天和 2000 条，可在设置页修改。Key 历史仍无自动清理。
 - 追加不删除旧 Key、已作废 Key 或人工添加的 Key。需要清理时，请改用覆盖，或在 NewAPI 中手动处理。
 - 有覆盖命中时，整渠道按覆盖写入。追加规则不能保护旧 Key 或未由本服务管理的 Key。
 - 单 Key 渠道不支持追加。模式未知的渠道不支持追加。单 Key 渠道不能写入多个 Key。
