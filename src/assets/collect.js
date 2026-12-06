@@ -237,10 +237,7 @@ function section(title) {
 }
 
 function button(label, variant, onClick) {
-  const node = collectEl('button', `btn ${variant || 'btn-secondary'}`, label);
-  node.type = 'button';
-  if (onClick) node.addEventListener('click', onClick);
-  return node;
+  return collectButton(label, variant || 'btn-secondary', null, onClick);
 }
 
 function stopBatchTimer() {
@@ -761,15 +758,17 @@ function collectSourceEditRow(root, client, source, index) {
   const form = collectEl('div', 'collect-source-form');
 
   const idBase = `collect-source-${index}`;
-  const enabledField = collectEl('div', 'field field-check');
-  const enabledLabel = document.createElement('label');
+  const enabledField = collectEl('label', 'check-row field-check');
   const enabledInput = document.createElement('input');
   enabledInput.type = 'checkbox';
   enabledInput.id = `${idBase}-enabled`;
   enabledInput.checked = Boolean(source.enabled);
-  enabledLabel.htmlFor = enabledInput.id;
-  enabledLabel.append(enabledInput, document.createTextNode('启用'));
-  enabledField.append(enabledLabel);
+  const enabledCopy = collectEl('span');
+  enabledCopy.append(
+    collectEl('strong', '', '启用来源'),
+    collectEl('small', '', '启用后，本来源会进入采集批次。'),
+  );
+  enabledField.append(enabledInput, enabledCopy);
 
   const ingestField = collectEl('div', 'field');
   const ingestLabel = collectEl('label', '', '入库来源');
@@ -916,24 +915,20 @@ async function mountBatches(root) {
   const clientOptions = collectEl('div', 'collect-client-options');
   const checkboxes = [];
   clients.forEach((client) => {
-    const option = collectEl('label', 'field-check');
+    const option = collectEl('label', 'check-row');
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.value = String(client.id);
     input.disabled = client.status !== 'active';
-    const suffix =
-      client.status === 'disabled'
-        ? '（已停用）'
-        : client.status === 'revoked'
-          ? '（已吊销）'
-          : '';
     input.addEventListener('change', updateSubmit);
     checkboxes.push(input);
     if (input.disabled) option.classList.add('is-disabled');
-    option.append(
-      input,
-      document.createTextNode(`${client.name} (${client.slug})${suffix}`),
+    const copy = collectEl('span');
+    copy.append(
+      collectEl('strong', '', client.name),
+      collectEl('small', '', `${client.slug} · ${collectStatusLabel(client.status)}`),
     );
+    option.append(input, copy);
     clientOptions.append(option);
   });
   if (!clients.length) clientOptions.append(collectEl('p', 'muted', '还没有采集客户端。'));

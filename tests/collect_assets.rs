@@ -152,6 +152,15 @@ fn collect_js_uses_chinese_labels() {
     assert!(assets::COLLECT_JS.contains("collectErrorText"));
 }
 
+#[test]
+fn collect_css_fixes_spacing_and_checkboxes() {
+    assert!(assets::STYLE_CSS.contains(".collect-view"));
+    assert!(assets::STYLE_CSS.contains("input[type=\"checkbox\"]"));
+    assert!(assets::STYLE_CSS.contains(".collect-batch-params"));
+    assert!(assets::STYLE_CSS.contains(".collect-push-preview"));
+    assert!(assets::INDEX_HTML.contains("class=\"collect-view\""));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()

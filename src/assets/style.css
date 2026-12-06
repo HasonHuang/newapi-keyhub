@@ -796,6 +796,15 @@ textarea {
   line-height: 1.5;
 }
 
+input[type="checkbox"],
+input[type="radio"] {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin: 3px 0 0;
+  accent-color: var(--primary);
+}
+
 input::placeholder,
 textarea::placeholder {
   color: var(--text-subtle);
@@ -3500,7 +3509,17 @@ textarea:disabled {
   }
 }
 
-/* ---------- Collect clients ---------- */
+/* ---------- Collect views ---------- */
+
+.collect-view {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+
+.collect-view > .toolbar {
+  margin-bottom: 0;
+}
 
 .collect-form {
   display: grid;
@@ -3520,6 +3539,27 @@ textarea:disabled {
   gap: 14px;
 }
 
+.collect-batch-params {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.collect-batch-params .field {
+  min-width: 0;
+}
+
+.collect-batch-params-hint {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .collect-clients-fieldset {
   margin: 0;
   padding: 0;
@@ -3536,18 +3576,30 @@ textarea:disabled {
 .collect-client-options {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 16px;
+  gap: 10px;
+  max-height: 280px;
+  overflow: auto;
 }
 
-.collect-client-options .field-check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.collect-client-options .check-row.is-disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.collect-client-options .check-row span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.collect-client-options .check-row strong {
   font-size: 13px;
+  font-weight: 600;
 }
 
-.collect-client-options .field-check.is-disabled {
-  color: var(--text-subtle);
+.collect-client-options .check-row small {
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .collect-batch-summary {
@@ -3555,7 +3607,7 @@ textarea:disabled {
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
 }
 
@@ -3564,12 +3616,30 @@ textarea:disabled {
   font-size: 12.5px;
 }
 
-.collect-push-confirm {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+.collect-push-preview {
+  display: grid;
   gap: 10px;
   flex-basis: 100%;
+  padding: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.collect-push-preview p {
+  margin: 0;
+}
+
+.collect-push-preview ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.collect-push-preview .check-row {
+  background: var(--surface);
 }
 
 .collect-job-items-row td {
@@ -3582,36 +3652,56 @@ textarea:disabled {
 }
 
 .collect-source-edit-row td {
-  padding: 8px 12px;
+  padding: 14px 16px;
   background: var(--surface-2);
 }
 
 .collect-source-form {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) minmax(220px, 1.6fr) auto;
   align-items: end;
-  gap: 10px;
+  gap: 10px 12px;
 }
 
 .collect-source-form .field {
-  flex: 1 1 170px;
+  min-width: 0;
 }
 
 .collect-source-form .field-check {
-  flex: 0 0 auto;
+  grid-column: 1 / -1;
 }
 
-.collect-source-form .field-check label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 600;
+.collect-source-form > .btn {
+  justify-self: end;
+  align-self: end;
 }
 
 .collect-source-form .field-error {
-  flex-basis: 100%;
+  grid-column: 1 / -1;
   margin: 0;
+}
+
+.collect-schedule-form {
+  display: grid;
+  gap: 14px;
+  padding: 0 20px 20px;
+}
+
+.collect-schedule-form .form-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.collect-schedule-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.collect-schedule-status {
+  color: var(--text-muted);
+  font-size: 12.5px;
 }
 
 @keyframes toast-progress {
@@ -3759,13 +3849,24 @@ textarea:disabled {
     grid-template-columns: 1fr;
   }
 
-  .collect-form .form-row {
+  .collect-form .form-row,
+  .collect-schedule-form .form-row,
+  .collect-batch-params {
     grid-template-columns: 1fr;
   }
 
   .collect-grid,
   .collect-client-options {
     grid-template-columns: 1fr;
+  }
+
+  .collect-source-form {
+    grid-template-columns: 1fr;
+  }
+
+  .collect-source-form > .btn {
+    width: 100%;
+    justify-self: stretch;
   }
 
   .definition-list > div {
