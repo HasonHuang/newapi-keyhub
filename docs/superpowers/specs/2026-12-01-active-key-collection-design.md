@@ -1230,3 +1230,16 @@ key_fingerprint
 - npx 包的发布方式和版本策略。
 - 反向代理的部署文档。
 - systemd / launchd / cron 的安装脚本细节。
+
+## 21. 2026-12-06 更新
+
+本节覆盖前面的“定时采集放到二期”和“管理台没有采集开关”。
+
+- 管理台全部可见文字改为中文。`slug` 显示为“客户端标识”，`job_uid` 显示为“任务编号”，`models` 显示为“模型”，`kind` 显示为“类型”。
+- 设置页增加“主动采集”面板。可以开关功能，并设置默认的单来源超时、任务总预算和任务截止。
+- 批次增加三个参数。参数保存到 `collect_batches`，任务保存 `budget_ms`。新建批次和重试批次使用保存后的值。
+- 新增 `collect_batch_schedules` 表。模板保存客户端、来源筛选、三个参数、Cron 表达式和启用状态。
+- 定时循环在 `src/collect/scheduler.rs` 中运行。到点创建 `trigger=schedule` 的批次。上一次批次在 `queued` 或 `running` 时跳过，并记录 `previous_batch_running`。启动和重启后从当前时间计算下一次，不补跑。
+- 新增客户端可以预置来源。预置来源初始 `enabled=0`、`available=0`。首次 poll 后 `available=1`。
+- 客户端详情返回令牌哈希前 8 位，作为令牌指纹。列表不返回指纹。
+- 项目未上线。表结构直接扩展 `SCHEMA_V4`。不增加 V5，不保留旧数据回退路径。
