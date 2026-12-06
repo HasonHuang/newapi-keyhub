@@ -447,6 +447,42 @@
             </div>
           </section>
 
+          <section class="panel panel-wide" aria-labelledby="settings-collect-title">
+            <header class="panel-head">
+              <div class="panel-heading">
+                <span class="panel-icon" aria-hidden="true"><svg class="icon"><use href="#i-shield"></use></svg></span>
+                <div><h2 id="settings-collect-title">主动采集</h2><p>关闭后，采集客户端接口返回 404。</p></div>
+              </div>
+              <button type="button" class="switch" role="switch" aria-checked="false" id="collect-settings-enabled" aria-label="启用主动采集">
+                <span class="switch-thumb" aria-hidden="true"></span>
+              </button>
+            </header>
+            <div class="settings-form">
+              <div class="form-row collect-settings-row">
+                <div class="field">
+                  <label for="collect-settings-source-timeout">单来源超时（秒）</label>
+                  <input id="collect-settings-source-timeout" type="number" min="1" max="30" step="1" inputmode="numeric" value="5">
+                  <p class="field-hint">范围 1 到 30 秒。批次可单独覆盖。</p>
+                </div>
+                <div class="field">
+                  <label for="collect-settings-budget">任务总预算（秒）</label>
+                  <input id="collect-settings-budget" type="number" min="1" max="300" step="1" inputmode="numeric" value="60">
+                  <p class="field-hint">范围 1 到 300 秒。批次可单独覆盖。</p>
+                </div>
+                <div class="field">
+                  <label for="collect-settings-deadline">任务截止（秒）</label>
+                  <input id="collect-settings-deadline" type="number" min="60" max="4200" step="1" inputmode="numeric" value="180">
+                  <p class="field-hint">范围 60 到 4200 秒。批次可单独覆盖。</p>
+                </div>
+              </div>
+              <p class="field-error" id="collect-settings-error" role="alert" hidden></p>
+              <div class="form-actions">
+                <button type="button" class="btn btn-primary" id="collect-settings-save"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>保存采集设置</span></button>
+                <p class="field-hint">这些值是新建批次和定时采集的默认值。</p>
+              </div>
+            </div>
+          </section>
+
           <section class="panel panel-wide" aria-labelledby="settings-retention-title">
             <header class="panel-head">
               <div class="panel-heading">

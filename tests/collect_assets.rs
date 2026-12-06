@@ -179,6 +179,14 @@ fn collect_js_has_schedule_panel() {
     assert!(assets::COLLECT_JS.contains("collectClientPicker"));
 }
 
+#[test]
+fn settings_page_has_collect_panel() {
+    assert!(assets::INDEX_HTML.contains("settings-collect-title"));
+    assert!(assets::INDEX_HTML.contains("collect-settings-enabled"));
+    assert!(assets::APP_JS.contains("renderCollectSettings"));
+    assert!(assets::APP_JS.contains("adminApi('/collect/settings')"));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()

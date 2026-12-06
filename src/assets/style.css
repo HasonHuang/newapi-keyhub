@@ -2485,6 +2485,10 @@ textarea:disabled {
   gap: 12px;
 }
 
+.settings-form .collect-settings-row {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .settings-form .notice {
   margin-bottom: 0;
 }
@@ -3846,6 +3850,10 @@ textarea:disabled {
   }
 
   .settings-form .form-row {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-form .collect-settings-row {
     grid-template-columns: 1fr;
   }
 

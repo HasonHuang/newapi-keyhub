@@ -48,6 +48,7 @@ const VIEWS = {
 
 const state = {
   settings: null,
+  collectSettings: null,
   ingestRevealed: false,
   token: localStorage.getItem(TOKEN_KEY) || '',
   ingestCommand: '',
@@ -2007,10 +2008,15 @@ async function openRunDetail(runId) {
 /* ---------- Settings ---------- */
 
 async function loadSettings(seq = state.viewSeq) {
-  const [stats, settings] = await Promise.all([adminApi('/stats'), adminApi('/settings')]);
+  const [stats, settings, collectSettings] = await Promise.all([
+    adminApi('/stats'),
+    adminApi('/settings'),
+    adminApi('/collect/settings'),
+  ]);
   if (seq !== state.viewSeq || state.view !== 'settings') return;
   state.stats = stats;
   state.settings = settings;
+  state.collectSettings = collectSettings;
   renderSettings(stats, settings);
 }
 
@@ -2089,7 +2095,85 @@ function renderSettings(stats, settings = state.settings) {
   updateIngestRevealButton();
   updateIngestSnippet();
   renderRetentionSettings(settings, stats);
+  renderCollectSettings(state.collectSettings);
   renderStats();
+}
+
+function renderCollectSettings(settings) {
+  if (!settings) return;
+  const enabled = $('#collect-settings-enabled');
+  if (!enabled) return;
+  const isEnabled = Boolean(settings.enabled);
+  enabled.classList.toggle('is-on', isEnabled);
+  enabled.setAttribute('aria-checked', String(isEnabled));
+  enabled.setAttribute('aria-label', isEnabled ? '停用主动采集' : '启用主动采集');
+  $('#collect-settings-source-timeout').value = String(
+    Math.round((Number(settings.source_timeout_ms) || 5000) / 1000),
+  );
+  $('#collect-settings-budget').value = String(
+    Math.round((Number(settings.budget_ms) || 60000) / 1000),
+  );
+  $('#collect-settings-deadline').value = String(
+    Number(settings.job_deadline_secs) || 180,
+  );
+  const error = $('#collect-settings-error');
+  if (error) {
+    error.textContent = '';
+    error.hidden = true;
+  }
+}
+
+function toggleCollectSettings() {
+  const button = $('#collect-settings-enabled');
+  if (!button) return;
+  const next = button.getAttribute('aria-checked') !== 'true';
+  button.classList.toggle('is-on', next);
+  button.setAttribute('aria-checked', String(next));
+  button.setAttribute('aria-label', next ? '停用主动采集' : '启用主动采集');
+}
+
+async function saveCollectSettings() {
+  const button = $('#collect-settings-save');
+  const error = $('#collect-settings-error');
+  const sourceSeconds = Number.parseInt($('#collect-settings-source-timeout').value, 10);
+  const budgetSeconds = Number.parseInt($('#collect-settings-budget').value, 10);
+  const deadlineSeconds = Number.parseInt($('#collect-settings-deadline').value, 10);
+  const message =
+    !Number.isInteger(sourceSeconds) || sourceSeconds < 1 || sourceSeconds > 30
+      ? '单来源超时必须在 1 到 30 秒之间。'
+      : !Number.isInteger(budgetSeconds) || budgetSeconds < 1 || budgetSeconds > 300
+        ? '任务总预算必须在 1 到 300 秒之间。'
+        : !Number.isInteger(deadlineSeconds) || deadlineSeconds < 60 || deadlineSeconds > 4200
+          ? '任务截止必须在 60 到 4200 秒之间。'
+          : '';
+  if (message) {
+    error.textContent = message;
+    error.hidden = false;
+    return;
+  }
+  error.hidden = true;
+  setBusy(button, true);
+  try {
+    const saved = await adminApi('/collect/settings', {
+      method: 'PUT',
+      body: {
+        ...(state.collectSettings || {}),
+        enabled: $('#collect-settings-enabled').getAttribute('aria-checked') === 'true',
+        source_timeout_ms: sourceSeconds * 1000,
+        budget_ms: budgetSeconds * 1000,
+        job_deadline_secs: deadlineSeconds,
+      },
+    });
+    state.collectSettings = saved;
+    renderCollectSettings(saved);
+    toast('采集设置已保存。');
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) return;
+    error.textContent = err.message || '保存失败。';
+    error.hidden = false;
+  } finally {
+    setBusy(button, false);
+  }
 }
 
 function renderRetentionSettings(settings, stats) {
@@ -3813,6 +3897,8 @@ function bindStaticEvents() {
   $('#newapi-token-toggle').addEventListener('click', toggleNewapiToken);
   $('#retention-save').addEventListener('click', saveRetentionSettings);
   $('#retention-prune').addEventListener('click', pruneRuns);
+  $('#collect-settings-enabled').addEventListener('click', toggleCollectSettings);
+  $('#collect-settings-save').addEventListener('click', saveCollectSettings);
   ['#newapi-host', '#newapi-token'].forEach((selector) => {
     $(selector).addEventListener('input', () => {
       clearNewapiTokenError();
