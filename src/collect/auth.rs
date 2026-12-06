@@ -18,10 +18,29 @@ pub fn create_client(
     input: &NewCollectClient,
     now_ms: i64,
 ) -> Result<(CollectClient, String)> {
+    create_client_with_sources(db, input, &[], now_ms)
+}
+
+/// Create one client with optional pre-declared sources.
+///
+/// Pre-declared sources are disabled and unavailable until the client reports
+/// them for the first time.
+pub fn create_client_with_sources(
+    db: &Db,
+    input: &NewCollectClient,
+    source_keys: &[String],
+    now_ms: i64,
+) -> Result<(CollectClient, String)> {
     validate_client_slug(&input.slug)?;
     let token = generate_token();
     let token_hash = hash_token(&token);
-    let client = db.create_collect_client(&input.slug, &input.name, &token_hash, now_ms)?;
+    let client = db.create_collect_client_with_sources(
+        &input.slug,
+        &input.name,
+        &token_hash,
+        source_keys,
+        now_ms,
+    )?;
     Ok((client, token))
 }
 

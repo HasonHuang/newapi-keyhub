@@ -615,7 +615,7 @@ function collectCreateDialog(refresh) {
 
   openModal({
     title: '新增采集客户端',
-    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">客户端标识</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：mac-mini"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-new-client-name">名称</label><input id="collect-new-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Mac mini"></div></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
+    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">客户端标识</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：mac-mini"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-new-client-name">名称</label><input id="collect-new-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Mac mini"></div></div><div class="field"><label for="collect-client-sources">预置来源（可选，逗号分隔）</label><input id="collect-client-sources" name="source_keys" autocomplete="off" spellcheck="false" placeholder="例如 claude, codex"><p class="field-hint">创建后来源为停用且不可用。客户端首次上报后变为可用。</p></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
     actions: [
       { label: '取消', variant: 'ghost' },
       {
@@ -624,10 +624,18 @@ function collectCreateDialog(refresh) {
         onClick: async () => {
           const slugInput = $('#collect-client-slug');
           const nameInput = $('#collect-new-client-name');
+          const sourcesInput = $('#collect-client-sources');
           const errorNode = $('#collect-create-error');
+          const sourceKeys = sourcesInput
+            ? sourcesInput.value
+                .split(',')
+                .map((value) => value.trim())
+                .filter((value) => value.length > 0)
+            : [];
           const payload = {
             slug: slugInput ? slugInput.value.trim() : '',
             name: nameInput ? nameInput.value.trim() : '',
+            source_keys: sourceKeys,
           };
           let created;
           try {
@@ -712,6 +720,7 @@ function renderClientDetail(root, client, sources) {
   collectDefinition(infoList, '最近上报', collectTime(client.last_seen_ms));
   collectDefinition(infoList, '最近成功', collectTime(client.last_success_ms));
   collectDefinition(infoList, '错误码', client.last_error_code || '—');
+  collectDefinition(infoList, '令牌指纹', client.token_fingerprint || '—');
   infoPanel.append(infoHead, infoList);
 
   const editPanel = collectEl('section', 'panel');

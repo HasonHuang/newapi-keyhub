@@ -12,8 +12,8 @@ use serde_json::json;
 
 use crate::api::{ApiError, ApiResult, ok};
 use crate::collect::auth::{
-    NewCollectClient, create_client as create_client_record, revoke_client as revoke_client_record,
-    rotate_token as rotate_token_record,
+    NewCollectClient, create_client_with_sources as create_client_record,
+    revoke_client as revoke_client_record, rotate_token as rotate_token_record,
 };
 use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
 use crate::collect::model::{
@@ -79,6 +79,15 @@ impl From<CollectSettingsView> for CollectSettings {
 pub struct CreateClientRequest {
     pub slug: String,
     pub name: String,
+    #[serde(default)]
+    pub source_keys: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct CollectClientDetail {
+    #[serde(flatten)]
+    pub client: CollectClient,
+    pub token_fingerprint: String,
 }
 
 #[derive(Serialize)]
@@ -268,12 +277,31 @@ async fn create_collect_client(
     validate_client_slug(&request.slug)
         .map_err(|error| ApiError::bad_request(error.to_string()).with_field("slug"))?;
     let name = validate_client_name(&request.name)?;
+    let mut source_keys = Vec::new();
+    for key in &request.source_keys {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        validate_source_key(key)
+            .map_err(|error| ApiError::bad_request(error.to_string()).with_field("source_keys"))?;
+        if !source_keys.iter().any(|known| known == key) {
+            source_keys.push(key.to_string());
+        }
+    }
+    if source_keys.len() > 32 {
+        return Err(
+            ApiError::bad_request("At most 32 pre-declared sources are allowed.")
+                .with_field("source_keys"),
+        );
+    }
     let (client, token) = create_client_record(
         &state.db,
         &NewCollectClient {
             slug: request.slug,
             name,
         },
+        &source_keys,
         crate::now_ms(),
     )
     .map_err(store_error)?;
@@ -293,13 +321,21 @@ async fn create_collect_client(
 async fn get_collect_client(
     State(state): State<AppState>,
     Path(client_id): Path<i64>,
-) -> ApiResult<CollectClient> {
+) -> ApiResult<CollectClientDetail> {
     let client = state
         .db
         .collect_client(client_id)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("Client not found."))?;
-    Ok(ok(client))
+    let token_fingerprint = state
+        .db
+        .collect_client_token_fingerprint(client_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Client not found."))?;
+    Ok(ok(CollectClientDetail {
+        client,
+        token_fingerprint,
+    }))
 }
 
 async fn patch_collect_client(
@@ -1297,6 +1333,75 @@ mod tests {
         );
         assert!(body["data"]["client"].get("token_hash").is_none());
         assert!(authenticate(&db, token).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn create_client_predeclares_sources() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            CLIENTS,
+            Some(json!({
+                "slug": "cli_a",
+                "name": "A",
+                "source_keys": ["claude", "codex"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let client_id = body["data"]["client"]["id"].as_i64().unwrap();
+
+        let (status, body, _) = call(
+            &app,
+            Method::GET,
+            &format!("{CLIENTS}/{client_id}/sources"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sources = body["data"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().all(|source| source["enabled"] == false));
+        assert!(sources.iter().all(|source| source["available"] == false));
+        assert_eq!(sources[0]["ingest_source"], "cli_a/claude");
+        assert_eq!(sources[1]["ingest_source"], "cli_a/codex");
+
+        db.upsert_collect_sources(client_id, &["claude".into(), "codex".into()], 10)
+            .unwrap();
+        let sources = db.list_collect_sources(client_id).unwrap();
+        assert!(sources.iter().all(|source| source.available));
+        assert!(sources.iter().all(|source| !source.enabled));
+    }
+
+    #[tokio::test]
+    async fn client_detail_shows_token_fingerprint_only() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = crate::api::router(state);
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        let expected: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT substr(token_hash, 1, 8) FROM collect_clients WHERE id = ?1",
+                    [client_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+
+        let (status, body, raw) =
+            call(&app, Method::GET, &format!("{CLIENTS}/{client_id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["token_fingerprint"], expected);
+        assert_eq!(body["data"]["token_fingerprint"].as_str().unwrap().len(), 8);
+        assert!(!raw.contains("token_hash"), "{raw}");
+
+        let (_, _, raw) = call(&app, Method::GET, CLIENTS, None).await;
+        assert!(!raw.contains("token_fingerprint"), "{raw}");
     }
 
     #[tokio::test]

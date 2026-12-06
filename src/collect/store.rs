@@ -55,20 +55,47 @@ impl Db {
         token_hash: &str,
         now_ms: i64,
     ) -> Result<CollectClient> {
+        self.create_collect_client_with_sources(slug, name, token_hash, &[], now_ms)
+    }
+
+    /// Insert one collect client and its pre-declared sources in one
+    /// transaction. Pre-declared sources start disabled and unavailable.
+    pub fn create_collect_client_with_sources(
+        &self,
+        slug: &str,
+        name: &str,
+        token_hash: &str,
+        source_keys: &[String],
+        now_ms: i64,
+    ) -> Result<CollectClient> {
         self.with_conn(|conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
                 "INSERT INTO collect_clients
                     (slug, name, token_hash, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?4)",
                 params![slug, name, token_hash, now_ms],
             )?;
-            let id = conn.last_insert_rowid();
-            conn.query_row(
+            let id = tx.last_insert_rowid();
+            for source_key in source_keys {
+                validate_source_key(source_key)?;
+                let ingest_source = default_ingest_source(slug, source_key);
+                tx.execute(
+                    "INSERT INTO collect_sources
+                        (client_id, source_key, kind, ingest_source,
+                         models, reported_models, enabled, available,
+                         last_seen_ms, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 'unknown', ?3, NULL, NULL, 0, 0, NULL, ?4, ?4)",
+                    params![id, source_key, ingest_source, now_ms],
+                )?;
+            }
+            let client = tx.query_row(
                 "SELECT * FROM collect_clients WHERE id = ?1",
                 params![id],
                 map_collect_client,
-            )
-            .map_err(Into::into)
+            )?;
+            tx.commit()?;
+            Ok(client)
         })
     }
 
@@ -91,6 +118,19 @@ impl Db {
                     "SELECT * FROM collect_clients WHERE id = ?1",
                     params![id],
                     map_collect_client,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Return the first 8 characters of one client token hash.
+    pub fn collect_client_token_fingerprint(&self, id: i64) -> Result<Option<String>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT substr(token_hash, 1, 8) FROM collect_clients WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
                 )
                 .optional()?)
         })

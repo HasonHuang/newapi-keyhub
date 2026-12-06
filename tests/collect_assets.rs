@@ -187,6 +187,13 @@ fn settings_page_has_collect_panel() {
     assert!(assets::APP_JS.contains("adminApi('/collect/settings')"));
 }
 
+#[test]
+fn collect_js_has_predeclared_sources_and_fingerprint() {
+    assert!(assets::COLLECT_JS.contains("预置来源"));
+    assert!(assets::COLLECT_JS.contains("令牌指纹"));
+    assert!(assets::COLLECT_JS.contains("source_keys"));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()
