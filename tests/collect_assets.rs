@@ -134,6 +134,24 @@ fn index_has_collect_view_panels() {
     assert!(assets::INDEX_HTML.contains("id=\"collect-batches-root\""));
 }
 
+#[test]
+fn collect_js_uses_chinese_labels() {
+    for label in [
+        "客户端标识",
+        "客户端版本",
+        "来源标识",
+        "类型",
+        "入库来源",
+        "上报模型",
+        "任务编号",
+        "部分完成",
+    ] {
+        assert!(assets::COLLECT_JS.contains(label), "missing label {label}");
+    }
+    assert!(assets::COLLECT_JS.contains("COLLECT_TRIGGER_LABELS"));
+    assert!(assets::COLLECT_JS.contains("collectErrorText"));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()

@@ -9,6 +9,118 @@ let collectDetailMount = 0;
 let collectBatchMount = 0;
 let collectBatchTimer = null;
 
+const COLLECT_CLIENT_STATUS_LABELS = {
+  active: '启用',
+  disabled: '停用',
+  revoked: '已吊销',
+};
+
+const COLLECT_RUN_STATUS_LABELS = {
+  queued: '排队中',
+  running: '进行中',
+  delivered: '已送达',
+  success: '成功',
+  succeeded: '成功',
+  partial: '部分完成',
+  failed: '失败',
+  canceled: '已取消',
+  expired: '已过期',
+  skipped: '已跳过',
+};
+
+const COLLECT_ITEM_STATUS_LABELS = {
+  success: '成功',
+  failed: '失败',
+  skipped: '已跳过',
+};
+
+const COLLECT_TRIGGER_LABELS = {
+  manual: '手动',
+  retry: '重试',
+  schedule: '定时',
+};
+
+const COLLECT_KIND_LABELS = {
+  unknown: '未知',
+  script: '脚本',
+  env: '环境变量',
+};
+
+const COLLECT_SKIP_REASON_LABELS = {
+  not_found: '客户端不存在',
+  disabled: '客户端已停用',
+  revoked: '客户端已吊销',
+  busy: '已有进行中的任务',
+  no_sources: '没有可用来源',
+  previous_batch_running: '上次定时批次仍在运行',
+  create_failed: '创建批次失败',
+};
+
+const COLLECT_BATCH_NOTE_LABELS = {
+  no_eligible_clients: '无可执行客户端',
+};
+
+const COLLECT_KEY_MODE_LABELS = {
+  replace: '覆盖',
+  append: '追加',
+};
+
+function collectLabel(map, value, fallback = '—') {
+  if (value === null || value === undefined || value === '') return fallback;
+  return map[value] || String(value);
+}
+
+function collectRunStatusLabel(value) {
+  return collectLabel(COLLECT_RUN_STATUS_LABELS, value);
+}
+
+function collectItemStatusLabel(value) {
+  return collectLabel(COLLECT_ITEM_STATUS_LABELS, value);
+}
+
+function collectTriggerLabel(value) {
+  return collectLabel(COLLECT_TRIGGER_LABELS, value);
+}
+
+function collectKindLabel(value) {
+  return collectLabel(COLLECT_KIND_LABELS, value);
+}
+
+function collectSkipReason(value) {
+  return collectLabel(COLLECT_SKIP_REASON_LABELS, value);
+}
+
+function collectBatchNote(value) {
+  return collectLabel(COLLECT_BATCH_NOTE_LABELS, value);
+}
+
+function collectKeyModeLabel(value) {
+  return collectLabel(COLLECT_KEY_MODE_LABELS, value);
+}
+
+function collectErrorText(err, fallback = '操作失败。') {
+  if (!err) return fallback;
+  const fieldLabels = {
+    slug: '客户端标识',
+    name: '名称',
+    source_keys: '来源',
+    client_ids: '客户端',
+    expression: '周期表达式',
+    source_timeout_ms: '单来源超时',
+    budget_ms: '任务总预算',
+    job_deadline_secs: '任务截止',
+  };
+  if (err.field && fieldLabels[err.field]) {
+    return `${fieldLabels[err.field]}格式或取值不正确。`;
+  }
+  if (err.status === 429 || err.code === 'rate_limited') {
+    return '请求过于频繁，请稍后再试。';
+  }
+  if (err.code === 'duplicate_record') return '记录已存在。';
+  if (err.code === 'confirm_partial_required') return '本批次需要确认后才能推送。';
+  return err.message || fallback;
+}
+
 /* ---------- Helpers ---------- */
 
 function collectEl(tag, className, text) {
@@ -58,10 +170,7 @@ function collectPlaceholderRow(colspan, text, className = 'table-placeholder') {
 }
 
 function collectStatusLabel(status) {
-  if (status === 'active') return '启用';
-  if (status === 'disabled') return '停用';
-  if (status === 'revoked') return '已吊销';
-  return status === null || status === undefined ? '—' : String(status);
+  return collectLabel(COLLECT_CLIENT_STATUS_LABELS, status);
 }
 
 function collectStatusClass(status) {
@@ -116,8 +225,7 @@ function statusClass(status) {
 }
 
 function badge(status) {
-  const label = status === null || status === undefined ? '—' : String(status);
-  return collectEl('span', statusClass(status), label);
+  return collectEl('span', statusClass(status), collectRunStatusLabel(status));
 }
 
 function section(title) {
@@ -244,7 +352,7 @@ async function mountClients(root) {
   table.append(collectEl('caption', 'sr-only', '采集客户端'));
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['名称', 'slug', '状态', '版本', '最近上报', '操作'].forEach((label) => {
+  ['名称', '客户端标识', '状态', '客户端版本', '最近上报', '操作'].forEach((label) => {
     const th = collectEl('th', '', label);
     th.scope = 'col';
     headRow.append(th);
@@ -269,7 +377,7 @@ async function mountClients(root) {
     } catch (err) {
       if (mountSeq !== collectClientsMount) return;
       if (err instanceof ApiError && err.status === 401) return;
-      tbody.replaceChildren(collectPlaceholderRow(6, err.message || '加载失败。', 'form-error'));
+      tbody.replaceChildren(collectPlaceholderRow(6, collectErrorText(err, '加载失败。'), 'form-error'));
       countLabel.textContent = '加载失败。';
       return;
     } finally {
@@ -332,7 +440,7 @@ function renderClientRow(client, root, refresh) {
           await refresh();
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) return;
-          toast(err.message || '轮换失败。', 'error');
+          toast(collectErrorText(err, '轮换失败。'), 'error');
         }
       }),
       collectButton('吊销', 'btn-danger-ghost btn-sm', null, async () => {
@@ -349,7 +457,7 @@ function renderClientRow(client, root, refresh) {
           await refresh();
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) return;
-          toast(err.message || '吊销失败。', 'error');
+          toast(collectErrorText(err, '吊销失败。'), 'error');
         }
       }),
     );
@@ -371,7 +479,7 @@ function collectCreateDialog(refresh) {
 
   openModal({
     title: '新增采集客户端',
-    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">slug</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：mac-mini"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-new-client-name">名称</label><input id="collect-new-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Mac mini"></div></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
+    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">客户端标识</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：mac-mini"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-new-client-name">名称</label><input id="collect-new-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Mac mini"></div></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
     actions: [
       { label: '取消', variant: 'ghost' },
       {
@@ -391,7 +499,7 @@ function collectCreateDialog(refresh) {
           } catch (err) {
             if (err instanceof ApiError && err.status === 401) return false;
             if (errorNode) {
-              errorNode.textContent = err.message || '创建失败。';
+              errorNode.textContent = collectErrorText(err, '创建失败。');
               errorNode.hidden = false;
             }
             return false;
@@ -434,7 +542,7 @@ async function showClientDetail(root, clientId) {
   } catch (err) {
     if (mountSeq !== collectDetailMount) return;
     if (err instanceof ApiError && err.status === 401) return;
-    root.replaceChildren(collectEl('p', 'form-error', err.message || '加载失败。'));
+    root.replaceChildren(collectEl('p', 'form-error', collectErrorText(err, '加载失败。')));
     return;
   }
 
@@ -462,9 +570,9 @@ function renderClientDetail(root, client, sources) {
   const infoList = document.createElement('dl');
   infoList.className = 'mini-list';
   collectDefinition(infoList, '名称', client.name);
-  collectDefinition(infoList, 'slug', client.slug);
+  collectDefinition(infoList, '客户端标识', client.slug);
   collectDefinition(infoList, '状态', collectStatusLabel(client.status));
-  collectDefinition(infoList, 'Agent 版本', client.agent_version || '—');
+  collectDefinition(infoList, '客户端版本', client.agent_version || '—');
   collectDefinition(infoList, '最近上报', collectTime(client.last_seen_ms));
   collectDefinition(infoList, '最近成功', collectTime(client.last_success_ms));
   collectDefinition(infoList, '错误码', client.last_error_code || '—');
@@ -482,7 +590,7 @@ function renderClientDetail(root, client, sources) {
   const sourcesHeading = collectEl('div');
   sourcesHeading.append(
     collectEl('h2', '', '来源'),
-    collectEl('p', '', '启用来源时，models 不能为空。'),
+    collectEl('p', '', '启用来源时，模型不能为空。'),
   );
   sourcesHead.append(sourcesHeading);
   sourcesPanel.append(sourcesHead, collectSourcesTable(root, client, sources));
@@ -573,7 +681,7 @@ function collectClientEditForm(root, client) {
       await showClientDetail(root, client.id);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      errorNode.textContent = err.message || '保存失败。';
+      errorNode.textContent = collectErrorText(err, '保存失败。');
       errorNode.hidden = false;
     } finally {
       setBusy(submitButton, false);
@@ -591,13 +699,13 @@ function collectSourcesTable(root, client, sources) {
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
   [
-    'source_key',
-    'kind',
+    '来源标识',
+    '类型',
     '可用',
     '启用',
-    'ingest_source',
-    'models',
-    '上报 models',
+    '入库来源',
+    '模型',
+    '上报模型',
   ].forEach((label) => {
     const th = collectEl('th', '', label);
     th.scope = 'col';
@@ -626,7 +734,7 @@ function collectSourceRow(source) {
   const row = document.createElement('tr');
   row.append(
     collectTextCell(source.source_key, 'mono'),
-    collectTextCell(source.kind || '—'),
+    collectTextCell(collectKindLabel(source.kind)),
     (() => {
       const cell = document.createElement('td');
       cell.append(collectBoolBadge(source.available, '可用', '不可用'));
@@ -664,7 +772,7 @@ function collectSourceEditRow(root, client, source, index) {
   enabledField.append(enabledLabel);
 
   const ingestField = collectEl('div', 'field');
-  const ingestLabel = collectEl('label', '', 'ingest_source');
+  const ingestLabel = collectEl('label', '', '入库来源');
   const ingestInput = document.createElement('input');
   ingestInput.id = `${idBase}-ingest`;
   ingestLabel.htmlFor = ingestInput.id;
@@ -674,7 +782,7 @@ function collectSourceEditRow(root, client, source, index) {
   ingestField.append(ingestLabel, ingestInput);
 
   const modelsField = collectEl('div', 'field');
-  const modelsLabel = collectEl('label', '', 'models（逗号分隔）');
+  const modelsLabel = collectEl('label', '', '模型（逗号分隔）');
   const modelsInput = document.createElement('input');
   modelsInput.id = `${idBase}-models`;
   modelsLabel.htmlFor = modelsInput.id;
@@ -714,7 +822,7 @@ function collectSourceEditRow(root, client, source, index) {
       await showClientDetail(root, client.id);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      errorNode.textContent = err.message || '保存失败。';
+      errorNode.textContent = collectErrorText(err, '保存失败。');
       errorNode.hidden = false;
     } finally {
       setBusy(saveButton, false);
@@ -746,7 +854,7 @@ async function mountBatches(root) {
   } catch (err) {
     if (mountSeq !== collectBatchMount) return;
     if (err instanceof ApiError && err.status === 401) return;
-    root.replaceChildren(collectEl('p', 'form-error', err.message || '加载失败。'));
+    root.replaceChildren(collectEl('p', 'form-error', collectErrorText(err, '加载失败。')));
     return;
   }
   if (mountSeq !== collectBatchMount) return;
@@ -815,9 +923,9 @@ async function mountBatches(root) {
     input.disabled = client.status !== 'active';
     const suffix =
       client.status === 'disabled'
-        ? ' (已禁用)'
+        ? '（已停用）'
         : client.status === 'revoked'
-          ? ' (已吊销)'
+          ? '（已吊销）'
           : '';
     input.addEventListener('change', updateSubmit);
     checkboxes.push(input);
@@ -853,7 +961,7 @@ async function mountBatches(root) {
   [
     '批次',
     '标签',
-    '触发',
+    '触发方式',
     '状态',
     '客户端（成功/失败/跳过/总数）',
     '创建时间',
@@ -895,7 +1003,7 @@ async function mountBatches(root) {
       row.append(
         batchCell,
         collectTextCell(batch.label || '—'),
-        collectTextCell(batch.trigger || '—'),
+        collectTextCell(collectTriggerLabel(batch.trigger)),
         statusCell,
         collectTextCell(
           `${batch.clients_ok} / ${batch.clients_failed} / ${batch.clients_skipped} / ${batch.clients_total}`,
@@ -922,7 +1030,7 @@ async function mountBatches(root) {
     } catch (err) {
       if (mountSeq !== collectBatchMount) return;
       if (err instanceof ApiError && err.status === 401) return;
-      toast(err.message || '刷新失败。', 'error');
+      toast(collectErrorText(err, '刷新失败。'), 'error');
     } finally {
       if (mountSeq === collectBatchMount) setBusy(refreshButton, false);
     }
@@ -961,7 +1069,9 @@ async function mountBatches(root) {
         ),
       );
       skipped.forEach((item) => {
-        summaryNode.append(collectEl('p', 'muted', `${item.client_id}: ${item.reason}`));
+        summaryNode.append(
+          collectEl('p', 'muted', `${item.client_id}: ${collectSkipReason(item.reason)}`),
+        );
       });
       labelInput.value = '';
       sourceInput.value = '';
@@ -971,7 +1081,7 @@ async function mountBatches(root) {
       await refresh();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      errorNode.textContent = err.message || '创建失败。';
+      errorNode.textContent = collectErrorText(err, '创建失败。');
       errorNode.hidden = false;
     } finally {
       setBusy(submitButton, false);
@@ -998,7 +1108,7 @@ async function mountBatchDetail(root, id) {
     if (err instanceof ApiError && err.status === 404) {
       root.append(collectEl('p', 'table-placeholder', '批次不存在。'));
     } else {
-      root.append(collectEl('p', 'form-error', err.message || '加载失败。'));
+      root.append(collectEl('p', 'form-error', collectErrorText(err, '加载失败。')));
     }
     return;
   }
@@ -1026,7 +1136,7 @@ async function mountBatchDetail(root, id) {
     collectEl(
       'p',
       '',
-      `触发 ${batch.trigger || '—'}${batch.requested_by ? ` · 发起人 ${batch.requested_by}` : ''}`,
+      `触发方式 ${collectTriggerLabel(batch.trigger)}${batch.requested_by ? ` · 发起人 ${batch.requested_by}` : ''}`,
     ),
   );
   infoHead.append(infoHeading, badge(batch.status));
@@ -1038,7 +1148,7 @@ async function mountBatchDetail(root, id) {
   collectDefinition(infoList, '总数', String(batch.clients_total));
   collectDefinition(infoList, '创建时间', fmtTime(batch.created_at_ms));
   collectDefinition(infoList, '完成时间', fmtTime(batch.finished_at_ms));
-  if (batch.note) collectDefinition(infoList, '备注', batch.note);
+  if (batch.note) collectDefinition(infoList, '备注', collectBatchNote(batch.note));
   infoPanel.append(infoHead, infoList);
 
   const actionBar = collectEl('div', 'toolbar');
@@ -1056,7 +1166,7 @@ async function mountBatchDetail(root, id) {
   const jobsHeadRow = document.createElement('tr');
   [
     '客户端',
-    'job_uid',
+    '任务编号',
     '状态',
     '尝试',
     '送达时间',
@@ -1100,7 +1210,7 @@ async function mountBatchDetail(root, id) {
   }
 
   function renderPushSuccess(summary) {
-    const message = `推送完成：run #${summary.run.id}，状态 ${summary.run.status}。`;
+    const message = `推送完成：推送记录 #${summary.run.id}，状态 ${collectRunStatusLabel(summary.run.status)}。`;
     toast(message);
     reload();
   }
@@ -1114,7 +1224,7 @@ async function mountBatchDetail(root, id) {
       preview = await adminApi('/push/preview');
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      toast(err.message || '无法加载推送预览。', 'error');
+      toast(collectErrorText(err, '无法加载推送预览。'), 'error');
       return;
     } finally {
       setBusy(triggerButton, false);
@@ -1136,7 +1246,7 @@ async function mountBatchDetail(root, id) {
         collectEl(
           'li',
           '',
-          `渠道 ${channel.channel_id}${name} · 匹配 Key ${channel.matching_key_count} · 写入模式 ${channel.key_mode}`,
+          `渠道 ${channel.channel_id}${name} · 匹配 Key ${channel.matching_key_count} · 写入模式 ${collectKeyModeLabel(channel.key_mode)}`,
         ),
       );
     });
@@ -1152,7 +1262,7 @@ async function mountBatchDetail(root, id) {
       checkLabel.append(
         checkInput,
         document.createTextNode(
-          '本批次存在未完成或跳过的客户端，仍要推送当前全部 active Key？',
+          '本批次存在未完成或跳过的客户端，仍要推送当前全部有效 Key？',
         ),
       );
       block.append(checkLabel);
@@ -1187,7 +1297,7 @@ async function mountBatchDetail(root, id) {
         statusNode.textContent = '本批次需要确认后才能推送。';
         return;
       }
-      toast(err.message || '推送失败。', 'error');
+      toast(collectErrorText(err, '推送失败。'), 'error');
     } finally {
       setBusy(triggerButton, false);
     }
@@ -1209,7 +1319,7 @@ async function mountBatchDetail(root, id) {
           location.hash = `#/collect-batches/${created.batch.id}`;
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) return;
-          toast(err.message || '重试失败。', 'error');
+          toast(collectErrorText(err, '重试失败。'), 'error');
         } finally {
           setBusy(retryButton, false);
         }
@@ -1227,7 +1337,7 @@ async function mountBatchDetail(root, id) {
           await reload();
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) return;
-          toast(err.message || '取消失败。', 'error');
+          toast(collectErrorText(err, '取消失败。'), 'error');
         } finally {
           setBusy(cancelButton, false);
         }
@@ -1284,7 +1394,7 @@ function renderJobItems(items) {
   table.append(collectEl('caption', 'sr-only', '采集结果'));
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['source_key', '状态', '错误码', 'Key 指纹', 'models'].forEach((label) => {
+  ['来源标识', '状态', '错误码', 'Key 指纹', '模型'].forEach((label) => {
     const th = collectEl('th', '', label);
     th.scope = 'col';
     headRow.append(th);
