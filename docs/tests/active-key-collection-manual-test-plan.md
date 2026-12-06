@@ -1663,7 +1663,7 @@ PY
 预期结果：
 
 - 版本为 `4`。
-- 存在以下表：`collect_clients`、`collect_sources`、`collect_batches`、`collect_jobs`、`collect_job_items`、`collect_events`、`collect_schedules`。
+- 存在以下表：`collect_clients`、`collect_sources`、`collect_batches`、`collect_jobs`、`collect_job_items`、`collect_events`、`collect_schedules`、`collect_batch_schedules`。
 - 旧数据表仍存在：`api_keys`、`channel_rules`、`push_runs`。
 
 ### AC-28 合并后回归

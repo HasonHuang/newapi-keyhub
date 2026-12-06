@@ -109,6 +109,10 @@ function collectErrorText(err, fallback = '操作失败。') {
     source_timeout_ms: '单来源超时',
     budget_ms: '任务总预算',
     job_deadline_secs: '任务截止',
+    label: '名称',
+    models: '模型',
+    ingest_source: '入库来源',
+    status: '状态',
   };
   if (err.field && fieldLabels[err.field]) {
     return `${fieldLabels[err.field]}格式或取值不正确。`;
@@ -119,6 +123,8 @@ function collectErrorText(err, fallback = '操作失败。') {
   if (err.code === 'duplicate_record') return '记录已存在。';
   if (err.code === 'confirm_partial_required') return '本批次需要确认后才能推送。';
   if (err.code === 'previous_batch_running') return '上次定时批次仍在运行。';
+  if (err.code === 'collect_disabled') return '主动采集当前已关闭。';
+  if (err.status === 404) return '记录不存在。';
   return err.message || fallback;
 }
 
@@ -722,6 +728,13 @@ function renderClientDetail(root, client, sources) {
   collectDefinition(infoList, '错误码', client.last_error_code || '—');
   collectDefinition(infoList, '令牌指纹', client.token_fingerprint || '—');
   infoPanel.append(infoHead, infoList);
+  infoPanel.append(
+    collectEl(
+      'p',
+      'field-hint collect-info-hint',
+      '仅显示令牌哈希前 8 位，用于核对，不暴露完整哈希。',
+    ),
+  );
 
   const editPanel = collectEl('section', 'panel');
   const editHead = collectEl('header', 'panel-head');
@@ -1260,7 +1273,7 @@ async function mountBatches(root) {
       const actions = document.createElement('td');
       actions.className = 'cell-actions';
       actions.append(
-        collectButton('立即运行', 'btn-secondary btn-sm', null, async () => {
+        collectButton('立即运行', 'btn-primary btn-sm', null, async () => {
           try {
             const created = await adminApi(`/collect/schedules/${schedule.id}/run`, {
               method: 'POST',
@@ -1275,7 +1288,7 @@ async function mountBatches(root) {
         collectButton('编辑', 'btn-ghost btn-sm', null, () => openScheduleForm(schedule)),
         collectButton(
           schedule.enabled ? '停用' : '启用',
-          'btn-ghost btn-sm',
+          'btn-secondary btn-sm',
           null,
           async () => {
             try {
@@ -1515,9 +1528,7 @@ async function mountBatches(root) {
       });
       labelInput.value = '';
       sourceInput.value = '';
-      checkboxes.forEach((input) => {
-        input.checked = false;
-      });
+      clientPicker.setSelected([]);
       await refresh();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;

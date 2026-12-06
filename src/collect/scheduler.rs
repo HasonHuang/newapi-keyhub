@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
 use crate::collect::hub::CollectHub;
-use crate::collect::model::{BatchStatus, CollectBatchSchedule, CollectTrigger};
+use crate::collect::model::{BatchStatus, CollectBatchSchedule, CollectTrigger, NewCollectEvent};
 use crate::collect::settings::CollectSettings;
 use crate::schedule::ScheduleSpec;
 use crate::state::AppState;
@@ -35,6 +35,7 @@ pub enum FireError {
 impl SchedulerRuntime {
     pub fn clear(&mut self) {
         self.next_runs.clear();
+        self.signatures.clear();
     }
 
     /// Seed next runs and fire due templates.
@@ -46,7 +47,7 @@ impl SchedulerRuntime {
         hub: &CollectHub,
         settings: &CollectSettings,
         now: DateTime<Local>,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<()> {
         let schedules = db.list_collect_batch_schedules()?;
         let known: HashSet<i64> = schedules.iter().map(|schedule| schedule.id).collect();
         self.next_runs.retain(|id, _| known.contains(id));
@@ -58,7 +59,8 @@ impl SchedulerRuntime {
                 enabled: schedule.enabled,
                 updated_at_ms: schedule.updated_at_ms,
             };
-            let changed = self.signatures.get(&schedule.id) != Some(&signature);
+            let changed = self.signatures.get(&schedule.id) != Some(&signature)
+                || (schedule.enabled && !self.next_runs.contains_key(&schedule.id));
             if changed {
                 self.signatures.insert(schedule.id, signature);
                 if schedule.enabled {
@@ -89,7 +91,21 @@ impl SchedulerRuntime {
 
             let now_ms = now.timestamp_millis();
             match fire_schedule(db, hub, schedule, settings, now_ms) {
-                Ok(_) => {}
+                Ok(creation) => {
+                    let event = NewCollectEvent {
+                        at_ms: now_ms,
+                        actor: "schedule".to_string(),
+                        kind: "schedule_run".to_string(),
+                        severity: "info".to_string(),
+                        client_id: None,
+                        batch_id: Some(creation.batch.id),
+                        job_id: None,
+                        detail: format!("schedule={}", schedule.id),
+                    };
+                    if let Err(error) = db.insert_collect_event(&event) {
+                        tracing::error!(%error, "cannot record schedule run event");
+                    }
+                }
                 Err(FireError::PreviousBatchRunning) => {
                     db.mark_collect_batch_schedule_skipped(
                         schedule.id,
@@ -107,7 +123,7 @@ impl SchedulerRuntime {
                 }
             }
         }
-        Ok(Vec::new())
+        Ok(())
     }
 }
 
@@ -145,11 +161,11 @@ pub fn fire_schedule(
     )
     .map_err(FireError::Create)?;
 
+    db.mark_collect_batch_schedule_run(schedule.id, creation.batch.id, now_ms)
+        .map_err(FireError::Create)?;
     for job in &creation.jobs {
         hub.notify(job.client_id);
     }
-    db.mark_collect_batch_schedule_run(schedule.id, creation.batch.id, now_ms)
-        .map_err(FireError::Create)?;
     Ok(creation)
 }
 
@@ -335,5 +351,113 @@ mod tests {
             .unwrap();
 
         assert!(db.list_collect_batches(10).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use super::*;
+    use crate::collect::auth::{NewCollectClient, create_client};
+    use crate::collect::source::CollectSourcePatch;
+    use crate::collect::store::NewCollectBatchSchedule;
+    use chrono::Duration;
+
+    fn seed(tmp: &str) -> (Db, CollectHub, i64) {
+        let db = Db::in_memory().unwrap();
+        let (client, _) = create_client(
+            &db,
+            &NewCollectClient {
+                slug: tmp.into(),
+                name: "A".into(),
+            },
+            1,
+        )
+        .unwrap();
+        db.upsert_collect_sources(client.id, &["x".into()], 2)
+            .unwrap();
+        db.update_collect_source(
+            client.id,
+            "x",
+            &CollectSourcePatch {
+                enabled: Some(true),
+                ingest_source: None,
+                models: Some(vec!["m".into()]),
+            },
+            3,
+        )
+        .unwrap();
+        let hub = CollectHub::new();
+        (db, hub, client.id)
+    }
+
+    fn schedule(db: &Db, client_id: i64) -> CollectBatchSchedule {
+        db.create_collect_batch_schedule(
+            &NewCollectBatchSchedule {
+                label: Some("every second".into()),
+                client_ids: vec![client_id],
+                source_keys: None,
+                source_timeout_ms: 5_000,
+                budget_ms: 60_000,
+                job_deadline_secs: 180,
+                expression: "* * * * * *".into(),
+                enabled: true,
+            },
+            10,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reenabled_schedule_resumes_after_clear() {
+        let (db, hub, client) = seed("cli_resume");
+        schedule(&db, client);
+        let settings = CollectSettings::default();
+        let mut runtime = SchedulerRuntime::default();
+        let now = Local::now();
+
+        runtime.tick(&db, &hub, &settings, now).unwrap();
+        runtime.clear();
+        runtime
+            .tick(&db, &hub, &settings, now + Duration::seconds(2))
+            .unwrap();
+        runtime
+            .tick(&db, &hub, &settings, now + Duration::seconds(3))
+            .unwrap();
+
+        assert_eq!(db.list_collect_batches(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn edited_schedule_reseeds_next_run() {
+        let (db, hub, client) = seed("cli_edit");
+        let schedule = schedule(&db, client);
+        let settings = CollectSettings::default();
+        let mut runtime = SchedulerRuntime::default();
+        let now = Local::now();
+        runtime.tick(&db, &hub, &settings, now).unwrap();
+
+        db.update_collect_batch_schedule(
+            schedule.id,
+            &NewCollectBatchSchedule {
+                label: schedule.label.clone(),
+                client_ids: schedule.client_ids.clone(),
+                source_keys: None,
+                source_timeout_ms: 5_000,
+                budget_ms: 60_000,
+                job_deadline_secs: 180,
+                expression: "* * * * * *".into(),
+                enabled: true,
+            },
+            20,
+        )
+        .unwrap();
+        runtime
+            .tick(&db, &hub, &settings, now + Duration::seconds(2))
+            .unwrap();
+        runtime
+            .tick(&db, &hub, &settings, now + Duration::seconds(3))
+            .unwrap();
+
+        assert_eq!(db.list_collect_batches(10).unwrap().len(), 1);
     }
 }

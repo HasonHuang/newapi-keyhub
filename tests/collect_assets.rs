@@ -194,6 +194,11 @@ fn collect_js_has_predeclared_sources_and_fingerprint() {
     assert!(assets::COLLECT_JS.contains("source_keys"));
 }
 
+#[test]
+fn collect_js_clears_picker_after_batch_create() {
+    assert!(assets::COLLECT_JS.contains("clientPicker.setSelected([])"));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()

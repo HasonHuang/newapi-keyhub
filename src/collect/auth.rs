@@ -190,6 +190,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_predeclared_source_rolls_back_client() {
+        let db = Db::in_memory().unwrap();
+        let error = create_client_with_sources(
+            &db,
+            &new_client("cli_bad", "Bad"),
+            &["bad/key".into()],
+            100,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("来源 key"));
+        assert!(db.collect_client_by_slug("cli_bad").unwrap().is_none());
+    }
+
+    #[test]
     fn touch_success_records_last_success_time() {
         let db = Db::in_memory().unwrap();
         let (client, _) = create_client(&db, &new_client("cli_a", "A"), 100).unwrap();

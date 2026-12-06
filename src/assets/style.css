@@ -3525,6 +3525,11 @@ textarea:disabled {
   margin-bottom: 0;
 }
 
+.collect-info-hint {
+  margin: 0;
+  padding: 0 20px 16px;
+}
+
 .collect-form {
   display: grid;
   gap: 14px;
@@ -3695,17 +3700,6 @@ textarea:disabled {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
-}
-
-.collect-schedule-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.collect-schedule-status {
-  color: var(--text-muted);
-  font-size: 12.5px;
 }
 
 @keyframes toast-progress {

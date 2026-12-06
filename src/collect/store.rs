@@ -1326,7 +1326,7 @@ fn map_collect_batch_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Colle
         id: row.get("id")?,
         label: row.get("label")?,
         client_ids: serde_json::from_str(&client_ids).unwrap_or_default(),
-        source_keys: source_keys.and_then(|raw| serde_json::from_str(&raw).ok()),
+        source_keys: source_keys.map(|raw| serde_json::from_str(&raw).unwrap_or_default()),
         source_timeout_ms: get_u64(row, "source_timeout_ms")?,
         budget_ms: get_u64(row, "budget_ms")?,
         job_deadline_secs: get_u64(row, "job_deadline_secs")?,
