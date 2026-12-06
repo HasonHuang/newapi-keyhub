@@ -2,9 +2,9 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::collect::model::{
-    BatchStatus, ClientStatus, CollectBatch, CollectClient, CollectClientAuth, CollectEvent,
-    CollectJob, CollectJobItem, CollectSource, CollectTrigger, ItemStatus, JobStatus,
-    NewCollectEvent, RequestedSource,
+    BatchStatus, ClientStatus, CollectBatch, CollectBatchSchedule, CollectClient,
+    CollectClientAuth, CollectEvent, CollectJob, CollectJobItem, CollectSource, CollectTrigger,
+    ItemStatus, JobStatus, NewCollectEvent, RequestedSource,
 };
 use crate::collect::source::{
     CollectSourcePatch, default_ingest_source, validate_ingest_source, validate_source_key,
@@ -29,6 +29,18 @@ pub(crate) struct NewCollectBatchRow {
     pub job_deadline_secs: u64,
     pub created_at_ms: i64,
     pub note: Option<String>,
+}
+
+/// Input values for one scheduled batch template insert or update.
+pub struct NewCollectBatchSchedule {
+    pub label: Option<String>,
+    pub client_ids: Vec<i64>,
+    pub source_keys: Option<Vec<String>>,
+    pub source_timeout_ms: u64,
+    pub budget_ms: u64,
+    pub job_deadline_secs: u64,
+    pub expression: String,
+    pub enabled: bool,
 }
 
 impl Db {
@@ -448,6 +460,7 @@ impl Db {
     }
 
     /// Insert one queued job and return the stored row.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_collect_job(
         &self,
         batch_id: i64,
@@ -1084,6 +1097,163 @@ impl Db {
             Ok(rows)
         })
     }
+
+    /// List scheduled batch templates.
+    pub fn list_collect_batch_schedules(&self) -> Result<Vec<CollectBatchSchedule>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT * FROM collect_batch_schedules ORDER BY id")?;
+            let rows = stmt
+                .query_map([], map_collect_batch_schedule)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Find one scheduled batch template.
+    pub fn collect_batch_schedule(&self, id: i64) -> Result<Option<CollectBatchSchedule>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_batch_schedules WHERE id = ?1",
+                    params![id],
+                    map_collect_batch_schedule,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Insert one scheduled batch template.
+    pub fn create_collect_batch_schedule(
+        &self,
+        input: &NewCollectBatchSchedule,
+        now_ms: i64,
+    ) -> Result<CollectBatchSchedule> {
+        let client_ids = serde_json::to_string(&input.client_ids)?;
+        let source_keys = input
+            .source_keys
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO collect_batch_schedules
+                    (label, client_ids, source_keys, source_timeout_ms, budget_ms,
+                     job_deadline_secs, expression, enabled, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![
+                    input.label,
+                    client_ids,
+                    source_keys,
+                    input.source_timeout_ms as i64,
+                    input.budget_ms as i64,
+                    input.job_deadline_secs as i64,
+                    input.expression,
+                    i64::from(input.enabled),
+                    now_ms,
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.query_row(
+                "SELECT * FROM collect_batch_schedules WHERE id = ?1",
+                params![id],
+                map_collect_batch_schedule,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Replace the mutable fields of one scheduled batch template.
+    pub fn update_collect_batch_schedule(
+        &self,
+        id: i64,
+        input: &NewCollectBatchSchedule,
+        now_ms: i64,
+    ) -> Result<Option<CollectBatchSchedule>> {
+        let client_ids = serde_json::to_string(&input.client_ids)?;
+        let source_keys = input
+            .source_keys
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE collect_batch_schedules
+                    SET label = ?2, client_ids = ?3, source_keys = ?4,
+                        source_timeout_ms = ?5, budget_ms = ?6, job_deadline_secs = ?7,
+                        expression = ?8, enabled = ?9, updated_at_ms = ?10
+                  WHERE id = ?1",
+                params![
+                    id,
+                    input.label,
+                    client_ids,
+                    source_keys,
+                    input.source_timeout_ms as i64,
+                    input.budget_ms as i64,
+                    input.job_deadline_secs as i64,
+                    input.expression,
+                    i64::from(input.enabled),
+                    now_ms,
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            Ok(conn
+                .query_row(
+                    "SELECT * FROM collect_batch_schedules WHERE id = ?1",
+                    params![id],
+                    map_collect_batch_schedule,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Delete one scheduled batch template.
+    pub fn delete_collect_batch_schedule(&self, id: i64) -> Result<bool> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "DELETE FROM collect_batch_schedules WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Record one successful scheduled batch.
+    pub fn mark_collect_batch_schedule_run(
+        &self,
+        id: i64,
+        batch_id: i64,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_batch_schedules
+                    SET last_batch_id = ?2, last_run_ms = ?3
+                  WHERE id = ?1",
+                params![id, batch_id, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record one skipped scheduled occurrence.
+    pub fn mark_collect_batch_schedule_skipped(
+        &self,
+        id: i64,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_batch_schedules
+                    SET last_skipped_at_ms = ?2, last_skip_reason = ?3
+                  WHERE id = ?1",
+                params![id, now_ms, reason],
+            )?;
+            Ok(())
+        })
+    }
 }
 
 /// Build a new job UID.
@@ -1107,6 +1277,28 @@ fn fingerprint(key: &str) -> String {
 fn get_u64(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<u64> {
     let value: i64 = row.get(name)?;
     Ok(value.max(0) as u64)
+}
+
+fn map_collect_batch_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatchSchedule> {
+    let client_ids: String = row.get("client_ids")?;
+    let source_keys: Option<String> = row.get("source_keys")?;
+    Ok(CollectBatchSchedule {
+        id: row.get("id")?,
+        label: row.get("label")?,
+        client_ids: serde_json::from_str(&client_ids).unwrap_or_default(),
+        source_keys: source_keys.and_then(|raw| serde_json::from_str(&raw).ok()),
+        source_timeout_ms: get_u64(row, "source_timeout_ms")?,
+        budget_ms: get_u64(row, "budget_ms")?,
+        job_deadline_secs: get_u64(row, "job_deadline_secs")?,
+        expression: row.get("expression")?,
+        enabled: row.get("enabled")?,
+        last_batch_id: row.get("last_batch_id")?,
+        last_run_ms: row.get("last_run_ms")?,
+        last_skipped_at_ms: row.get("last_skipped_at_ms")?,
+        last_skip_reason: row.get("last_skip_reason")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
 }
 
 fn map_collect_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatch> {

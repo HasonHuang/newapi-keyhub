@@ -8,6 +8,7 @@ pub mod model;
 pub mod protocol;
 pub mod rate_limit;
 pub mod runner;
+pub mod scheduler;
 pub mod settings;
 pub mod source;
 mod store;

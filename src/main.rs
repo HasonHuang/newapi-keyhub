@@ -78,7 +78,11 @@ async fn main() -> ExitCode {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let scheduler_task = tokio::spawn(scheduler::run(state.clone(), shutdown_rx.clone()));
     let maintenance_task = tokio::spawn(maintenance::run(state.clone(), shutdown_rx.clone()));
-    let expirer_task = tokio::spawn(collect::runner::run_expirer(state, shutdown_rx));
+    let expirer_task = tokio::spawn(collect::runner::run_expirer(
+        state.clone(),
+        shutdown_rx.clone(),
+    ));
+    let collect_scheduler_task = tokio::spawn(collect::scheduler::run(state, shutdown_rx));
 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -87,6 +91,7 @@ async fn main() -> ExitCode {
     let _ = scheduler_task.await;
     let _ = maintenance_task.await;
     let _ = expirer_task.await;
+    let _ = collect_scheduler_task.await;
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

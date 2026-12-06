@@ -118,6 +118,7 @@ function collectErrorText(err, fallback = '操作失败。') {
   }
   if (err.code === 'duplicate_record') return '记录已存在。';
   if (err.code === 'confirm_partial_required') return '本批次需要确认后才能推送。';
+  if (err.code === 'previous_batch_running') return '上次定时批次仍在运行。';
   return err.message || fallback;
 }
 
@@ -199,7 +200,58 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     };
   }
 
-  return { node: wrap, read };
+  function setValues(next = {}) {
+    definitions.forEach((definition) => {
+      if (next[definition.key] !== undefined && next[definition.key] !== null) {
+        inputs[definition.key].value = String(next[definition.key]);
+      }
+    });
+  }
+
+  return { node: wrap, read, setValues };
+}
+
+function collectClientPicker(clients, selectedIds = [], onChange = null) {
+  const fieldset = collectEl('fieldset', 'collect-clients-fieldset');
+  fieldset.append(collectEl('legend', '', '客户端'));
+  const options = collectEl('div', 'collect-client-options');
+  const checkboxes = [];
+  const selected = new Set(selectedIds.map(String));
+  clients.forEach((client) => {
+    const option = collectEl('label', 'check-row');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = String(client.id);
+    input.checked = selected.has(String(client.id));
+    input.disabled = client.status !== 'active';
+    checkboxes.push(input);
+    if (input.disabled) option.classList.add('is-disabled');
+    if (onChange) input.addEventListener('change', onChange);
+    const copy = collectEl('span');
+    copy.append(
+      collectEl('strong', '', client.name),
+      collectEl('small', '', `${client.slug} · ${collectStatusLabel(client.status)}`),
+    );
+    option.append(input, copy);
+    options.append(option);
+  });
+  if (!clients.length) options.append(collectEl('p', 'muted', '还没有采集客户端。'));
+  fieldset.append(options);
+
+  function selectedIdsValue() {
+    return checkboxes
+      .filter((input) => input.checked && !input.disabled)
+      .map((input) => Number(input.value));
+  }
+
+  function setSelected(ids = []) {
+    const next = new Set(ids.map(String));
+    checkboxes.forEach((input) => {
+      input.checked = !input.disabled && next.has(input.value);
+    });
+  }
+
+  return { node: fieldset, checkboxes, selected: selectedIdsValue, setSelected };
 }
 
 /* ---------- Helpers ---------- */
@@ -930,16 +982,19 @@ async function mountBatches(root) {
 
   let clients;
   let batches;
+  let schedules = [];
   let collectSettings = {};
   try {
     const results = await Promise.all([
       adminApi('/collect/clients'),
       adminApi('/collect/batches?limit=50&offset=0'),
       adminApi('/collect/settings'),
+      adminApi('/collect/schedules'),
     ]);
     clients = Array.isArray(results[0]) ? results[0] : [];
     batches = results[1] && Array.isArray(results[1].items) ? results[1].items : [];
     collectSettings = results[2] && typeof results[2] === 'object' ? results[2] : {};
+    schedules = results[3] && Array.isArray(results[3].items) ? results[3].items : [];
   } catch (err) {
     if (mountSeq !== collectBatchMount) return;
     if (err instanceof ApiError && err.status === 401) return;
@@ -968,6 +1023,311 @@ async function mountBatches(root) {
   });
   toolbarActions.append(createButton, refreshButton);
   toolbar.append(toolbarFields, toolbarActions);
+
+  const schedulePanel = section('定时采集');
+  const scheduleToolbar = collectEl('div', 'toolbar');
+  const scheduleToolbarFields = collectEl('div', 'toolbar-fields');
+  scheduleToolbarFields.append(collectEl('p', 'muted', '按周期自动创建采集批次。'));
+  const scheduleToolbarActions = collectEl('div', 'toolbar-actions');
+  const newScheduleButton = button('新增定时采集', 'btn-primary', () => openScheduleForm(null));
+  const refreshSchedulesButton = button('刷新', 'btn-secondary', refreshSchedules);
+  scheduleToolbarActions.append(newScheduleButton, refreshSchedulesButton);
+  scheduleToolbar.append(scheduleToolbarFields, scheduleToolbarActions);
+
+  const scheduleScroll = collectEl('div', 'table-scroll');
+  const scheduleTable = collectEl('table', 'data-table');
+  scheduleTable.append(collectEl('caption', 'sr-only', '定时采集'));
+  const scheduleHead = document.createElement('thead');
+  const scheduleHeadRow = document.createElement('tr');
+  ['名称', '周期', '下次运行', '状态', '上次批次', '上次跳过', '操作'].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    scheduleHeadRow.append(th);
+  });
+  scheduleHead.append(scheduleHeadRow);
+  const scheduleBody = document.createElement('tbody');
+  scheduleTable.append(scheduleHead, scheduleBody);
+  scheduleScroll.append(scheduleTable);
+  schedulePanel.append(scheduleToolbar, scheduleScroll);
+
+  let editingScheduleId = null;
+  const scheduleFormPanel = section('新增定时采集');
+  scheduleFormPanel.hidden = true;
+  const scheduleFormTitle = scheduleFormPanel.querySelector('h2');
+  const scheduleForm = collectEl('div', 'collect-schedule-form');
+  const scheduleGrid = collectEl('div', 'form-row');
+
+  const scheduleLabelField = collectEl('div', 'field');
+  const scheduleLabel = collectEl('label', '', '名称');
+  scheduleLabel.htmlFor = 'collect-schedule-label';
+  const scheduleLabelInput = document.createElement('input');
+  scheduleLabelInput.id = 'collect-schedule-label';
+  scheduleLabelInput.name = 'label';
+  scheduleLabelInput.maxLength = 100;
+  scheduleLabelInput.autocomplete = 'off';
+  scheduleLabelInput.spellcheck = false;
+  scheduleLabelField.append(scheduleLabel, scheduleLabelInput);
+  scheduleLabelField.append(collectEl('p', 'field-hint', '可选，最多 100 个字符。'));
+
+  const scheduleExpressionField = collectEl('div', 'field');
+  const scheduleExpressionLabel = collectEl('label', '', '周期表达式');
+  scheduleExpressionLabel.htmlFor = 'collect-schedule-expression';
+  const scheduleExpressionInput = document.createElement('input');
+  scheduleExpressionInput.id = 'collect-schedule-expression';
+  scheduleExpressionInput.name = 'expression';
+  scheduleExpressionInput.autocomplete = 'off';
+  scheduleExpressionInput.spellcheck = false;
+  scheduleExpressionInput.placeholder = '0 */30 * * * *';
+  scheduleExpressionField.append(scheduleExpressionLabel, scheduleExpressionInput);
+  scheduleExpressionField.append(
+    collectEl('p', 'field-hint', '使用 Cron 写法。例如每 30 分钟：0 */30 * * * *。'),
+  );
+
+  const scheduleSourceField = collectEl('div', 'field');
+  const scheduleSourceLabel = collectEl('label', '', '来源（逗号分隔）');
+  scheduleSourceLabel.htmlFor = 'collect-schedule-sources';
+  const scheduleSourceInput = document.createElement('input');
+  scheduleSourceInput.id = 'collect-schedule-sources';
+  scheduleSourceInput.name = 'source_keys';
+  scheduleSourceInput.autocomplete = 'off';
+  scheduleSourceInput.spellcheck = false;
+  scheduleSourceInput.placeholder = '例如 claude, codex';
+  scheduleSourceField.append(scheduleSourceLabel, scheduleSourceInput);
+  scheduleSourceField.append(collectEl('p', 'field-hint', '可选。留空表示全部来源。'));
+
+  scheduleGrid.append(scheduleLabelField, scheduleExpressionField, scheduleSourceField);
+
+  const scheduleParams = collectBatchParamFields(collectSettings, {}, 'collect-schedule');
+  const schedulePicker = collectClientPicker(clients, [], updateScheduleSubmit);
+
+  const scheduleEnabledField = collectEl('label', 'check-row');
+  const scheduleEnabledInput = document.createElement('input');
+  scheduleEnabledInput.type = 'checkbox';
+  scheduleEnabledInput.id = 'collect-schedule-enabled';
+  scheduleEnabledInput.checked = true;
+  const scheduleEnabledCopy = collectEl('span');
+  scheduleEnabledCopy.append(
+    collectEl('strong', '', '启用定时采集'),
+    collectEl('small', '', '停用后不会按周期创建批次。'),
+  );
+  scheduleEnabledField.append(scheduleEnabledInput, scheduleEnabledCopy);
+
+  const scheduleErrorNode = collectEl('p', 'field-error', '');
+  scheduleErrorNode.setAttribute('role', 'alert');
+  scheduleErrorNode.hidden = true;
+  const scheduleActions = collectEl('div', 'form-actions');
+  const scheduleSaveButton = button('保存定时采集', 'btn-primary', saveSchedule);
+  scheduleActions.append(scheduleSaveButton);
+  scheduleForm.append(
+    scheduleGrid,
+    scheduleParams.node,
+    schedulePicker.node,
+    scheduleEnabledField,
+    scheduleErrorNode,
+    scheduleActions,
+  );
+  scheduleFormPanel.append(scheduleForm);
+
+  function updateScheduleSubmit() {
+    scheduleSaveButton.disabled = schedulePicker.selected().length === 0;
+  }
+
+  function openScheduleForm(schedule) {
+    editingScheduleId = schedule ? schedule.id : null;
+    scheduleFormTitle.textContent = schedule ? '编辑定时采集' : '新增定时采集';
+    scheduleLabelInput.value = schedule && schedule.label ? schedule.label : '';
+    scheduleExpressionInput.value =
+      schedule && schedule.expression ? schedule.expression : '0 */30 * * * *';
+    scheduleSourceInput.value =
+      schedule && Array.isArray(schedule.source_keys) ? schedule.source_keys.join(', ') : '';
+    scheduleParams.setValues(
+      schedule
+        ? {
+            source_timeout_secs: Math.round(schedule.source_timeout_ms / 1000),
+            budget_secs: Math.round(schedule.budget_ms / 1000),
+            job_deadline_secs: schedule.job_deadline_secs,
+          }
+        : {
+            source_timeout_secs: Math.round((Number(collectSettings.source_timeout_ms) || 5000) / 1000),
+            budget_secs: Math.round((Number(collectSettings.budget_ms) || 60000) / 1000),
+            job_deadline_secs: Number(collectSettings.job_deadline_secs) || 180,
+          },
+    );
+    schedulePicker.setSelected(schedule ? schedule.client_ids : []);
+    scheduleEnabledInput.checked = schedule ? Boolean(schedule.enabled) : true;
+    scheduleErrorNode.hidden = true;
+    scheduleFormPanel.hidden = false;
+    updateScheduleSubmit();
+    window.setTimeout(() => scheduleLabelInput.focus(), 30);
+  }
+
+  async function saveSchedule() {
+    const clientIds = schedulePicker.selected();
+    if (!clientIds.length) {
+      scheduleErrorNode.textContent = '请至少选择一个客户端。';
+      scheduleErrorNode.hidden = false;
+      return;
+    }
+    let params;
+    try {
+      params = scheduleParams.read();
+    } catch (validationError) {
+      scheduleErrorNode.textContent = validationError.message;
+      scheduleErrorNode.hidden = false;
+      return;
+    }
+    const expression = scheduleExpressionInput.value.trim();
+    if (!expression) {
+      scheduleErrorNode.textContent = '请填写周期表达式。';
+      scheduleErrorNode.hidden = false;
+      return;
+    }
+    const sourceKeys = scheduleSourceInput.value
+      .split(',')
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    const body = {
+      label: scheduleLabelInput.value.trim() || null,
+      client_ids: clientIds,
+      source_keys: sourceKeys.length ? sourceKeys : null,
+      ...params,
+      expression,
+      enabled: scheduleEnabledInput.checked,
+    };
+    scheduleErrorNode.hidden = true;
+    setBusy(scheduleSaveButton, true);
+    try {
+      await adminApi(
+        editingScheduleId
+          ? `/collect/schedules/${editingScheduleId}`
+          : '/collect/schedules',
+        { method: editingScheduleId ? 'PATCH' : 'POST', body },
+      );
+      toast(editingScheduleId ? '定时采集已保存。' : '定时采集已创建。');
+      scheduleFormPanel.hidden = true;
+      editingScheduleId = null;
+      await refreshSchedules();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      scheduleErrorNode.textContent = collectErrorText(err, '保存失败。');
+      scheduleErrorNode.hidden = false;
+    } finally {
+      setBusy(scheduleSaveButton, false);
+    }
+  }
+
+  async function refreshSchedules() {
+    setBusy(refreshSchedulesButton, true);
+    try {
+      const data = await adminApi('/collect/schedules');
+      renderSchedules(data && Array.isArray(data.items) ? data.items : []);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      toast(collectErrorText(err, '刷新失败。'), 'error');
+    } finally {
+      setBusy(refreshSchedulesButton, false);
+    }
+  }
+
+  function renderSchedules(items) {
+    scheduleBody.replaceChildren();
+    if (!items.length) {
+      scheduleBody.append(collectPlaceholderRow(7, '还没有定时采集。'));
+      return;
+    }
+    items.forEach((schedule) => {
+      const row = document.createElement('tr');
+      const lastBatchCell = document.createElement('td');
+      if (schedule.last_batch_id) {
+        const link = collectEl('a', 'mono', `批次 #${schedule.last_batch_id}`);
+        link.href = `#/collect-batches/${schedule.last_batch_id}`;
+        lastBatchCell.append(link);
+      } else {
+        lastBatchCell.append(document.createTextNode('—'));
+      }
+      const skipText = schedule.last_skip_reason
+        ? `${collectSkipReason(schedule.last_skip_reason)} · ${fmtTime(schedule.last_skipped_at_ms)}`
+        : '—';
+      const actions = document.createElement('td');
+      actions.className = 'cell-actions';
+      actions.append(
+        collectButton('立即运行', 'btn-secondary btn-sm', null, async () => {
+          try {
+            const created = await adminApi(`/collect/schedules/${schedule.id}/run`, {
+              method: 'POST',
+            });
+            toast(`已创建批次 #${created.batch.id}。`);
+            location.hash = `#/collect-batches/${created.batch.id}`;
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) return;
+            toast(collectErrorText(err, '运行失败。'), 'error');
+          }
+        }),
+        collectButton('编辑', 'btn-ghost btn-sm', null, () => openScheduleForm(schedule)),
+        collectButton(
+          schedule.enabled ? '停用' : '启用',
+          'btn-ghost btn-sm',
+          null,
+          async () => {
+            try {
+              await adminApi(`/collect/schedules/${schedule.id}`, {
+                method: 'PATCH',
+                body: {
+                  label: schedule.label,
+                  client_ids: schedule.client_ids,
+                  source_keys: schedule.source_keys,
+                  source_timeout_ms: schedule.source_timeout_ms,
+                  budget_ms: schedule.budget_ms,
+                  job_deadline_secs: schedule.job_deadline_secs,
+                  expression: schedule.expression,
+                  enabled: !schedule.enabled,
+                },
+              });
+              toast(schedule.enabled ? '定时采集已停用。' : '定时采集已启用。');
+              await refreshSchedules();
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 401) return;
+              toast(collectErrorText(err, '保存失败。'), 'error');
+            }
+          },
+        ),
+        collectButton('删除', 'btn-danger-ghost btn-sm', null, async () => {
+          const confirmed = await collectConfirm({
+            title: '删除定时采集',
+            message: `确定删除定时采集 “${schedule.label || `#${schedule.id}`}” 吗？`,
+            confirmLabel: '删除',
+            danger: true,
+          });
+          if (!confirmed) return;
+          try {
+            await adminApi(`/collect/schedules/${schedule.id}`, { method: 'DELETE' });
+            toast('定时采集已删除。');
+            await refreshSchedules();
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) return;
+            toast(collectErrorText(err, '删除失败。'), 'error');
+          }
+        }),
+      );
+      row.append(
+        collectTextCell(schedule.label || '—'),
+        collectTextCell(schedule.expression, 'mono'),
+        collectTextCell(fmtTime(schedule.next_run_ms)),
+        (() => {
+          const cell = document.createElement('td');
+          cell.append(collectBoolBadge(schedule.enabled, '启用', '已停用'));
+          return cell;
+        })(),
+        lastBatchCell,
+        collectTextCell(skipText),
+        actions,
+      );
+      scheduleBody.append(row);
+    });
+  }
+
+  renderSchedules(schedules);
+  updateScheduleSubmit();
 
   createPanel = section('新增采集批次');
   createPanel.hidden = true;
@@ -1001,30 +1361,7 @@ async function mountBatches(root) {
   grid.append(labelField, sourceField);
 
   const batchParams = collectBatchParamFields(collectSettings, {}, 'collect-batch');
-
-  const clientsField = collectEl('fieldset', 'collect-clients-fieldset');
-  clientsField.append(collectEl('legend', '', '客户端'));
-  const clientOptions = collectEl('div', 'collect-client-options');
-  const checkboxes = [];
-  clients.forEach((client) => {
-    const option = collectEl('label', 'check-row');
-    const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.value = String(client.id);
-    input.disabled = client.status !== 'active';
-    input.addEventListener('change', updateSubmit);
-    checkboxes.push(input);
-    if (input.disabled) option.classList.add('is-disabled');
-    const copy = collectEl('span');
-    copy.append(
-      collectEl('strong', '', client.name),
-      collectEl('small', '', `${client.slug} · ${collectStatusLabel(client.status)}`),
-    );
-    option.append(input, copy);
-    clientOptions.append(option);
-  });
-  if (!clients.length) clientOptions.append(collectEl('p', 'muted', '还没有采集客户端。'));
-  clientsField.append(clientOptions);
+  const clientPicker = collectClientPicker(clients, [], updateSubmit);
 
   const errorNode = collectEl('p', 'field-error', '');
   errorNode.setAttribute('role', 'alert');
@@ -1036,7 +1373,7 @@ async function mountBatches(root) {
   const submitButton = button('创建批次', 'btn-primary', createBatch);
   formActions.append(submitButton);
 
-  form.append(grid, batchParams.node, clientsField, errorNode, summaryNode, formActions);
+  form.append(grid, batchParams.node, clientPicker.node, errorNode, summaryNode, formActions);
   createPanel.append(form);
 
   const listPanel = section('采集批次');
@@ -1065,12 +1402,12 @@ async function mountBatches(root) {
   listScroll.append(listTable);
   listPanel.append(listScroll);
 
-  root.append(toolbar, createPanel, listPanel);
+  root.append(toolbar, schedulePanel, scheduleFormPanel, createPanel, listPanel);
   updateSubmit();
   renderList(batches);
 
   function updateSubmit() {
-    submitButton.disabled = checkboxes.every((input) => !input.checked);
+    submitButton.disabled = clientPicker.selected().length === 0;
   }
 
   function renderList(items) {
@@ -1125,9 +1462,7 @@ async function mountBatches(root) {
 
   async function createBatch() {
     errorNode.hidden = true;
-    const clientIds = checkboxes
-      .filter((input) => input.checked)
-      .map((input) => Number(input.value));
+    const clientIds = clientPicker.selected();
     if (!clientIds.length) return;
     const label = labelInput.value.trim();
     const sourceKeys = sourceInput.value

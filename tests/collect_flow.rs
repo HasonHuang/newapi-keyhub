@@ -487,3 +487,49 @@ async fn recovery_marks_delivered_failed() {
         .expect("batch");
     assert_eq!(batch.status, BatchStatus::Failed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_run_now_applies_batch_parameters() {
+    let app = spawn_app().await;
+    let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
+    report_sources(&app, &token, "claude").await;
+    enable_source(&app, client_id, "claude", &["claude-sonnet"]).await;
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/admin/collect/schedules",
+        Some(app.admin_token),
+        Some(json!({
+            "label": "每 30 分钟",
+            "client_ids": [client_id],
+            "source_keys": ["claude"],
+            "source_timeout_ms": 7000,
+            "budget_ms": 50000,
+            "job_deadline_secs": 300,
+            "expression": "0 */30 * * * *",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create schedule failed: {body}");
+    let schedule_id = body_of(&body)["id"].as_i64().expect("schedule id");
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/collect/schedules/{schedule_id}/run"),
+        Some(app.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "run schedule failed: {body}");
+    assert_eq!(body_of(&body)["batch"]["trigger"], "schedule");
+
+    let poll = poll_collect(&app, &token, "claude").await;
+    let collect = poll
+        .lines()
+        .find(|line| line.starts_with("COLLECT "))
+        .expect("COLLECT line");
+    assert_eq!(collect.split(' ').nth(3), Some("50000"));
+    assert!(poll.contains("SOURCE claude 7000"), "{poll}");
+}

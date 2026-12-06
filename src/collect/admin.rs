@@ -6,7 +6,7 @@ use axum::Router;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -17,11 +17,13 @@ use crate::collect::auth::{
 };
 use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
 use crate::collect::model::{
-    BatchStatus, ClientStatus, CollectBatch, CollectClient, CollectJob, CollectJobItem,
-    CollectSource, CollectTrigger, JobStatus, NewCollectEvent,
+    BatchStatus, ClientStatus, CollectBatch, CollectBatchSchedule, CollectClient, CollectJob,
+    CollectJobItem, CollectSource, CollectTrigger, JobStatus, NewCollectEvent,
 };
+use crate::collect::scheduler::{FireError, fire_schedule, next_run};
 use crate::collect::settings::CollectSettings;
-use crate::collect::source::{CollectSourcePatch, validate_client_slug};
+use crate::collect::source::{CollectSourcePatch, validate_client_slug, validate_source_key};
+use crate::collect::store::NewCollectBatchSchedule;
 use crate::push::PushSummary;
 use crate::state::AppState;
 
@@ -109,6 +111,30 @@ pub struct CreateBatchRequest {
     pub job_deadline_secs: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ScheduleRequest {
+    pub label: Option<String>,
+    pub client_ids: Vec<i64>,
+    pub source_keys: Option<Vec<String>>,
+    pub source_timeout_ms: u64,
+    pub budget_ms: u64,
+    pub job_deadline_secs: u64,
+    pub expression: String,
+    #[serde(default = "schedule_enabled_default")]
+    pub enabled: bool,
+}
+
+#[derive(Serialize)]
+pub struct ScheduleView {
+    #[serde(flatten)]
+    pub schedule: CollectBatchSchedule,
+    pub next_run_ms: Option<i64>,
+}
+
+fn schedule_enabled_default() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct PushBatchRequest {
     #[serde(default)]
@@ -191,6 +217,15 @@ pub fn admin_router(_state: AppState) -> Router<AppState> {
         .route("/collect/batches/{id}/retry", post(retry_collect_batch))
         .route("/collect/batches/{id}/cancel", post(cancel_collect_batch))
         .route("/collect/batches/{id}/push", post(push_collect_batch))
+        .route(
+            "/collect/schedules",
+            get(list_collect_schedules).post(create_collect_schedule),
+        )
+        .route(
+            "/collect/schedules/{id}",
+            patch(update_collect_schedule).delete(delete_collect_schedule),
+        )
+        .route("/collect/schedules/{id}/run", post(run_collect_schedule))
         .route("/collect/events", get(list_collect_events))
 }
 
@@ -612,6 +647,206 @@ pub(crate) async fn push_batch(
     Ok(ok(summary))
 }
 
+async fn list_collect_schedules(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let schedules = state
+        .db
+        .list_collect_batch_schedules()
+        .map_err(ApiError::internal)?;
+    let items: Vec<ScheduleView> = schedules.into_iter().map(schedule_view).collect();
+    Ok(ok(json!({"items": items})))
+}
+
+async fn create_collect_schedule(
+    State(state): State<AppState>,
+    body: Result<Json<ScheduleRequest>, JsonRejection>,
+) -> ApiResult<ScheduleView> {
+    let request = json_body(body)?;
+    let input = validate_schedule_request(&state, &request)?;
+    let schedule = state
+        .db
+        .create_collect_batch_schedule(&input, crate::now_ms())
+        .map_err(store_error)?;
+    insert_event(
+        &state,
+        "schedule_created",
+        None,
+        format!(
+            "schedule={} expression={}",
+            schedule.id, schedule.expression
+        ),
+    )?;
+    Ok(ok(schedule_view(schedule)))
+}
+
+async fn update_collect_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Result<Json<ScheduleRequest>, JsonRejection>,
+) -> ApiResult<ScheduleView> {
+    let request = json_body(body)?;
+    let input = validate_schedule_request(&state, &request)?;
+    let schedule = state
+        .db
+        .update_collect_batch_schedule(id, &input, crate::now_ms())
+        .map_err(store_error)?
+        .ok_or_else(|| ApiError::not_found("Schedule not found."))?;
+    insert_event(
+        &state,
+        "schedule_updated",
+        None,
+        format!(
+            "schedule={} expression={}",
+            schedule.id, schedule.expression
+        ),
+    )?;
+    Ok(ok(schedule_view(schedule)))
+}
+
+async fn delete_collect_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    if !state
+        .db
+        .delete_collect_batch_schedule(id)
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::not_found("Schedule not found."));
+    }
+    insert_event(&state, "schedule_deleted", None, format!("schedule={id}"))?;
+    Ok(ok(json!({"deleted": true})))
+}
+
+async fn run_collect_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<BatchCreationView> {
+    let schedule = state
+        .db
+        .collect_batch_schedule(id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Schedule not found."))?;
+    let settings = CollectSettings::load(&state.db).map_err(ApiError::internal)?;
+    let creation = fire_schedule(
+        &state.db,
+        &state.collect_hub,
+        &schedule,
+        &settings,
+        crate::now_ms(),
+    )
+    .map_err(|error| match error {
+        FireError::PreviousBatchRunning => ApiError::new(
+            StatusCode::CONFLICT,
+            "previous_batch_running",
+            "The previous scheduled batch is still running.",
+        ),
+        FireError::Create(error) => ApiError::internal(error.to_string()),
+    })?;
+    insert_batch_event(
+        &state,
+        "schedule_run",
+        creation.batch.id,
+        format!("schedule={id}"),
+    )?;
+    Ok(ok(batch_creation_view(creation)))
+}
+
+fn schedule_view(schedule: CollectBatchSchedule) -> ScheduleView {
+    let next_run_ms = if schedule.enabled {
+        next_run(&schedule.expression, &chrono::Local::now()).map(|next| next.timestamp_millis())
+    } else {
+        None
+    };
+    ScheduleView {
+        schedule,
+        next_run_ms,
+    }
+}
+
+fn validate_schedule_request(
+    state: &AppState,
+    request: &ScheduleRequest,
+) -> Result<NewCollectBatchSchedule, ApiError> {
+    use crate::collect::settings::{
+        BUDGET_MS_RANGE, JOB_DEADLINE_SECS_RANGE, SOURCE_TIMEOUT_MS_RANGE,
+    };
+
+    let label = validate_batch_label(request.label.clone())?;
+    if request.client_ids.is_empty() {
+        return Err(ApiError::bad_request("client_ids must not be empty.").with_field("client_ids"));
+    }
+    if request.client_ids.len() > 1000 {
+        return Err(
+            ApiError::bad_request("At most 1000 client ids are allowed.").with_field("client_ids"),
+        );
+    }
+    for client_id in &request.client_ids {
+        if state
+            .db
+            .collect_client(*client_id)
+            .map_err(ApiError::internal)?
+            .is_none()
+        {
+            return Err(
+                ApiError::bad_request(format!("Client {client_id} does not exist."))
+                    .with_field("client_ids"),
+            );
+        }
+    }
+
+    let mut source_keys = Vec::new();
+    if let Some(keys) = &request.source_keys {
+        for key in keys {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            validate_source_key(key).map_err(|error| {
+                ApiError::bad_request(error.to_string()).with_field("source_keys")
+            })?;
+            if !source_keys.iter().any(|known| known == key) {
+                source_keys.push(key.to_string());
+            }
+        }
+    }
+    let source_keys = (!source_keys.is_empty()).then_some(source_keys);
+
+    if !SOURCE_TIMEOUT_MS_RANGE.contains(&request.source_timeout_ms) {
+        return Err(
+            ApiError::bad_request("source_timeout_ms must be in 1..=30000.")
+                .with_field("source_timeout_ms"),
+        );
+    }
+    if !BUDGET_MS_RANGE.contains(&request.budget_ms) {
+        return Err(
+            ApiError::bad_request("budget_ms must be in 1000..=300000.").with_field("budget_ms")
+        );
+    }
+    if !JOB_DEADLINE_SECS_RANGE.contains(&request.job_deadline_secs) {
+        return Err(
+            ApiError::bad_request("job_deadline_secs must be in 60..=4200.")
+                .with_field("job_deadline_secs"),
+        );
+    }
+    if next_run(&request.expression, &chrono::Local::now()).is_none() {
+        return Err(
+            ApiError::bad_request("expression must be a valid cron expression.")
+                .with_field("expression"),
+        );
+    }
+
+    Ok(NewCollectBatchSchedule {
+        label,
+        client_ids: request.client_ids.clone(),
+        source_keys,
+        source_timeout_ms: request.source_timeout_ms,
+        budget_ms: request.budget_ms,
+        job_deadline_secs: request.job_deadline_secs,
+        expression: request.expression.trim().to_string(),
+        enabled: request.enabled,
+    })
+}
+
 async fn list_collect_events(
     State(state): State<AppState>,
     Query(query): Query<EventsQuery>,
@@ -866,6 +1101,7 @@ mod tests {
     const CLIENTS: &str = "/api/admin/collect/clients";
     const SETTINGS: &str = "/api/admin/collect/settings";
     const BATCHES: &str = "/api/admin/collect/batches";
+    const SCHEDULES: &str = "/api/admin/collect/schedules";
     const COLLECT_EVENTS: &str = "/api/admin/collect/events";
 
     fn test_state() -> AppState {
@@ -1609,6 +1845,118 @@ mod tests {
         assert_eq!(child["job_deadline_secs"], 300);
         let jobs = body["data"]["jobs"].as_array().unwrap();
         assert_eq!(jobs[0]["budget_ms"], 50_000);
+    }
+
+    #[tokio::test]
+    async fn schedule_crud_and_run_now() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            SCHEDULES,
+            Some(json!({
+                "label": "每 30 分钟",
+                "client_ids": [client_id],
+                "source_keys": ["x"],
+                "source_timeout_ms": 7000,
+                "budget_ms": 50000,
+                "job_deadline_secs": 300,
+                "expression": "0 */30 * * * *",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let schedule_id = body["data"]["id"].as_i64().unwrap();
+        assert!(body["data"]["next_run_ms"].is_number());
+        assert_eq!(body["data"]["enabled"], true);
+
+        let (status, body, _) = call(&app, Method::GET, SCHEDULES, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["items"].as_array().unwrap().len(), 1);
+
+        let (status, body, _) = call(
+            &app,
+            Method::PATCH,
+            &format!("{SCHEDULES}/{schedule_id}"),
+            Some(json!({
+                "label": "每 10 分钟",
+                "client_ids": [client_id],
+                "source_keys": ["x"],
+                "source_timeout_ms": 7000,
+                "budget_ms": 50000,
+                "job_deadline_secs": 300,
+                "expression": "0 */10 * * * *",
+                "enabled": false,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["enabled"], false);
+        assert_eq!(body["data"]["next_run_ms"], Value::Null);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{SCHEDULES}/{schedule_id}/run"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["batch"]["trigger"], "schedule");
+        assert_eq!(body["data"]["batch"]["source_timeout_ms"], 7000);
+        assert_eq!(body["data"]["batch"]["budget_ms"], 50000);
+        assert_eq!(body["data"]["batch"]["job_deadline_secs"], 300);
+
+        let (status, _, _) = call(
+            &app,
+            Method::DELETE,
+            &format!("{SCHEDULES}/{schedule_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body, _) = call(&app, Method::GET, SCHEDULES, None).await;
+        assert!(body["data"]["items"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn schedule_rejects_invalid_expression_and_client() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        let app = crate::api::router(state);
+        let base = json!({
+            "client_ids": [client_id],
+            "source_timeout_ms": 5000,
+            "budget_ms": 60000,
+            "job_deadline_secs": 180,
+            "expression": "not a cron",
+        });
+
+        let (status, body, _) = call(&app, Method::POST, SCHEDULES, Some(base)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["field"], "expression");
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            SCHEDULES,
+            Some(json!({
+                "client_ids": [999],
+                "source_timeout_ms": 5000,
+                "budget_ms": 60000,
+                "job_deadline_secs": 180,
+                "expression": "0 */30 * * * *",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["field"], "client_ids");
     }
 
     #[tokio::test]

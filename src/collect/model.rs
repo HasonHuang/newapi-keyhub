@@ -272,6 +272,26 @@ pub struct CollectBatch {
     pub note: Option<String>,
 }
 
+/// One recurring batch template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectBatchSchedule {
+    pub id: i64,
+    pub label: Option<String>,
+    pub client_ids: Vec<i64>,
+    pub source_keys: Option<Vec<String>>,
+    pub source_timeout_ms: u64,
+    pub budget_ms: u64,
+    pub job_deadline_secs: u64,
+    pub expression: String,
+    pub enabled: bool,
+    pub last_batch_id: Option<i64>,
+    pub last_run_ms: Option<i64>,
+    pub last_skipped_at_ms: Option<i64>,
+    pub last_skip_reason: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// One job that asks one client to collect sources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectJob {

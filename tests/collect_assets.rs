@@ -170,6 +170,15 @@ fn collect_js_has_batch_parameter_fields() {
     assert!(assets::COLLECT_JS.contains("adminApi('/collect/settings')"));
 }
 
+#[test]
+fn collect_js_has_schedule_panel() {
+    for text in ["定时采集", "新增定时采集", "周期表达式", "上次跳过"] {
+        assert!(assets::COLLECT_JS.contains(text), "missing {text}");
+    }
+    assert!(assets::COLLECT_JS.contains("/collect/schedules"));
+    assert!(assets::COLLECT_JS.contains("collectClientPicker"));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()
