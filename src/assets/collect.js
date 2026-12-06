@@ -244,14 +244,14 @@ async function mountClients(root) {
   table.append(collectEl('caption', 'sr-only', '采集客户端'));
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['名称', 'slug', '状态', '版本', '最近上报', '轮询间隔', '操作'].forEach((label) => {
+  ['名称', 'slug', '状态', '版本', '最近上报', '操作'].forEach((label) => {
     const th = collectEl('th', '', label);
     th.scope = 'col';
     headRow.append(th);
   });
   thead.append(headRow);
   const tbody = document.createElement('tbody');
-  tbody.append(collectPlaceholderRow(7, '加载中…'));
+  tbody.append(collectPlaceholderRow(6, '加载中…'));
   table.append(thead, tbody);
   scroll.append(table);
   panel.append(panelHead, scroll);
@@ -262,14 +262,14 @@ async function mountClients(root) {
     if (mountSeq !== collectClientsMount) return;
     setBusy(refreshButton, true);
     refreshButton.setAttribute('aria-busy', 'true');
-    tbody.replaceChildren(collectPlaceholderRow(7, '加载中…'));
+    tbody.replaceChildren(collectPlaceholderRow(6, '加载中…'));
     let clients;
     try {
       clients = await adminApi('/collect/clients');
     } catch (err) {
       if (mountSeq !== collectClientsMount) return;
       if (err instanceof ApiError && err.status === 401) return;
-      tbody.replaceChildren(collectPlaceholderRow(7, err.message || '加载失败。', 'form-error'));
+      tbody.replaceChildren(collectPlaceholderRow(6, err.message || '加载失败。', 'form-error'));
       countLabel.textContent = '加载失败。';
       return;
     } finally {
@@ -280,7 +280,7 @@ async function mountClients(root) {
     }
     if (mountSeq !== collectClientsMount) return;
     if (!Array.isArray(clients) || clients.length === 0) {
-      tbody.replaceChildren(collectPlaceholderRow(7, '暂无采集客户端。'));
+      tbody.replaceChildren(collectPlaceholderRow(6, '暂无采集客户端。'));
       countLabel.textContent = '共 0 个客户端。';
       return;
     }
@@ -305,7 +305,6 @@ function renderClientRow(client, root, refresh) {
     })(),
     collectTextCell(client.agent_version || '—'),
     collectTextCell(collectTime(client.last_seen_ms)),
-    collectTextCell(`${client.poll_interval_secs} 秒`),
   );
 
   const actions = document.createElement('td');
@@ -512,20 +511,6 @@ function collectClientEditForm(root, client) {
   nameInput.value = client.name;
   nameField.append(nameLabel, nameInput);
 
-  const pollField = collectEl('div', 'field');
-  const pollLabel = collectEl('label', '', '轮询间隔（秒）');
-  pollLabel.htmlFor = 'collect-client-poll';
-  const pollInput = document.createElement('input');
-  pollInput.id = 'collect-client-poll';
-  pollInput.name = 'poll_interval_secs';
-  pollInput.type = 'number';
-  pollInput.min = '5';
-  pollInput.max = '3600';
-  pollInput.step = '1';
-  pollInput.value = String(client.poll_interval_secs);
-  pollField.append(pollLabel, pollInput);
-  pollField.append(collectEl('p', 'field-hint', '范围 5 到 3600 秒。'));
-
   const statusField = collectEl('div', 'field');
   const statusLabel = collectEl('label', '', '状态');
   statusLabel.htmlFor = 'collect-client-status';
@@ -557,7 +542,7 @@ function collectClientEditForm(root, client) {
     statusField.append(statusLabel, statusSelect);
   }
 
-  row.append(nameField, pollField, statusField);
+  row.append(nameField, statusField);
 
   const errorNode = collectEl('p', 'field-error', '');
   errorNode.id = 'collect-client-edit-error';
@@ -571,12 +556,10 @@ function collectClientEditForm(root, client) {
   form.append(row, errorNode, actions);
 
   async function save() {
-    const interval = Number.parseInt(pollInput.value, 10);
     errorNode.hidden = true;
     setBusy(submitButton, true);
     const body = {
       name: nameInput.value.trim(),
-      poll_interval_secs: Number.isFinite(interval) ? interval : 0,
     };
     if (client.status !== 'revoked') {
       body.status = statusSelect.value;

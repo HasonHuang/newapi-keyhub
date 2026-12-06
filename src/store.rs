@@ -147,7 +147,6 @@ CREATE TABLE collect_clients (
     status             TEXT    NOT NULL DEFAULT 'active'
                                CHECK (status IN ('active','disabled','revoked')),
     agent_version      TEXT,
-    poll_interval_secs INTEGER NOT NULL DEFAULT 30,
     last_seen_ms       INTEGER,
     last_success_ms    INTEGER,
     last_error_code    TEXT,

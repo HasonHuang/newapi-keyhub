@@ -114,7 +114,6 @@ impl Db {
         &self,
         client_id: i64,
         name: Option<&str>,
-        poll_interval_secs: Option<i64>,
         status: Option<ClientStatus>,
         now_ms: i64,
     ) -> Result<Option<CollectClient>> {
@@ -123,16 +122,15 @@ impl Db {
             conn.execute(
                 "UPDATE collect_clients
                     SET name = COALESCE(?2, name),
-                        poll_interval_secs = COALESCE(?3, poll_interval_secs),
-                        status = COALESCE(?4, status),
+                        status = COALESCE(?3, status),
                         revoked_at_ms = CASE
-                            WHEN ?4 = 'revoked' THEN COALESCE(revoked_at_ms, ?5)
-                            WHEN ?4 IS NOT NULL THEN NULL
+                            WHEN ?3 = 'revoked' THEN COALESCE(revoked_at_ms, ?4)
+                            WHEN ?3 IS NOT NULL THEN NULL
                             ELSE revoked_at_ms
                         END,
-                        updated_at_ms = ?5
+                        updated_at_ms = ?4
                   WHERE id = ?1",
-                params![client_id, name, poll_interval_secs, status, now_ms],
+                params![client_id, name, status, now_ms],
             )?;
             Ok(conn
                 .query_row(
@@ -1223,7 +1221,6 @@ fn map_collect_client(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectClient
         // Fail closed if an unknown status ever reaches storage.
         status: ClientStatus::parse(&status).unwrap_or(ClientStatus::Revoked),
         agent_version: row.get("agent_version")?,
-        poll_interval_secs: row.get("poll_interval_secs")?,
         last_seen_ms: row.get("last_seen_ms")?,
         last_success_ms: row.get("last_success_ms")?,
         last_error_code: row.get("last_error_code")?,

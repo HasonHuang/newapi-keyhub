@@ -89,7 +89,6 @@ pub struct CreateClientResponse {
 #[derive(Deserialize)]
 pub struct UpdateClientRequest {
     pub name: Option<String>,
-    pub poll_interval_secs: Option<i64>,
     pub status: Option<String>,
 }
 
@@ -271,7 +270,7 @@ async fn patch_collect_client(
     body: Result<Json<UpdateClientRequest>, JsonRejection>,
 ) -> ApiResult<CollectClient> {
     let request = json_body(body)?;
-    if request.name.is_none() && request.poll_interval_secs.is_none() && request.status.is_none() {
+    if request.name.is_none() && request.status.is_none() {
         return Err(ApiError::bad_request("At least one field is required."));
     }
     let name = request
@@ -279,22 +278,11 @@ async fn patch_collect_client(
         .as_deref()
         .map(validate_client_name)
         .transpose()?;
-    if let Some(poll) = request.poll_interval_secs
-        && !(5..=3600).contains(&poll)
-    {
-        return Err(
-            ApiError::bad_request("poll_interval_secs must be in 5..=3600.")
-                .with_field("poll_interval_secs"),
-        );
-    }
     let status = parse_client_status(request.status.as_deref())?;
 
     let mut fields = Vec::new();
     if name.is_some() {
         fields.push("name");
-    }
-    if request.poll_interval_secs.is_some() {
-        fields.push("poll_interval_secs");
     }
     if status.is_some() {
         fields.push("status");
@@ -302,13 +290,7 @@ async fn patch_collect_client(
 
     let client = state
         .db
-        .update_collect_client(
-            client_id,
-            name.as_deref(),
-            request.poll_interval_secs,
-            status,
-            crate::now_ms(),
-        )
+        .update_collect_client(client_id, name.as_deref(), status, crate::now_ms())
         .map_err(store_error)?
         .ok_or_else(|| ApiError::not_found("Client not found."))?;
     insert_event(
@@ -1335,7 +1317,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("{CLIENTS}/{client_id}"),
-            Some(json!({"poll_interval_secs": 60})),
+            Some(json!({"name": "A2"})),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
