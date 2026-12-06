@@ -10,6 +10,14 @@ use crate::collect::settings::CollectSettings;
 use crate::collect::store::new_job_uid;
 use crate::store::Db;
 
+/// Optional per-batch overrides for collect timing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchOverrides {
+    pub source_timeout_ms: Option<u64>,
+    pub budget_ms: Option<u64>,
+    pub job_deadline_secs: Option<u64>,
+}
+
 /// Input values for one manual or scheduled batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewBatch {
@@ -19,6 +27,7 @@ pub struct NewBatch {
     pub trigger: CollectTrigger,
     pub parent_batch_id: Option<i64>,
     pub requested_by: Option<String>,
+    pub overrides: BatchOverrides,
 }
 
 /// One client that the batch did not turn into a job.
@@ -52,6 +61,15 @@ pub fn create_batch(
         .filter(|id| seen.insert(*id))
         .collect();
     let clients_total = client_ids.len() as i64;
+    let source_timeout_ms = input
+        .overrides
+        .source_timeout_ms
+        .unwrap_or(settings.source_timeout_ms);
+    let budget_ms = input.overrides.budget_ms.unwrap_or(settings.budget_ms);
+    let deadline_secs = input
+        .overrides
+        .job_deadline_secs
+        .unwrap_or(settings.job_deadline_secs);
 
     // Read phase. Decide the job set and the skip reasons.
     let mut planned: Vec<(i64, Vec<RequestedSource>)> = Vec::new();
@@ -112,7 +130,7 @@ pub fn create_batch(
                 source_key: source.source_key,
                 ingest_source: source.ingest_source,
                 models: source.models,
-                timeout_ms: settings.source_timeout_ms,
+                timeout_ms: source_timeout_ms,
             })
             .collect();
         planned.push((client_id, requested_sources));
@@ -125,8 +143,8 @@ pub fn create_batch(
             "INSERT INTO collect_batches
                 (label, trigger, status, parent_batch_id, requested_by,
                  clients_total, clients_ok, clients_failed, clients_skipped,
-                 created_at_ms)
-             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, 0, 0, ?6, ?7)",
+                 source_timeout_ms, budget_ms, job_deadline_secs, created_at_ms)
+             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10)",
             params![
                 input.label,
                 input.trigger.as_str(),
@@ -134,26 +152,30 @@ pub fn create_batch(
                 input.requested_by,
                 clients_total,
                 clients_skipped,
+                source_timeout_ms as i64,
+                budget_ms as i64,
+                deadline_secs as i64,
                 now_ms,
             ],
         )?;
         let batch_id = tx.last_insert_rowid();
 
-        let deadline_at_ms = now_ms + (settings.job_deadline_secs as i64) * 1_000;
+        let deadline_at_ms = now_ms + (deadline_secs as i64) * 1_000;
         for (client_id, requested_sources) in &planned {
             let requested_sources = serde_json::to_string(requested_sources)?;
             tx.execute(
                 "INSERT INTO collect_jobs
                     (job_uid, batch_id, client_id, trigger, status,
-                     requested_sources, attempt, created_at_ms, delivered_at_ms,
-                     deadline_at_ms, finished_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, NULL, ?7, NULL)",
+                     requested_sources, attempt, budget_ms, created_at_ms,
+                     delivered_at_ms, deadline_at_ms, finished_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, ?7, NULL, ?8, NULL)",
                 params![
                     new_job_uid(),
                     batch_id,
                     client_id,
                     input.trigger.as_str(),
                     requested_sources,
+                    budget_ms as i64,
                     now_ms,
                     deadline_at_ms,
                 ],
@@ -344,6 +366,7 @@ mod tests {
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             requested_by: None,
+            overrides: BatchOverrides::default(),
         }
     }
 
@@ -401,6 +424,7 @@ mod tests {
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 requested_by: Some("admin".into()),
+                overrides: BatchOverrides::default(),
             },
             &settings,
             100,
@@ -598,6 +622,48 @@ mod tests {
         );
         assert_eq!(creation.batch.status, BatchStatus::Queued);
         assert_eq!(creation.batch.started_at_ms, None);
+    }
+
+    #[test]
+    fn create_batch_uses_overrides() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let mut input = manual_batch(vec![client.id]);
+        input.overrides = BatchOverrides {
+            source_timeout_ms: Some(7_000),
+            budget_ms: Some(50_000),
+            job_deadline_secs: Some(300),
+        };
+        let creation = create_batch(&db, &input, &settings, 1_000).unwrap();
+        let job = &creation.jobs[0];
+        assert_eq!(job.deadline_at_ms, 301_000);
+        assert_eq!(job.budget_ms, 50_000);
+        assert_eq!(job.requested_sources[0].timeout_ms, 7_000);
+        assert_eq!(creation.batch.source_timeout_ms, 7_000);
+        assert_eq!(creation.batch.budget_ms, 50_000);
+        assert_eq!(creation.batch.job_deadline_secs, 300);
+    }
+
+    #[test]
+    fn create_batch_defaults_to_settings() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings {
+            source_timeout_ms: 4_000,
+            budget_ms: 45_000,
+            job_deadline_secs: 240,
+            ..Default::default()
+        };
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client.id, "x");
+        let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 1_000).unwrap();
+        assert_eq!(creation.jobs[0].requested_sources[0].timeout_ms, 4_000);
+        assert_eq!(creation.jobs[0].budget_ms, 45_000);
+        assert_eq!(creation.jobs[0].deadline_at_ms, 241_000);
+        assert_eq!(creation.batch.source_timeout_ms, 4_000);
+        assert_eq!(creation.batch.budget_ms, 45_000);
+        assert_eq!(creation.batch.job_deadline_secs, 240);
     }
 
     #[test]

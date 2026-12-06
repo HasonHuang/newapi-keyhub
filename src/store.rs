@@ -191,6 +191,9 @@ CREATE TABLE collect_batches (
     clients_ok      INTEGER NOT NULL DEFAULT 0,
     clients_failed  INTEGER NOT NULL DEFAULT 0,
     clients_skipped INTEGER NOT NULL DEFAULT 0,
+    source_timeout_ms INTEGER NOT NULL,
+    budget_ms         INTEGER NOT NULL,
+    job_deadline_secs INTEGER NOT NULL,
     created_at_ms   INTEGER NOT NULL,
     started_at_ms   INTEGER,
     finished_at_ms  INTEGER,
@@ -213,6 +216,7 @@ CREATE TABLE collect_jobs (
     requested_sources  TEXT    NOT NULL DEFAULT '[]',
                                -- JSON array; elements hold source_key/ingest_source/models/timeout_ms
     attempt            INTEGER NOT NULL DEFAULT 1,
+    budget_ms          INTEGER NOT NULL,
     created_at_ms      INTEGER NOT NULL,
     delivered_at_ms    INTEGER,
     deadline_at_ms     INTEGER NOT NULL,
@@ -277,6 +281,26 @@ CREATE TABLE collect_schedules (
     updated_at_ms  INTEGER NOT NULL,
     UNIQUE (client_id, expression)
 );
+
+CREATE TABLE collect_batch_schedules (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    label              TEXT,
+    client_ids         TEXT    NOT NULL,
+    source_keys        TEXT,
+    source_timeout_ms  INTEGER NOT NULL,
+    budget_ms          INTEGER NOT NULL,
+    job_deadline_secs  INTEGER NOT NULL,
+    expression         TEXT    NOT NULL,
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    last_batch_id      INTEGER REFERENCES collect_batches(id) ON DELETE SET NULL,
+    last_run_ms        INTEGER,
+    last_skipped_at_ms INTEGER,
+    last_skip_reason   TEXT,
+    created_at_ms      INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL
+);
+CREATE INDEX ix_collect_batch_schedules_enabled
+    ON collect_batch_schedules(enabled);
 "#;
 
 #[derive(Debug, Clone, Default)]
@@ -1994,6 +2018,7 @@ mod tests {
             "collect_job_items",
             "collect_events",
             "collect_schedules",
+            "collect_batch_schedules",
         ] {
             let n: i64 = conn
                 .query_row(
@@ -2003,6 +2028,21 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(n, 1, "missing table {table}");
+        }
+        for (table, column) in [
+            ("collect_batches", "source_timeout_ms"),
+            ("collect_batches", "budget_ms"),
+            ("collect_batches", "job_deadline_secs"),
+            ("collect_jobs", "budget_ms"),
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                    [table, column],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing column {table}.{column}");
         }
     }
 

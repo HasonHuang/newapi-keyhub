@@ -15,7 +15,7 @@ use crate::collect::auth::{
     NewCollectClient, create_client as create_client_record, revoke_client as revoke_client_record,
     rotate_token as rotate_token_record,
 };
-use crate::collect::batch::{BatchCreation, NewBatch, create_batch};
+use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
 use crate::collect::model::{
     BatchStatus, ClientStatus, CollectBatch, CollectClient, CollectJob, CollectJobItem,
     CollectSource, CollectTrigger, JobStatus, NewCollectEvent,
@@ -104,6 +104,9 @@ pub struct CreateBatchRequest {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
     pub source_keys: Option<Vec<String>>,
+    pub source_timeout_ms: Option<u64>,
+    pub budget_ms: Option<u64>,
+    pub job_deadline_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -399,6 +402,7 @@ async fn create_collect_batch(
             ApiError::bad_request("At most 1000 client ids are allowed.").with_field("client_ids"),
         );
     }
+    let overrides = validate_batch_overrides(&request)?;
     let label = validate_batch_label(request.label)?;
     check_batch_rate_limit(&state)?;
     let settings = CollectSettings::load(&state.db).map_err(ApiError::internal)?;
@@ -411,6 +415,7 @@ async fn create_collect_batch(
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             requested_by: Some("admin".to_string()),
+            overrides,
         },
         &settings,
         crate::now_ms(),
@@ -513,6 +518,11 @@ async fn retry_collect_batch(
             trigger: CollectTrigger::Retry,
             parent_batch_id: Some(parent.id),
             requested_by: Some("admin".to_string()),
+            overrides: BatchOverrides {
+                source_timeout_ms: Some(parent.source_timeout_ms),
+                budget_ms: Some(parent.budget_ms),
+                job_deadline_secs: Some(parent.job_deadline_secs),
+            },
         },
         &settings,
         crate::now_ms(),
@@ -655,6 +665,41 @@ fn check_batch_rate_limit(state: &AppState) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+fn validate_batch_overrides(request: &CreateBatchRequest) -> Result<BatchOverrides, ApiError> {
+    use crate::collect::settings::{
+        BUDGET_MS_RANGE, JOB_DEADLINE_SECS_RANGE, SOURCE_TIMEOUT_MS_RANGE,
+    };
+
+    if let Some(value) = request.source_timeout_ms
+        && !SOURCE_TIMEOUT_MS_RANGE.contains(&value)
+    {
+        return Err(
+            ApiError::bad_request("source_timeout_ms must be in 1..=30000.")
+                .with_field("source_timeout_ms"),
+        );
+    }
+    if let Some(value) = request.budget_ms
+        && !BUDGET_MS_RANGE.contains(&value)
+    {
+        return Err(
+            ApiError::bad_request("budget_ms must be in 1000..=300000.").with_field("budget_ms")
+        );
+    }
+    if let Some(value) = request.job_deadline_secs
+        && !JOB_DEADLINE_SECS_RANGE.contains(&value)
+    {
+        return Err(
+            ApiError::bad_request("job_deadline_secs must be in 60..=4200.")
+                .with_field("job_deadline_secs"),
+        );
+    }
+    Ok(BatchOverrides {
+        source_timeout_ms: request.source_timeout_ms,
+        budget_ms: request.budget_ms,
+        job_deadline_secs: request.job_deadline_secs,
+    })
 }
 
 fn validate_batch_label(raw: Option<String>) -> Result<Option<String>, ApiError> {
@@ -804,7 +849,9 @@ mod tests {
     use crate::collect::auth::{
         NewCollectClient, authenticate, create_client as create_client_record,
     };
-    use crate::collect::batch::{BatchCreation, NewBatch, create_batch, recompute_batch};
+    use crate::collect::batch::{
+        BatchCreation, BatchOverrides, NewBatch, create_batch, recompute_batch,
+    };
     use crate::collect::model::{
         BatchStatus, CollectTrigger, JobStatus, NewCollectEvent, RequestedSource,
     };
@@ -890,6 +937,7 @@ mod tests {
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             requested_by: Some("admin".into()),
+            overrides: BatchOverrides::default(),
         }
     }
 
@@ -1501,6 +1549,66 @@ mod tests {
             .expect("batch_retried event must exist");
         assert_eq!(retried.batch_id, child["id"].as_i64());
         assert_eq!(retried.detail, format!("parent={}", creation.batch.id));
+    }
+
+    #[tokio::test]
+    async fn create_batch_rejects_out_of_range_overrides() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_source(&db, client_id, "x");
+        let app = crate::api::router(state);
+
+        for (field, value) in [
+            ("source_timeout_ms", json!(0)),
+            ("budget_ms", json!(999)),
+            ("job_deadline_secs", json!(59)),
+        ] {
+            let mut request = json!({"client_ids": [client_id]});
+            request[field] = value;
+            let (status, body, _) = call(&app, Method::POST, BATCHES, Some(request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+            assert_eq!(body["error"]["field"], field);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_inherits_batch_overrides() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (first, _) = seed_client(&db, "cli_a", "A");
+        let (second, _) = seed_client(&db, "cli_b", "B");
+        enable_source(&db, first, "x");
+        enable_source(&db, second, "x");
+        let mut input = manual_batch(vec![first, second]);
+        input.overrides = BatchOverrides {
+            source_timeout_ms: Some(7_000),
+            budget_ms: Some(50_000),
+            job_deadline_secs: Some(300),
+        };
+        let mut creation = create_batch(&db, &input, &CollectSettings::default(), 5_000).unwrap();
+        db.finish_collect_job(creation.jobs[0].id, JobStatus::Succeeded, 6_000)
+            .unwrap();
+        db.finish_collect_job(creation.jobs[1].id, JobStatus::Failed, 6_000)
+            .unwrap();
+        creation.batch = recompute_batch(&db, creation.batch.id, 7_000).unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/retry", creation.batch.id),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let child = &body["data"]["batch"];
+        assert_eq!(child["source_timeout_ms"], 7_000);
+        assert_eq!(child["budget_ms"], 50_000);
+        assert_eq!(child["job_deadline_secs"], 300);
+        let jobs = body["data"]["jobs"].as_array().unwrap();
+        assert_eq!(jobs[0]["budget_ms"], 50_000);
     }
 
     #[tokio::test]

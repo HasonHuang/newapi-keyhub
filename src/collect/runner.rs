@@ -44,7 +44,7 @@ pub fn take_next_job(
         if remaining_ms <= 0 {
             return Ok(None);
         }
-        let budget_ms = settings.budget_ms.min(remaining_ms as u64);
+        let budget_ms = candidate.budget_ms.min(remaining_ms as u64);
         if budget_ms == 0 {
             return Ok(None);
         }
@@ -137,7 +137,7 @@ mod tests {
 
     use super::*;
     use crate::collect::auth::{NewCollectClient, create_client};
-    use crate::collect::batch::{BatchCreation, NewBatch, create_batch};
+    use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
     use crate::collect::model::{BatchStatus, CollectTrigger, ItemStatus, JobStatus};
     use crate::collect::source::CollectSourcePatch;
 
@@ -186,6 +186,7 @@ mod tests {
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 requested_by: None,
+                overrides: BatchOverrides::default(),
             },
             settings,
             now_ms,
@@ -458,6 +459,7 @@ mod tests {
                 client,
                 CollectTrigger::Manual,
                 &creation.jobs[0].requested_sources,
+                settings.budget_ms,
                 180_000,
                 0,
             )
@@ -547,6 +549,40 @@ mod tests {
         assert_eq!(recomputed.status, BatchStatus::Partial);
         assert_eq!(recomputed.clients_ok, 1);
         assert_eq!(recomputed.clients_failed, 1);
+    }
+
+    #[test]
+    fn take_next_job_uses_job_budget() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_source(&db, client, "a");
+        let creation = create_batch(
+            &db,
+            &NewBatch {
+                label: None,
+                client_ids: vec![client],
+                source_keys: None,
+                trigger: CollectTrigger::Manual,
+                parent_batch_id: None,
+                requested_by: None,
+                overrides: BatchOverrides {
+                    source_timeout_ms: None,
+                    budget_ms: Some(20_000),
+                    job_deadline_secs: None,
+                },
+            },
+            &settings,
+            0,
+        )
+        .unwrap();
+
+        let deliverable = take_next_job(&db, client, &["a".into()], &settings, 1_000)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(deliverable.job.id, creation.jobs[0].id);
+        assert_eq!(deliverable.budget_ms, 20_000);
     }
 
     #[test]

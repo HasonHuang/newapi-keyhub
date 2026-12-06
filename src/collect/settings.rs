@@ -14,6 +14,10 @@ const KEY_OFFLINE_AFTER_SECS: &str = "collect_offline_after_secs";
 const KEY_REDELIVER_AFTER_SECS: &str = "collect_redeliver_after_secs";
 const KEY_RESULT_GRACE_SECS: &str = "collect_result_grace_secs";
 
+pub const SOURCE_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 1..=30_000;
+pub const BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 1_000..=300_000;
+pub const JOB_DEADLINE_SECS_RANGE: std::ops::RangeInclusive<u64> = 60..=4_200;
+
 /// Runtime settings for the collect feature.
 ///
 /// Values live in the `settings` table as text. Missing or bad values fall
@@ -143,13 +147,13 @@ impl CollectSettings {
                 "must be in 0..=25000",
             ));
         }
-        if !(1..=30_000).contains(&self.source_timeout_ms) {
+        if !SOURCE_TIMEOUT_MS_RANGE.contains(&self.source_timeout_ms) {
             return Err(ValidationError::new(
                 KEY_SOURCE_TIMEOUT_MS,
                 "must be in 1..=30000",
             ));
         }
-        if !(1_000..=300_000).contains(&self.budget_ms) {
+        if !BUDGET_MS_RANGE.contains(&self.budget_ms) {
             return Err(ValidationError::new(
                 KEY_BUDGET_MS,
                 "must be in 1000..=300000",
@@ -161,7 +165,7 @@ impl CollectSettings {
                 "must be in 1..=8",
             ));
         }
-        if !(60..=4_200).contains(&self.job_deadline_secs) {
+        if !JOB_DEADLINE_SECS_RANGE.contains(&self.job_deadline_secs) {
             return Err(ValidationError::new(
                 KEY_JOB_DEADLINE_SECS,
                 "must be in 60..=4200",

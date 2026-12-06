@@ -368,7 +368,7 @@ mod tests {
 
     use super::*;
     use crate::collect::auth::{NewCollectClient, create_client};
-    use crate::collect::batch::{NewBatch, create_batch};
+    use crate::collect::batch::{BatchOverrides, NewBatch, create_batch};
     use crate::collect::model::{ClientStatus, CollectTrigger, JobStatus};
     use crate::collect::source::CollectSourcePatch;
     use crate::config::Config;
@@ -428,6 +428,7 @@ mod tests {
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 requested_by: None,
+                overrides: BatchOverrides::default(),
             },
             &CollectSettings::default(),
             crate::now_ms(),

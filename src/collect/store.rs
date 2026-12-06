@@ -24,6 +24,9 @@ pub(crate) struct NewCollectBatchRow {
     pub clients_ok: i64,
     pub clients_failed: i64,
     pub clients_skipped: i64,
+    pub source_timeout_ms: u64,
+    pub budget_ms: u64,
+    pub job_deadline_secs: u64,
     pub created_at_ms: i64,
     pub note: Option<String>,
 }
@@ -414,8 +417,9 @@ impl Db {
                 "INSERT INTO collect_batches
                     (label, trigger, status, parent_batch_id, requested_by,
                      clients_total, clients_ok, clients_failed, clients_skipped,
+                     source_timeout_ms, budget_ms, job_deadline_secs,
                      created_at_ms, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     row.label,
                     row.trigger.as_str(),
@@ -426,6 +430,9 @@ impl Db {
                     row.clients_ok,
                     row.clients_failed,
                     row.clients_skipped,
+                    row.source_timeout_ms as i64,
+                    row.budget_ms as i64,
+                    row.job_deadline_secs as i64,
                     row.created_at_ms,
                     row.note,
                 ],
@@ -447,6 +454,7 @@ impl Db {
         client_id: i64,
         trigger: CollectTrigger,
         requested_sources: &[RequestedSource],
+        budget_ms: u64,
         deadline_at_ms: i64,
         now_ms: i64,
     ) -> Result<CollectJob> {
@@ -456,15 +464,16 @@ impl Db {
             conn.execute(
                 "INSERT INTO collect_jobs
                     (job_uid, batch_id, client_id, trigger, status,
-                     requested_sources, attempt, created_at_ms, delivered_at_ms,
-                     deadline_at_ms, finished_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, NULL, ?7, NULL)",
+                     requested_sources, attempt, budget_ms, created_at_ms,
+                     delivered_at_ms, deadline_at_ms, finished_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, ?7, NULL, ?8, NULL)",
                 params![
                     job_uid,
                     batch_id,
                     client_id,
                     trigger.as_str(),
                     requested_sources,
+                    budget_ms as i64,
                     now_ms,
                     deadline_at_ms,
                 ],
@@ -1095,6 +1104,11 @@ fn fingerprint(key: &str) -> String {
         .collect()
 }
 
+fn get_u64(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(name)?;
+    Ok(value.max(0) as u64)
+}
+
 fn map_collect_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatch> {
     let trigger: String = row.get("trigger")?;
     let status: String = row.get("status")?;
@@ -1109,6 +1123,9 @@ fn map_collect_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatch> 
         clients_ok: row.get("clients_ok")?,
         clients_failed: row.get("clients_failed")?,
         clients_skipped: row.get("clients_skipped")?,
+        source_timeout_ms: get_u64(row, "source_timeout_ms")?,
+        budget_ms: get_u64(row, "budget_ms")?,
+        job_deadline_secs: get_u64(row, "job_deadline_secs")?,
         created_at_ms: row.get("created_at_ms")?,
         started_at_ms: row.get("started_at_ms")?,
         finished_at_ms: row.get("finished_at_ms")?,
@@ -1129,6 +1146,7 @@ fn map_collect_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectJob> {
         status: JobStatus::parse(&status).unwrap_or(JobStatus::Failed),
         requested_sources: parse_requested_sources(row.get("requested_sources")?)?,
         attempt: row.get("attempt")?,
+        budget_ms: get_u64(row, "budget_ms")?,
         created_at_ms: row.get("created_at_ms")?,
         delivered_at_ms: row.get("delivered_at_ms")?,
         deadline_at_ms: row.get("deadline_at_ms")?,
