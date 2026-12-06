@@ -161,6 +161,15 @@ fn collect_css_fixes_spacing_and_checkboxes() {
     assert!(assets::INDEX_HTML.contains("class=\"collect-view\""));
 }
 
+#[test]
+fn collect_js_has_batch_parameter_fields() {
+    for label in ["单来源超时（秒）", "任务总预算（秒）", "任务截止（秒）"] {
+        assert!(assets::COLLECT_JS.contains(label), "missing {label}");
+    }
+    assert!(assets::COLLECT_JS.contains("collectBatchParamFields"));
+    assert!(assets::COLLECT_JS.contains("adminApi('/collect/settings')"));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()

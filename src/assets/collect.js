@@ -121,6 +121,87 @@ function collectErrorText(err, fallback = '操作失败。') {
   return err.message || fallback;
 }
 
+function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect-batch') {
+  const wrap = collectEl('div', 'collect-batch-params');
+  const definitions = [
+    {
+      key: 'source_timeout_secs',
+      label: '单来源超时（秒）',
+      hint: '范围 1 到 30 秒。',
+      min: 1,
+      max: 30,
+      fallback: Math.round((Number(defaults.source_timeout_ms) || 5000) / 1000),
+    },
+    {
+      key: 'budget_secs',
+      label: '任务总预算（秒）',
+      hint: '范围 1 到 300 秒。',
+      min: 1,
+      max: 300,
+      fallback: Math.round((Number(defaults.budget_ms) || 60000) / 1000),
+    },
+    {
+      key: 'job_deadline_secs',
+      label: '任务截止（秒）',
+      hint: '范围 60 到 4200 秒。',
+      min: 60,
+      max: 4200,
+      fallback: Number(defaults.job_deadline_secs) || 180,
+    },
+  ];
+  const inputs = {};
+  definitions.forEach((definition) => {
+    const field = collectEl('div', 'field');
+    const label = collectEl('label', '', definition.label);
+    const id = `${idPrefix}-${definition.key}`;
+    label.htmlFor = id;
+    const input = document.createElement('input');
+    input.id = id;
+    input.name = definition.key;
+    input.type = 'number';
+    input.min = String(definition.min);
+    input.max = String(definition.max);
+    input.step = '1';
+    input.inputMode = 'numeric';
+    input.value = String(values[definition.key] ?? definition.fallback);
+    input.setAttribute('aria-describedby', `${id}-hint`);
+    const hint = collectEl('p', 'field-hint', definition.hint);
+    hint.id = `${id}-hint`;
+    field.append(label, input, hint);
+    inputs[definition.key] = input;
+    wrap.append(field);
+  });
+  wrap.append(
+    collectEl(
+      'p',
+      'collect-batch-params-hint',
+      '本次批次会保存这些值。之后修改全局设置不影响本次批次。',
+    ),
+  );
+
+  function read() {
+    const sourceSecs = Number.parseInt(inputs.source_timeout_secs.value, 10);
+    const budgetSecs = Number.parseInt(inputs.budget_secs.value, 10);
+    const deadlineSecs = Number.parseInt(inputs.job_deadline_secs.value, 10);
+    if (!Number.isInteger(sourceSecs) || sourceSecs < 1 || sourceSecs > 30) {
+      throw new Error('单来源超时必须在 1 到 30 秒之间。');
+    }
+    if (!Number.isInteger(budgetSecs) || budgetSecs < 1 || budgetSecs > 300) {
+      throw new Error('任务总预算必须在 1 到 300 秒之间。');
+    }
+    if (!Number.isInteger(deadlineSecs) || deadlineSecs < 60 || deadlineSecs > 4200) {
+      throw new Error('任务截止必须在 60 到 4200 秒之间。');
+    }
+    return {
+      source_timeout_ms: sourceSecs * 1000,
+      budget_ms: budgetSecs * 1000,
+      job_deadline_secs: deadlineSecs,
+    };
+  }
+
+  return { node: wrap, read };
+}
+
 /* ---------- Helpers ---------- */
 
 function collectEl(tag, className, text) {
@@ -194,6 +275,12 @@ function collectBoolBadge(value, trueLabel, falseLabel) {
 
 function collectJoin(values, separator = ', ') {
   return Array.isArray(values) && values.length ? values.join(separator) : '—';
+}
+
+function collectMillisAsSeconds(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? `${(value / 1000).toLocaleString()} 秒`
+    : '—';
 }
 
 function fmtTime(ms) {
@@ -843,13 +930,16 @@ async function mountBatches(root) {
 
   let clients;
   let batches;
+  let collectSettings = {};
   try {
     const results = await Promise.all([
       adminApi('/collect/clients'),
       adminApi('/collect/batches?limit=50&offset=0'),
+      adminApi('/collect/settings'),
     ]);
     clients = Array.isArray(results[0]) ? results[0] : [];
     batches = results[1] && Array.isArray(results[1].items) ? results[1].items : [];
+    collectSettings = results[2] && typeof results[2] === 'object' ? results[2] : {};
   } catch (err) {
     if (mountSeq !== collectBatchMount) return;
     if (err instanceof ApiError && err.status === 401) return;
@@ -910,6 +1000,8 @@ async function mountBatches(root) {
 
   grid.append(labelField, sourceField);
 
+  const batchParams = collectBatchParamFields(collectSettings, {}, 'collect-batch');
+
   const clientsField = collectEl('fieldset', 'collect-clients-fieldset');
   clientsField.append(collectEl('legend', '', '客户端'));
   const clientOptions = collectEl('div', 'collect-client-options');
@@ -944,7 +1036,7 @@ async function mountBatches(root) {
   const submitButton = button('创建批次', 'btn-primary', createBatch);
   formActions.append(submitButton);
 
-  form.append(grid, clientsField, errorNode, summaryNode, formActions);
+  form.append(grid, batchParams.node, clientsField, errorNode, summaryNode, formActions);
   createPanel.append(form);
 
   const listPanel = section('采集批次');
@@ -1042,6 +1134,14 @@ async function mountBatches(root) {
       .split(',')
       .map((value) => value.trim())
       .filter((value) => value.length > 0);
+    let overrides;
+    try {
+      overrides = batchParams.read();
+    } catch (validationError) {
+      errorNode.textContent = validationError.message;
+      errorNode.hidden = false;
+      return;
+    }
     setBusy(submitButton, true);
     try {
       const created = await adminApi('/collect/batches', {
@@ -1050,6 +1150,7 @@ async function mountBatches(root) {
           label: label || null,
           client_ids: clientIds,
           source_keys: sourceKeys.length ? sourceKeys : null,
+          ...overrides,
         },
       });
       const jobs = Array.isArray(created.jobs) ? created.jobs : [];
@@ -1141,6 +1242,15 @@ async function mountBatchDetail(root, id) {
   collectDefinition(infoList, '失败', String(batch.clients_failed));
   collectDefinition(infoList, '跳过', String(batch.clients_skipped));
   collectDefinition(infoList, '总数', String(batch.clients_total));
+  collectDefinition(infoList, '单来源超时', collectMillisAsSeconds(batch.source_timeout_ms));
+  collectDefinition(infoList, '任务总预算', collectMillisAsSeconds(batch.budget_ms));
+  collectDefinition(
+    infoList,
+    '任务截止',
+    typeof batch.job_deadline_secs === 'number'
+      ? `${batch.job_deadline_secs} 秒`
+      : '—',
+  );
   collectDefinition(infoList, '创建时间', fmtTime(batch.created_at_ms));
   collectDefinition(infoList, '完成时间', fmtTime(batch.finished_at_ms));
   if (batch.note) collectDefinition(infoList, '备注', collectBatchNote(batch.note));
