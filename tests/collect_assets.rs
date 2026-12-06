@@ -101,6 +101,13 @@ fn app_js_route_regex_has_view_and_id_groups() {
 }
 
 #[test]
+fn collect_js_shows_client_presence() {
+    assert!(assets::COLLECT_JS.contains("COLLECT_PRESENCE_LABELS"));
+    assert!(assets::COLLECT_JS.contains("在线状态"));
+    assert!(assets::COLLECT_JS.contains("采集中"));
+}
+
+#[test]
 fn collect_js_keeps_revoked_clients_revoked() {
     assert!(assets::COLLECT_JS.contains("client.status === 'revoked'"));
     assert!(assets::COLLECT_JS.contains("revokedOption"));

@@ -124,6 +124,9 @@ pub fn apply_result(
     // Store the provided items in request order.
     for item in &request.items {
         let source = snapshot[item.source_key.as_str()];
+        // A source can be unavailable at delivery and available at
+        // redelivery. The delivery-filter skip must not hide the later result.
+        db.remove_unavailable_collect_item(job.id, &item.source_key)?;
         match &item.status {
             ResultItemStatus::Ok => match item.key.as_deref() {
                 Some(key) => {
@@ -518,6 +521,31 @@ mod tests {
         assert_eq!(b.status, ItemStatus::Skipped);
         assert_eq!(b.error_code.as_deref(), Some("unavailable"));
         assert_eq!(b.created_at_ms, 3_001);
+    }
+
+    #[test]
+    fn redelivery_ingests_a_source_that_was_unavailable_at_first_delivery() {
+        let (state, db, client) = new_state();
+        enable_source(&db, client.id, "a", &["m"]);
+        enable_source(&db, client.id, "b", &["m"]);
+        let batch = new_batch(&db, vec![client.id], 3_000);
+        // The first delivery marks b skipped/unavailable because the client
+        // did not report it. The result upload then fails.
+        deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
+
+        // The client now reports b as available. The job is redelivered.
+        let redelivered = deliver_job(&db, batch.batch.id, client.id, &["a", "b"], 124_001);
+
+        let request = result_request(
+            &redelivered.job_uid,
+            vec![ok_item("a", "sk-a", &[]), ok_item("b", "sk-b", &[])],
+        );
+        let applied = apply_result(&state, &client, &request, 125_000).unwrap();
+
+        assert_eq!(applied.job_status, JobStatus::Succeeded);
+        let b = item_for(&applied.items, "b");
+        assert_eq!(b.status, ItemStatus::Success);
+        assert_eq!(active_keys(&db).len(), 2);
     }
 
     #[test]

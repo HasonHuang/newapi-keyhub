@@ -84,10 +84,18 @@ pub struct CreateClientRequest {
 }
 
 #[derive(Serialize)]
+pub struct CollectClientView {
+    #[serde(flatten)]
+    pub client: CollectClient,
+    pub presence: &'static str,
+}
+
+#[derive(Serialize)]
 pub struct CollectClientDetail {
     #[serde(flatten)]
     pub client: CollectClient,
     pub token_fingerprint: String,
+    pub presence: &'static str,
 }
 
 #[derive(Serialize)]
@@ -257,12 +265,32 @@ async fn put_collect_settings(
     Ok(ok(CollectSettingsView::from(settings)))
 }
 
-async fn list_collect_clients(State(state): State<AppState>) -> ApiResult<Vec<CollectClient>> {
+async fn list_collect_clients(State(state): State<AppState>) -> ApiResult<Vec<CollectClientView>> {
+    let settings = CollectSettings::load(&state.db).map_err(ApiError::internal)?;
     let clients = state
         .db
         .list_collect_clients()
         .map_err(ApiError::internal)?;
-    Ok(ok(clients))
+    let active: HashSet<i64> = state
+        .db
+        .collect_client_ids_with_active_job()
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .collect();
+    let now_ms = crate::now_ms();
+    let views = clients
+        .into_iter()
+        .map(|client| CollectClientView {
+            presence: client_presence(
+                &client,
+                active.contains(&client.id),
+                settings.offline_after_secs,
+                now_ms,
+            ),
+            client,
+        })
+        .collect();
+    Ok(ok(views))
 }
 
 async fn create_collect_client(
@@ -328,9 +356,22 @@ async fn get_collect_client(
         .collect_client_token_fingerprint(client_id)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("Client not found."))?;
+    let settings = CollectSettings::load(&state.db).map_err(ApiError::internal)?;
+    let has_active_job = state
+        .db
+        .collect_client_ids_with_active_job()
+        .map_err(ApiError::internal)?
+        .contains(&client_id);
+    let presence = client_presence(
+        &client,
+        has_active_job,
+        settings.offline_after_secs,
+        crate::now_ms(),
+    );
     Ok(ok(CollectClientDetail {
         client,
         token_fingerprint,
+        presence,
     }))
 }
 
@@ -349,6 +390,18 @@ async fn patch_collect_client(
         .map(validate_client_name)
         .transpose()?;
     let status = parse_client_status(request.status.as_deref())?;
+
+    let existing = state
+        .db
+        .collect_client(client_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Client not found."))?;
+    if existing.status == ClientStatus::Revoked && status.is_some() {
+        return Err(ApiError::conflict(
+            "client_revoked",
+            "A revoked client cannot change status.",
+        ));
+    }
 
     let mut fields = Vec::new();
     if name.is_some() {
@@ -1063,6 +1116,32 @@ fn parse_client_status(value: Option<&str>) -> Result<Option<ClientStatus>, ApiE
     }
 }
 
+/// A client is stale before it is offline. The spec sets this value.
+const STALE_AFTER_SECS: i64 = 120;
+
+/// One client presence value for the admin UI.
+fn client_presence(
+    client: &CollectClient,
+    has_active_job: bool,
+    offline_after_secs: u64,
+    now_ms: i64,
+) -> &'static str {
+    if has_active_job {
+        return "collecting";
+    }
+    let Some(last_seen_ms) = client.last_seen_ms else {
+        return "offline";
+    };
+    let age_ms = now_ms.saturating_sub(last_seen_ms);
+    if age_ms > offline_after_secs as i64 * 1_000 {
+        "offline"
+    } else if age_ms > STALE_AFTER_SECS * 1_000 {
+        "stale"
+    } else {
+        "online"
+    }
+}
+
 fn insert_event(
     state: &AppState,
     kind: &str,
@@ -1130,6 +1209,8 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tower::ServiceExt;
+
+    use super::client_presence;
 
     use crate::collect::auth::{
         NewCollectClient, authenticate, create_client as create_client_record,
@@ -1392,6 +1473,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_list_and_detail_report_presence() {
+        let state = test_state();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        db.touch_collect_client_seen(client_id, crate::now_ms())
+            .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(&app, Method::GET, CLIENTS, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"][0]["presence"], "online");
+
+        let (status, body, _) =
+            call(&app, Method::GET, &format!("{CLIENTS}/{client_id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["presence"], "online");
+    }
+
+    #[test]
+    fn presence_uses_active_job_and_last_seen_age() {
+        let state = test_state();
+        let (client_id, _) = seed_client(&state.db, "cli_a", "A");
+        let mut client = state.db.collect_client(client_id).unwrap().unwrap();
+        client.last_seen_ms = Some(10_000);
+
+        assert_eq!(client_presence(&client, false, 180, 10_000), "online");
+        assert_eq!(
+            client_presence(&client, false, 180, 10_000 + 120_001),
+            "stale"
+        );
+        assert_eq!(
+            client_presence(&client, false, 180, 10_000 + 180_001),
+            "offline"
+        );
+        assert_eq!(
+            client_presence(&client, false, 60, 10_000 + 61_000),
+            "offline"
+        );
+        assert_eq!(
+            client_presence(&client, true, 180, 10_000 + 999_999),
+            "collecting"
+        );
+
+        client.last_seen_ms = None;
+        assert_eq!(client_presence(&client, false, 180, 10_000), "offline");
+    }
+
+    #[tokio::test]
     async fn client_detail_shows_token_fingerprint_only() {
         let state = test_state();
         let db = state.db.clone();
@@ -1637,6 +1766,29 @@ mod tests {
         let (status, body, _) = call(&app, Method::POST, &format!("{path}/revoke"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["status"], "revoked");
+        assert!(authenticate(&db, &token).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn patch_cannot_restore_a_revoked_client() {
+        let state = test_state();
+        let db = state.db.clone();
+        let (client_id, token) = seed_client(&db, "cli_a", "A");
+        let app = crate::api::router(state);
+        let path = format!("{CLIENTS}/{client_id}");
+
+        let (status, body, _) = call(&app, Method::POST, &format!("{path}/revoke"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body, _) = call(
+            &app,
+            Method::PATCH,
+            &path,
+            Some(json!({"status": "active"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "client_revoked");
         assert!(authenticate(&db, &token).unwrap().is_none());
     }
 

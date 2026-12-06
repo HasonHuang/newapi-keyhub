@@ -15,6 +15,13 @@ const COLLECT_CLIENT_STATUS_LABELS = {
   revoked: '已吊销',
 };
 
+const COLLECT_PRESENCE_LABELS = {
+  online: '在线',
+  stale: '响应变慢',
+  offline: '离线',
+  collecting: '采集中',
+};
+
 const COLLECT_RUN_STATUS_LABELS = {
   queued: '排队中',
   running: '进行中',
@@ -323,6 +330,22 @@ function collectStatusBadge(status) {
   return collectEl('span', collectStatusClass(status), collectStatusLabel(status));
 }
 
+function collectPresenceLabel(presence) {
+  return collectLabel(COLLECT_PRESENCE_LABELS, presence);
+}
+
+function collectPresenceBadge(presence) {
+  let className = 'badge badge-neutral';
+  if (presence === 'online') {
+    className = 'badge badge-success';
+  } else if (presence === 'collecting') {
+    className = 'badge badge-info';
+  } else if (presence === 'stale') {
+    className = 'badge badge-warning';
+  }
+  return collectEl('span', className, collectPresenceLabel(presence));
+}
+
 function collectBoolBadge(value, trueLabel, falseLabel) {
   return collectEl(
     'span',
@@ -494,14 +517,14 @@ async function mountClients(root) {
   table.append(collectEl('caption', 'sr-only', '采集客户端'));
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['名称', '客户端标识', '状态', '客户端版本', '最近上报', '操作'].forEach((label) => {
+  ['名称', '客户端标识', '状态', '在线状态', '客户端版本', '最近上报', '操作'].forEach((label) => {
     const th = collectEl('th', '', label);
     th.scope = 'col';
     headRow.append(th);
   });
   thead.append(headRow);
   const tbody = document.createElement('tbody');
-  tbody.append(collectPlaceholderRow(6, '加载中…'));
+  tbody.append(collectPlaceholderRow(7, '加载中…'));
   table.append(thead, tbody);
   scroll.append(table);
   panel.append(panelHead, scroll);
@@ -512,14 +535,14 @@ async function mountClients(root) {
     if (mountSeq !== collectClientsMount) return;
     setBusy(refreshButton, true);
     refreshButton.setAttribute('aria-busy', 'true');
-    tbody.replaceChildren(collectPlaceholderRow(6, '加载中…'));
+    tbody.replaceChildren(collectPlaceholderRow(7, '加载中…'));
     let clients;
     try {
       clients = await adminApi('/collect/clients');
     } catch (err) {
       if (mountSeq !== collectClientsMount) return;
       if (err instanceof ApiError && err.status === 401) return;
-      tbody.replaceChildren(collectPlaceholderRow(6, collectErrorText(err, '加载失败。'), 'form-error'));
+      tbody.replaceChildren(collectPlaceholderRow(7, collectErrorText(err, '加载失败。'), 'form-error'));
       countLabel.textContent = '加载失败。';
       return;
     } finally {
@@ -530,7 +553,7 @@ async function mountClients(root) {
     }
     if (mountSeq !== collectClientsMount) return;
     if (!Array.isArray(clients) || clients.length === 0) {
-      tbody.replaceChildren(collectPlaceholderRow(6, '暂无采集客户端。'));
+      tbody.replaceChildren(collectPlaceholderRow(7, '暂无采集客户端。'));
       countLabel.textContent = '共 0 个客户端。';
       return;
     }
@@ -551,6 +574,11 @@ function renderClientRow(client, root, refresh) {
     (() => {
       const cell = document.createElement('td');
       cell.append(collectStatusBadge(client.status));
+      return cell;
+    })(),
+    (() => {
+      const cell = document.createElement('td');
+      cell.append(collectPresenceBadge(client.presence));
       return cell;
     })(),
     collectTextCell(client.agent_version || '—'),
@@ -722,6 +750,7 @@ function renderClientDetail(root, client, sources) {
   collectDefinition(infoList, '名称', client.name);
   collectDefinition(infoList, '客户端标识', client.slug);
   collectDefinition(infoList, '状态', collectStatusLabel(client.status));
+  collectDefinition(infoList, '在线状态', collectPresenceLabel(client.presence));
   collectDefinition(infoList, '客户端版本', client.agent_version || '—');
   collectDefinition(infoList, '最近上报', collectTime(client.last_seen_ms));
   collectDefinition(infoList, '最近成功', collectTime(client.last_success_ms));

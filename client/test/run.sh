@@ -274,7 +274,8 @@ assert_rc "7 stale lock" 0 "$RC"
 assert_file_contains "7 stale lock polls" "$CAPTURE_DIR/events.body" "POLL 10"
 assert_file_missing "7 stale lock is removed" "$LOCK_DIR"
 
-# 7b. Stale directory without the owner marker -> exit 6 and keep it.
+# 7b. Stale directory with a dead PID and no owner marker -> recover.
+# A crash between the PID write and the marker write must not block forever.
 start_case
 mkdir "$LOCK_DIR"
 sh -c 'exit 0' &
@@ -282,9 +283,9 @@ dead_pid=$!
 wait "$dead_pid" 2>/dev/null || true
 printf '%s\n' "$dead_pid" > "$LOCK_DIR/pid"
 run_agent
-assert_rc "7b foreign lock" 6 "$RC"
-assert_file_missing "7b foreign lock does not call server" "$CAPTURE_DIR/events.body"
-assert_dir_exists "7b foreign lock is kept" "$LOCK_DIR"
+assert_rc "7b stale lock without marker" 0 "$RC"
+assert_file_contains "7b stale lock without marker polls" "$CAPTURE_DIR/events.body" "POLL 10"
+assert_file_missing "7b stale lock without marker is removed" "$LOCK_DIR"
 
 # 8. Non-executable script -> permission_denied.
 start_case

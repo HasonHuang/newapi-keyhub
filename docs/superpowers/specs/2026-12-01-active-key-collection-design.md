@@ -460,6 +460,7 @@ END
 6. 有任务：
    - 用本次 `SOURCES` 过滤任务的 `requested_sources`。
    - 当前未上报的来源写入 `collect_job_items`，状态 `skipped`，错误码 `unavailable`。
+   - 该 `unavailable` 项不是最终结果。任务重投后，来源变为可用时，新的 `ITEM` 会替换它。
    - 如果过滤后没有来源，任务标记 `failed`，错误码 `no_available_sources`，继续检查下一个任务。
    - 否则标记 `delivered`，返回 `COLLECT`。
 7. 无任务：注册等待者，最多等待 `min(POLL, collect_poll_timeout_ms)`。

@@ -29,6 +29,7 @@ fn error(code: &'static str, message: impl Into<String>) -> ProtocolError {
 const MAX_AGENT_VERSION_LEN: usize = 64;
 const MAX_JOB_UID_LEN: usize = 128;
 const MAX_ITEMS: usize = 8;
+const MAX_SOURCES_PER_POLL: usize = 32;
 
 const ITEM_ERROR_CODES: [&str; 10] = [
     "not_found",
@@ -193,6 +194,14 @@ pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
                                 error("bad_request", format!("invalid SOURCES key: {cause}"))
                             })?;
                             if !keys.iter().any(|known| known == key) {
+                                if keys.len() >= MAX_SOURCES_PER_POLL {
+                                    return Err(error(
+                                        "bad_request",
+                                        format!(
+                                            "at most {MAX_SOURCES_PER_POLL} SOURCES keys are allowed"
+                                        ),
+                                    ));
+                                }
                                 keys.push(key.to_string());
                             }
                         }
@@ -651,6 +660,18 @@ mod tests {
     fn sources_with_invalid_key_are_rejected() {
         assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES a/b\nEND\n").is_err());
         assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES ok ../x\nEND\n").is_err());
+    }
+
+    #[test]
+    fn poll_rejects_too_many_sources() {
+        let keys: Vec<String> = (0..=MAX_SOURCES_PER_POLL)
+            .map(|index| format!("s{index}"))
+            .collect();
+        let body = format!("PROTOCOL 1\nCHECK\nSOURCES {}\nEND\n", keys.join(" "));
+
+        let error = parse_poll_request(&body).unwrap_err();
+
+        assert_eq!(error.code, "bad_request");
     }
 
     #[test]

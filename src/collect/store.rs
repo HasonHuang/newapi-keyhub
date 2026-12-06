@@ -659,6 +659,41 @@ impl Db {
         })
     }
 
+    /// Remove one delivery-filter skip so a later result can replace it.
+    ///
+    /// Only a `skipped` item with `unavailable` can be replaced. Other rows
+    /// stay unchanged.
+    pub(crate) fn remove_unavailable_collect_item(
+        &self,
+        job_id: i64,
+        source_key: &str,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM collect_job_items
+                  WHERE job_id = ?1 AND source_key = ?2
+                    AND status = 'skipped' AND error_code = 'unavailable'",
+                params![job_id, source_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Return the ids of clients with one delivered job.
+    pub fn collect_client_ids_with_active_job(&self) -> Result<Vec<i64>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT client_id FROM collect_jobs
+                  WHERE status = 'delivered'
+                  ORDER BY client_id",
+            )?;
+            let ids = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })
+    }
+
     /// Fail one job because no requested source is available.
     pub(crate) fn fail_collect_job_no_available_sources(
         &self,

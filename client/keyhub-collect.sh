@@ -172,7 +172,6 @@ remove_lock_dir() {
         '' | '/' | '.' | '..' | */) return 1 ;;
     esac
     [ -O "$LOCK_DIR" ] || return 1
-    [ -f "$LOCK_DIR/.keyhub-agent-lock" ] || return 1
 
     rm -f "$LOCK_DIR/pid" "$LOCK_DIR/started" "$LOCK_DIR/.keyhub-agent-lock" 2>/dev/null || true
     if rmdir "$LOCK_DIR" 2>/dev/null; then
