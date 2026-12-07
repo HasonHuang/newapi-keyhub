@@ -534,6 +534,7 @@ async fn create_collect_batch(
             source_keys: request.source_keys,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
+            schedule_id: None,
             requested_by: Some("admin".to_string()),
             overrides,
         },
@@ -637,6 +638,7 @@ async fn retry_collect_batch(
             source_keys: None,
             trigger: CollectTrigger::Retry,
             parent_batch_id: Some(parent.id),
+            schedule_id: parent.schedule_id,
             requested_by: Some("admin".to_string()),
             overrides: BatchOverrides {
                 source_timeout_ms: Some(parent.source_timeout_ms),
@@ -1303,6 +1305,7 @@ mod tests {
             source_keys: None,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
+            schedule_id: None,
             requested_by: Some("admin".into()),
             overrides: BatchOverrides::default(),
         }

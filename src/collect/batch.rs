@@ -26,6 +26,7 @@ pub struct NewBatch {
     pub source_keys: Option<Vec<String>>,
     pub trigger: CollectTrigger,
     pub parent_batch_id: Option<i64>,
+    pub schedule_id: Option<i64>,
     pub requested_by: Option<String>,
     pub overrides: BatchOverrides,
 }
@@ -141,14 +142,15 @@ pub fn create_batch(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO collect_batches
-                (label, trigger, status, parent_batch_id, requested_by,
+                (label, trigger, status, parent_batch_id, schedule_id, requested_by,
                  clients_total, clients_ok, clients_failed, clients_skipped,
                  source_timeout_ms, budget_ms, job_deadline_secs, created_at_ms)
-             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, 0, 0, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, 0, 0, ?7, ?8, ?9, ?10, ?11)",
             params![
                 input.label,
                 input.trigger.as_str(),
                 input.parent_batch_id,
+                input.schedule_id,
                 input.requested_by,
                 clients_total,
                 clients_skipped,
@@ -365,6 +367,7 @@ mod tests {
             source_keys: None,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
+            schedule_id: None,
             requested_by: None,
             overrides: BatchOverrides::default(),
         }
@@ -423,6 +426,7 @@ mod tests {
                 source_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
+                schedule_id: None,
                 requested_by: Some("admin".into()),
                 overrides: BatchOverrides::default(),
             },

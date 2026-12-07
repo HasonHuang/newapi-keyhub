@@ -19,6 +19,7 @@ pub(crate) struct NewCollectBatchRow {
     pub trigger: CollectTrigger,
     pub status: BatchStatus,
     pub parent_batch_id: Option<i64>,
+    pub schedule_id: Option<i64>,
     pub requested_by: Option<String>,
     pub clients_total: i64,
     pub clients_ok: i64,
@@ -467,16 +468,17 @@ impl Db {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO collect_batches
-                    (label, trigger, status, parent_batch_id, requested_by,
+                    (label, trigger, status, parent_batch_id, schedule_id, requested_by,
                      clients_total, clients_ok, clients_failed, clients_skipped,
                      source_timeout_ms, budget_ms, job_deadline_secs,
                      created_at_ms, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     row.label,
                     row.trigger.as_str(),
                     row.status.as_str(),
                     row.parent_batch_id,
+                    row.schedule_id,
                     row.requested_by,
                     row.clients_total,
                     row.clients_ok,
@@ -1385,6 +1387,7 @@ fn map_collect_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatch> 
         trigger: CollectTrigger::parse(&trigger).unwrap_or(CollectTrigger::Manual),
         status: BatchStatus::parse(&status).unwrap_or(BatchStatus::Failed),
         parent_batch_id: row.get("parent_batch_id")?,
+        schedule_id: row.get("schedule_id")?,
         requested_by: row.get("requested_by")?,
         clients_total: row.get("clients_total")?,
         clients_ok: row.get("clients_ok")?,

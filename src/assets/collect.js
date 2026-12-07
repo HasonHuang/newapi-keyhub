@@ -224,7 +224,7 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
   return { node: wrap, read, setValues };
 }
 
-function collectClientPicker(clients, selectedIds = [], onChange = null) {
+function collectClientPicker(clients, selectedIds = [], onChange = null, config = {}) {
   const fieldset = collectEl('fieldset', 'collect-clients-fieldset');
   fieldset.append(collectEl('legend', '', '客户端'));
   const options = collectEl('div', 'collect-client-options');
@@ -248,7 +248,23 @@ function collectClientPicker(clients, selectedIds = [], onChange = null) {
     option.append(input, copy);
     options.append(option);
   });
-  if (!clients.length) options.append(collectEl('p', 'muted', '还没有采集客户端。'));
+  if (!clients.length) {
+    const empty = collectEl('div', 'collect-clients-empty');
+    empty.append(
+      collectEl('p', 'muted', '还没有采集客户端。'),
+      collectEl(
+        'p',
+        'field-hint',
+        '先新增客户端。客户端完成首次上报并启用来源后，才能创建批次。',
+      ),
+    );
+    if (config.onCreateClient) {
+      empty.append(
+        collectButton('新增采集客户端', 'btn-secondary btn-sm', 'i-plus', config.onCreateClient),
+      );
+    }
+    options.append(empty);
+  }
   fieldset.append(options);
 
   function selectedIdsValue() {
@@ -636,7 +652,7 @@ function renderClientRow(client, root, refresh) {
   return row;
 }
 
-function collectCreateDialog(refresh) {
+function collectCreateDialog(onCreated = null) {
   let pendingToken = null;
   let createModalClosed = false;
 
@@ -684,7 +700,7 @@ function collectCreateDialog(refresh) {
           }
           pendingToken = { token: created.token, notice: created.notice };
           toast('客户端已创建。');
-          await refresh();
+          if (onCreated) await onCreated(created);
           if (createModalClosed) {
             showPendingToken();
             return false;
@@ -1025,15 +1041,100 @@ function collectSourceEditRow(root, client, source, index) {
 
 /* ---------- Batches view ---------- */
 
+/* ---------- Batch page building blocks ---------- */
+
+function collectPanel(title, description = '', actions = []) {
+  const node = collectEl('section', 'panel');
+  const head = collectEl('header', 'panel-head');
+  const heading = collectEl('div', 'panel-heading');
+  const copy = collectEl('div', 'panel-heading-copy');
+  copy.append(collectEl('h2', '', title));
+  if (description) copy.append(collectEl('p', '', description));
+  heading.append(copy);
+  const actionWrap = collectEl('div', 'panel-actions');
+  actions.forEach((action) => actionWrap.append(action));
+  head.append(heading, actionWrap);
+  node.append(head);
+  return { node, copy, titleNode: copy.querySelector('h2'), actions: actionWrap };
+}
+
+function collectFormHeading(title, description, onClose) {
+  const wrap = collectEl('div', 'collect-form-head');
+  const copy = collectEl('div', 'collect-form-head-copy');
+  copy.append(collectEl('h3', '', title));
+  if (description) copy.append(collectEl('p', 'field-hint', description));
+  wrap.append(copy, collectButton('取消', 'btn-ghost btn-sm', null, onClose));
+  return { node: wrap, titleNode: copy.querySelector('h3') };
+}
+
+function collectEmptyRow(colspan, text, actionLabel, onAction) {
+  const row = document.createElement('tr');
+  const cell = collectEl('td', 'table-placeholder');
+  cell.colSpan = colspan;
+  const wrap = collectEl('div', 'table-empty');
+  wrap.append(collectEl('p', '', text));
+  if (actionLabel && onAction) {
+    wrap.append(collectButton(actionLabel, 'btn-secondary btn-sm', 'i-plus', onAction));
+  }
+  cell.append(wrap);
+  row.append(cell);
+  return row;
+}
+
+function collectTriggerBadge(trigger) {
+  let className = 'badge badge-neutral';
+  if (trigger === 'schedule') className = 'badge badge-info';
+  else if (trigger === 'retry') className = 'badge badge-warning';
+  return collectEl('span', className, collectTriggerLabel(trigger));
+}
+
+function collectScheduleName(schedule) {
+  if (schedule && schedule.label) return schedule.label;
+  if (schedule && schedule.id) return `定时采集 #${schedule.id}`;
+  return '—';
+}
+
+function collectScheduleScope(schedule) {
+  const clientCount = Array.isArray(schedule.client_ids) ? schedule.client_ids.length : 0;
+  const sources =
+    Array.isArray(schedule.source_keys) && schedule.source_keys.length
+      ? schedule.source_keys.join(', ')
+      : '全部来源';
+  return `客户端 ${clientCount} · ${sources}`;
+}
+
+function collectClientCountsCell(batch) {
+  const cell = document.createElement('td');
+  cell.className = 'collect-counts';
+  cell.setAttribute(
+    'aria-label',
+    `成功 ${batch.clients_ok}，失败 ${batch.clients_failed}，跳过 ${batch.clients_skipped}，总数 ${batch.clients_total}`,
+  );
+  const part = (value, className) =>
+    collectEl('span', `collect-count ${className}`, String(value));
+  const separator = () => collectEl('span', 'collect-count-sep', '/');
+  cell.append(
+    part(batch.clients_ok, 'is-ok'),
+    separator(),
+    part(batch.clients_failed, 'is-failed'),
+    separator(),
+    part(batch.clients_skipped, 'is-skipped'),
+    separator(),
+    part(batch.clients_total, 'is-total'),
+  );
+  return cell;
+}
+
 async function mountBatches(root) {
   if (!root) return;
   stopBatchTimer();
   const mountSeq = collectBatchMount;
   root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
 
-  let clients;
-  let batches;
+  let clients = [];
+  let batches = [];
   let schedules = [];
+  let batchTotal = 0;
   let collectSettings = {};
   try {
     const results = await Promise.all([
@@ -1042,10 +1143,12 @@ async function mountBatches(root) {
       adminApi('/collect/settings'),
       adminApi('/collect/schedules'),
     ]);
-    clients = Array.isArray(results[0]) ? results[0] : [];
-    batches = results[1] && Array.isArray(results[1].items) ? results[1].items : [];
+    clients = Array.isArray(results[0]) ? results[0].slice() : [];
+    const batchPage = results[1] && typeof results[1] === 'object' ? results[1] : {};
+    batches = Array.isArray(batchPage.items) ? batchPage.items : [];
+    batchTotal = typeof batchPage.total === 'number' ? batchPage.total : batches.length;
     collectSettings = results[2] && typeof results[2] === 'object' ? results[2] : {};
-    schedules = results[3] && Array.isArray(results[3].items) ? results[3].items : [];
+    schedules = results[3] && Array.isArray(results[3].items) ? results[3].items.slice() : [];
   } catch (err) {
     if (mountSeq !== collectBatchMount) return;
     if (err instanceof ApiError && err.status === 401) return;
@@ -1055,56 +1158,48 @@ async function mountBatches(root) {
   if (mountSeq !== collectBatchMount) return;
   root.replaceChildren();
 
-  let createPanel;
+  const scheduleById = new Map();
+  const scheduleRows = new Map();
+
+  function setScheduleItems(items) {
+    schedules = Array.isArray(items) ? items.slice() : [];
+    scheduleById.clear();
+    schedules.forEach((schedule) => scheduleById.set(schedule.id, schedule));
+  }
+
+  setScheduleItems(schedules);
+
+  /* ----- Page toolbar: one refresh for all lists ----- */
+
   const toolbar = collectEl('div', 'toolbar');
   const toolbarFields = collectEl('div', 'toolbar-fields');
-  toolbarFields.append(collectEl('p', 'muted', '发起主动采集，查看批次状态并推送。'));
+  const batchTotalNode = collectEl('p', 'muted', '');
+  toolbarFields.append(batchTotalNode);
   const toolbarActions = collectEl('div', 'toolbar-actions');
-  const createButton = button('新增批次', 'btn-primary', () => {
-    createPanel.hidden = !createPanel.hidden;
-    if (!createPanel.hidden) {
-      window.setTimeout(() => {
-        const input = $('#collect-batch-label');
-        if (input) input.focus();
-      }, 30);
-    }
-  });
-  const refreshButton = button('刷新', 'btn-secondary', () => {
-    refresh();
-  });
-  toolbarActions.append(createButton, refreshButton);
+  const refreshButton = collectButton('刷新', 'btn-secondary', 'i-refresh', () => refreshAll());
+  toolbarActions.append(refreshButton);
   toolbar.append(toolbarFields, toolbarActions);
 
-  const schedulePanel = section('定时采集');
-  const scheduleToolbar = collectEl('div', 'toolbar');
-  const scheduleToolbarFields = collectEl('div', 'toolbar-fields');
-  scheduleToolbarFields.append(collectEl('p', 'muted', '按周期自动创建采集批次。'));
-  const scheduleToolbarActions = collectEl('div', 'toolbar-actions');
-  const newScheduleButton = button('新增定时采集', 'btn-primary', () => openScheduleForm(null));
-  const refreshSchedulesButton = button('刷新', 'btn-secondary', refreshSchedules);
-  scheduleToolbarActions.append(newScheduleButton, refreshSchedulesButton);
-  scheduleToolbar.append(scheduleToolbarFields, scheduleToolbarActions);
+  function updateBatchTotal() {
+    batchTotalNode.textContent = batchTotal
+      ? `共 ${batchTotal} 个批次${batchTotal > 50 ? '，显示最近 50 个' : ''}。`
+      : '共 0 个批次。';
+  }
 
-  const scheduleScroll = collectEl('div', 'table-scroll');
-  const scheduleTable = collectEl('table', 'data-table');
-  scheduleTable.append(collectEl('caption', 'sr-only', '定时采集'));
-  const scheduleHead = document.createElement('thead');
-  const scheduleHeadRow = document.createElement('tr');
-  ['名称', '周期', '下次运行', '状态', '上次批次', '上次跳过', '操作'].forEach((label) => {
-    const th = collectEl('th', '', label);
-    th.scope = 'col';
-    scheduleHeadRow.append(th);
-  });
-  scheduleHead.append(scheduleHeadRow);
-  const scheduleBody = document.createElement('tbody');
-  scheduleTable.append(scheduleHead, scheduleBody);
-  scheduleScroll.append(scheduleTable);
-  schedulePanel.append(scheduleToolbar, scheduleScroll);
+  /* ----- Scheduled collection panel ----- */
+
+  const schedulePanel = collectPanel('定时采集', '按周期自动创建采集批次。', [
+    collectButton('新增定时采集', 'btn-primary', 'i-plus', () => openScheduleForm(null)),
+  ]);
 
   let editingScheduleId = null;
-  const scheduleFormPanel = section('新增定时采集');
+  const scheduleFormPanel = collectEl('div', 'collect-inline-form');
   scheduleFormPanel.hidden = true;
-  const scheduleFormTitle = scheduleFormPanel.querySelector('h2');
+  const scheduleFormHeading = collectFormHeading(
+    '新增定时采集',
+    '设置周期、参数和客户端。保存后到点自动创建批次。',
+    closeScheduleForm,
+  );
   const scheduleForm = collectEl('div', 'collect-schedule-form');
   const scheduleGrid = collectEl('div', 'form-row');
 
@@ -1122,6 +1217,7 @@ async function mountBatches(root) {
 
   const scheduleExpressionField = collectEl('div', 'field');
   const scheduleExpressionLabel = collectEl('label', '', '周期表达式');
+  scheduleExpressionLabel.append(collectEl('span', 'required', '*'));
   scheduleExpressionLabel.htmlFor = 'collect-schedule-expression';
   const scheduleExpressionInput = document.createElement('input');
   scheduleExpressionInput.id = 'collect-schedule-expression';
@@ -1129,10 +1225,15 @@ async function mountBatches(root) {
   scheduleExpressionInput.autocomplete = 'off';
   scheduleExpressionInput.spellcheck = false;
   scheduleExpressionInput.placeholder = '0 */30 * * * *';
+  scheduleExpressionInput.setAttribute('aria-describedby', 'collect-schedule-expression-hint');
   scheduleExpressionField.append(scheduleExpressionLabel, scheduleExpressionInput);
-  scheduleExpressionField.append(
-    collectEl('p', 'field-hint', '使用 Cron 写法。例如每 30 分钟：0 */30 * * * *。'),
+  const scheduleExpressionHint = collectEl(
+    'p',
+    'field-hint',
+    '使用 Cron 写法，6 段含秒。例如每 30 分钟：0 */30 * * * *。',
   );
+  scheduleExpressionHint.id = 'collect-schedule-expression-hint';
+  scheduleExpressionField.append(scheduleExpressionHint);
 
   const scheduleSourceField = collectEl('div', 'field');
   const scheduleSourceLabel = collectEl('label', '', '来源（逗号分隔）');
@@ -1149,7 +1250,8 @@ async function mountBatches(root) {
   scheduleGrid.append(scheduleLabelField, scheduleExpressionField, scheduleSourceField);
 
   const scheduleParams = collectBatchParamFields(collectSettings, {}, 'collect-schedule');
-  const schedulePicker = collectClientPicker(clients, [], updateScheduleSubmit);
+  const schedulePickerSlot = collectEl('div', 'collect-picker-slot');
+  let schedulePicker = null;
 
   const scheduleEnabledField = collectEl('label', 'check-row');
   const scheduleEnabledInput = document.createElement('input');
@@ -1168,24 +1270,188 @@ async function mountBatches(root) {
   scheduleErrorNode.hidden = true;
   const scheduleActions = collectEl('div', 'form-actions');
   const scheduleSaveButton = button('保存定时采集', 'btn-primary', saveSchedule);
-  scheduleActions.append(scheduleSaveButton);
+  const scheduleSubmitHint = collectEl('p', 'field-hint', '');
+  scheduleSubmitHint.hidden = true;
+  scheduleActions.append(scheduleSaveButton, scheduleSubmitHint);
   scheduleForm.append(
     scheduleGrid,
     scheduleParams.node,
-    schedulePicker.node,
+    schedulePickerSlot,
     scheduleEnabledField,
     scheduleErrorNode,
     scheduleActions,
   );
-  scheduleFormPanel.append(scheduleForm);
+  scheduleFormPanel.append(scheduleFormHeading.node, scheduleForm);
+
+  const scheduleScroll = collectEl('div', 'table-scroll');
+  const scheduleTable = collectEl('table', 'data-table');
+  scheduleTable.append(collectEl('caption', 'sr-only', '定时采集'));
+  const scheduleHead = document.createElement('thead');
+  const scheduleHeadRow = document.createElement('tr');
+  ['名称', '周期', '下次运行', '状态', '上次批次', '上次跳过', '操作'].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    scheduleHeadRow.append(th);
+  });
+  scheduleHead.append(scheduleHeadRow);
+  const scheduleBody = document.createElement('tbody');
+  scheduleTable.append(scheduleHead, scheduleBody);
+  scheduleScroll.append(scheduleTable);
+  schedulePanel.node.append(scheduleFormPanel, scheduleScroll);
+
+  /* ----- Collection batch panel ----- */
+
+  const batchPanel = collectPanel('采集批次', '显示手动发起和定时采集创建的批次。', [
+    collectButton('新增批次', 'btn-primary', 'i-plus', openBatchForm),
+  ]);
+
+  const batchFormPanel = collectEl('div', 'collect-inline-form');
+  batchFormPanel.hidden = true;
+  const batchFormHeading = collectFormHeading(
+    '新增采集批次',
+    '选择客户端和来源，立即创建一次采集。',
+    closeBatchForm,
+  );
+  const form = collectEl('div', 'collect-form');
+  const grid = collectEl('div', 'collect-grid');
+
+  const labelField = collectEl('div', 'field');
+  const labelLabel = collectEl('label', '', '标签');
+  labelLabel.htmlFor = 'collect-batch-label';
+  const labelInput = document.createElement('input');
+  labelInput.id = 'collect-batch-label';
+  labelInput.name = 'label';
+  labelInput.maxLength = 100;
+  labelInput.autocomplete = 'off';
+  labelInput.spellcheck = false;
+  labelField.append(labelLabel, labelInput);
+  labelField.append(collectEl('p', 'field-hint', '可选，最多 100 个字符。'));
+
+  const sourceField = collectEl('div', 'field');
+  const sourceLabel = collectEl('label', '', '来源（逗号分隔）');
+  sourceLabel.htmlFor = 'collect-batch-sources';
+  const sourceInput = document.createElement('input');
+  sourceInput.id = 'collect-batch-sources';
+  sourceInput.name = 'source_keys';
+  sourceInput.autocomplete = 'off';
+  sourceInput.spellcheck = false;
+  sourceInput.placeholder = '例如 src-a, src-b';
+  sourceField.append(sourceLabel, sourceInput);
+  sourceField.append(collectEl('p', 'field-hint', '可选。留空表示全部来源。'));
+
+  grid.append(labelField, sourceField);
+
+  const batchParams = collectBatchParamFields(collectSettings, {}, 'collect-batch');
+  const batchPickerSlot = collectEl('div', 'collect-picker-slot');
+  let clientPicker = null;
+
+  const errorNode = collectEl('p', 'field-error', '');
+  errorNode.setAttribute('role', 'alert');
+  errorNode.hidden = true;
+  const summaryNode = collectEl('div', 'collect-batch-summary');
+  summaryNode.hidden = true;
+
+  const formActions = collectEl('div', 'form-actions');
+  const submitButton = button('创建批次', 'btn-primary', createBatch);
+  const batchSubmitHint = collectEl('p', 'field-hint', '');
+  batchSubmitHint.hidden = true;
+  formActions.append(submitButton, batchSubmitHint);
+
+  form.append(grid, batchParams.node, batchPickerSlot, errorNode, summaryNode, formActions);
+  batchFormPanel.append(batchFormHeading.node, form);
+
+  const listScroll = collectEl('div', 'table-scroll');
+  const listTable = collectEl('table', 'data-table');
+  listTable.append(collectEl('caption', 'sr-only', '采集批次'));
+  const listHead = document.createElement('thead');
+  const listHeadRow = document.createElement('tr');
+  [
+    '批次',
+    '触发方式',
+    '状态',
+    '客户端（成功/失败/跳过/总数）',
+    '创建时间',
+    '完成时间',
+    '推送',
+  ].forEach((label) => {
+    const th = collectEl('th', '', label);
+    th.scope = 'col';
+    listHeadRow.append(th);
+  });
+  listHead.append(listHeadRow);
+  const listBody = document.createElement('tbody');
+  listTable.append(listHead, listBody);
+  listScroll.append(listTable);
+  batchPanel.node.append(batchFormPanel, listScroll);
+
+  root.append(toolbar, schedulePanel.node, batchPanel.node);
+
+  /* ----- Client pickers and inline client creation ----- */
+
+  function makeSchedulePicker(selectedIds) {
+    return collectClientPicker(clients, selectedIds, updateScheduleSubmit, {
+      onCreateClient: () => createClientAndSelect('schedule'),
+    });
+  }
+
+  function makeBatchPicker(selectedIds) {
+    return collectClientPicker(clients, selectedIds, updateSubmit, {
+      onCreateClient: () => createClientAndSelect('batch'),
+    });
+  }
+
+  function installSchedulePicker(selectedIds) {
+    schedulePicker = makeSchedulePicker(selectedIds);
+    schedulePickerSlot.replaceChildren(schedulePicker.node);
+  }
+
+  function installBatchPicker(selectedIds) {
+    clientPicker = makeBatchPicker(selectedIds);
+    batchPickerSlot.replaceChildren(clientPicker.node);
+  }
+
+  function createClientAndSelect(target) {
+    collectCreateDialog(async (created) => {
+      const client = created && created.client ? created.client : null;
+      if (!client) return;
+      clients.push(client);
+      const scheduleSelection = schedulePicker.selected();
+      const batchSelection = clientPicker.selected();
+      if (target === 'schedule') scheduleSelection.push(client.id);
+      else batchSelection.push(client.id);
+      installSchedulePicker(scheduleSelection);
+      installBatchPicker(batchSelection);
+      updateScheduleSubmit();
+      updateSubmit();
+    });
+  }
+
+  installSchedulePicker([]);
+  installBatchPicker([]);
 
   function updateScheduleSubmit() {
-    scheduleSaveButton.disabled = schedulePicker.selected().length === 0;
+    const selectedCount = schedulePicker ? schedulePicker.selected().length : 0;
+    scheduleSaveButton.disabled = selectedCount === 0;
+    scheduleSubmitHint.hidden = selectedCount > 0;
+    scheduleSubmitHint.textContent = clients.length
+      ? '勾选至少一个客户端后才能保存。'
+      : '先新增采集客户端并勾选，才能保存。';
   }
+
+  function updateSubmit() {
+    const selectedCount = clientPicker ? clientPicker.selected().length : 0;
+    submitButton.disabled = selectedCount === 0;
+    batchSubmitHint.hidden = selectedCount > 0;
+    batchSubmitHint.textContent = clients.length
+      ? '勾选至少一个客户端后才能创建。'
+      : '先新增采集客户端并勾选，才能创建批次。';
+  }
+
+  /* ----- Schedule form and list ----- */
 
   function openScheduleForm(schedule) {
     editingScheduleId = schedule ? schedule.id : null;
-    scheduleFormTitle.textContent = schedule ? '编辑定时采集' : '新增定时采集';
+    scheduleFormHeading.titleNode.textContent = schedule ? '编辑定时采集' : '新增定时采集';
     scheduleLabelInput.value = schedule && schedule.label ? schedule.label : '';
     scheduleExpressionInput.value =
       schedule && schedule.expression ? schedule.expression : '0 */30 * * * *';
@@ -1209,7 +1475,14 @@ async function mountBatches(root) {
     scheduleErrorNode.hidden = true;
     scheduleFormPanel.hidden = false;
     updateScheduleSubmit();
+    scheduleFormPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     window.setTimeout(() => scheduleLabelInput.focus(), 30);
+  }
+
+  function closeScheduleForm() {
+    scheduleFormPanel.hidden = true;
+    editingScheduleId = null;
+    scheduleErrorNode.hidden = true;
   }
 
   async function saveSchedule() {
@@ -1255,8 +1528,15 @@ async function mountBatches(root) {
         { method: editingScheduleId ? 'PATCH' : 'POST', body },
       );
       toast(editingScheduleId ? '定时采集已保存。' : '定时采集已创建。');
-      scheduleFormPanel.hidden = true;
-      editingScheduleId = null;
+      const wasEditing = Boolean(editingScheduleId);
+      if (!wasEditing) {
+        scheduleLabelInput.value = '';
+        scheduleExpressionInput.value = '0 */30 * * * *';
+        scheduleSourceInput.value = '';
+        schedulePicker.setSelected([]);
+        scheduleEnabledInput.checked = true;
+      }
+      closeScheduleForm();
       await refreshSchedules();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
@@ -1264,30 +1544,56 @@ async function mountBatches(root) {
       scheduleErrorNode.hidden = false;
     } finally {
       setBusy(scheduleSaveButton, false);
+      updateScheduleSubmit();
     }
   }
 
   async function refreshSchedules() {
-    setBusy(refreshSchedulesButton, true);
     try {
       const data = await adminApi('/collect/schedules');
-      renderSchedules(data && Array.isArray(data.items) ? data.items : []);
+      setScheduleItems(data && Array.isArray(data.items) ? data.items : []);
+      renderSchedules();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
       toast(collectErrorText(err, '刷新失败。'), 'error');
-    } finally {
-      setBusy(refreshSchedulesButton, false);
     }
   }
 
-  function renderSchedules(items) {
-    scheduleBody.replaceChildren();
-    if (!items.length) {
-      scheduleBody.append(collectPlaceholderRow(7, '还没有定时采集。'));
+  function focusScheduleRow(scheduleId) {
+    const row = scheduleRows.get(scheduleId);
+    if (!row) {
+      toast('该定时采集已删除。', 'error');
       return;
     }
-    items.forEach((schedule) => {
+    schedulePanel.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    row.classList.remove('is-highlighted');
+    void row.offsetWidth;
+    row.classList.add('is-highlighted');
+    window.setTimeout(() => row.classList.remove('is-highlighted'), 1800);
+  }
+
+  function renderSchedules() {
+    scheduleBody.replaceChildren();
+    scheduleRows.clear();
+    if (!schedules.length) {
+      scheduleBody.append(
+        collectEmptyRow(7, '还没有定时采集。', '新增定时采集', () => openScheduleForm(null)),
+      );
+      return;
+    }
+    schedules.forEach((schedule) => {
       const row = document.createElement('tr');
+      row.dataset.scheduleId = String(schedule.id);
+      scheduleRows.set(schedule.id, row);
+
+      const nameCell = document.createElement('td');
+      const nameWrap = collectEl('div', 'collect-schedule-name');
+      nameWrap.append(
+        collectEl('strong', '', schedule.label || '未命名'),
+        collectEl('small', '', collectScheduleScope(schedule)),
+      );
+      nameCell.append(nameWrap);
+
       const lastBatchCell = document.createElement('td');
       if (schedule.last_batch_id) {
         const link = collectEl('a', 'mono', `批次 #${schedule.last_batch_id}`);
@@ -1299,6 +1605,8 @@ async function mountBatches(root) {
       const skipText = schedule.last_skip_reason
         ? `${collectSkipReason(schedule.last_skip_reason)} · ${fmtTime(schedule.last_skipped_at_ms)}`
         : '—';
+      const skipCell = collectTextCell(skipText);
+      if (schedule.last_skip_reason) skipCell.className = 'collect-skip';
       const actions = document.createElement('td');
       actions.className = 'cell-actions';
       actions.append(
@@ -1360,111 +1668,61 @@ async function mountBatches(root) {
           }
         }),
       );
+      const statusCell = document.createElement('td');
+      statusCell.append(collectBoolBadge(schedule.enabled, '启用', '已停用'));
       row.append(
-        collectTextCell(schedule.label || '—'),
+        nameCell,
         collectTextCell(schedule.expression, 'mono'),
         collectTextCell(fmtTime(schedule.next_run_ms)),
-        (() => {
-          const cell = document.createElement('td');
-          cell.append(collectBoolBadge(schedule.enabled, '启用', '已停用'));
-          return cell;
-        })(),
+        statusCell,
         lastBatchCell,
-        collectTextCell(skipText),
+        skipCell,
         actions,
       );
       scheduleBody.append(row);
     });
   }
 
-  renderSchedules(schedules);
-  updateScheduleSubmit();
+  /* ----- Batch form and list ----- */
 
-  createPanel = section('新增采集批次');
-  createPanel.hidden = true;
-  const form = collectEl('div', 'collect-form');
-  const grid = collectEl('div', 'collect-grid');
+  function openBatchForm() {
+    batchFormPanel.hidden = false;
+    errorNode.hidden = true;
+    updateSubmit();
+    batchFormPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    window.setTimeout(() => labelInput.focus(), 30);
+  }
 
-  const labelField = collectEl('div', 'field');
-  const labelLabel = collectEl('label', '', '标签');
-  labelLabel.htmlFor = 'collect-batch-label';
-  const labelInput = document.createElement('input');
-  labelInput.id = 'collect-batch-label';
-  labelInput.name = 'label';
-  labelInput.maxLength = 100;
-  labelInput.autocomplete = 'off';
-  labelInput.spellcheck = false;
-  labelField.append(labelLabel, labelInput);
-  labelField.append(collectEl('p', 'field-hint', '可选，最多 100 个字符。'));
+  function closeBatchForm() {
+    batchFormPanel.hidden = true;
+    errorNode.hidden = true;
+  }
 
-  const sourceField = collectEl('div', 'field');
-  const sourceLabel = collectEl('label', '', '来源（逗号分隔）');
-  sourceLabel.htmlFor = 'collect-batch-sources';
-  const sourceInput = document.createElement('input');
-  sourceInput.id = 'collect-batch-sources';
-  sourceInput.name = 'source_keys';
-  sourceInput.autocomplete = 'off';
-  sourceInput.spellcheck = false;
-  sourceInput.placeholder = '例如 src-a, src-b';
-  sourceField.append(sourceLabel, sourceInput);
-  sourceField.append(collectEl('p', 'field-hint', '可选。留空表示全部来源。'));
-
-  grid.append(labelField, sourceField);
-
-  const batchParams = collectBatchParamFields(collectSettings, {}, 'collect-batch');
-  const clientPicker = collectClientPicker(clients, [], updateSubmit);
-
-  const errorNode = collectEl('p', 'field-error', '');
-  errorNode.setAttribute('role', 'alert');
-  errorNode.hidden = true;
-  const summaryNode = collectEl('div', 'collect-batch-summary');
-  summaryNode.hidden = true;
-
-  const formActions = collectEl('div', 'form-actions');
-  const submitButton = button('创建批次', 'btn-primary', createBatch);
-  formActions.append(submitButton);
-
-  form.append(grid, batchParams.node, clientPicker.node, errorNode, summaryNode, formActions);
-  createPanel.append(form);
-
-  const listPanel = section('采集批次');
-  const listScroll = collectEl('div', 'table-scroll');
-  const listTable = collectEl('table', 'data-table');
-  listTable.append(collectEl('caption', 'sr-only', '采集批次'));
-  const listHead = document.createElement('thead');
-  const listHeadRow = document.createElement('tr');
-  [
-    '批次',
-    '标签',
-    '触发方式',
-    '状态',
-    '客户端（成功/失败/跳过/总数）',
-    '创建时间',
-    '完成时间',
-    '推送',
-  ].forEach((label) => {
-    const th = collectEl('th', '', label);
-    th.scope = 'col';
-    listHeadRow.append(th);
-  });
-  listHead.append(listHeadRow);
-  const listBody = document.createElement('tbody');
-  listTable.append(listHead, listBody);
-  listScroll.append(listTable);
-  listPanel.append(listScroll);
-
-  root.append(toolbar, schedulePanel, scheduleFormPanel, createPanel, listPanel);
-  updateSubmit();
-  renderList(batches);
-
-  function updateSubmit() {
-    submitButton.disabled = clientPicker.selected().length === 0;
+  function collectTriggerCell(batch) {
+    const cell = document.createElement('td');
+    cell.className = 'collect-trigger-cell';
+    cell.append(collectTriggerBadge(batch.trigger));
+    if (batch.schedule_id) {
+      const schedule = scheduleById.get(batch.schedule_id);
+      const link = collectEl(
+        'a',
+        'collect-schedule-link',
+        collectScheduleName(schedule || { id: batch.schedule_id }),
+      );
+      link.href = '#/collect-batches';
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        focusScheduleRow(batch.schedule_id);
+      });
+      cell.append(link);
+    }
+    return cell;
   }
 
   function renderList(items) {
     listBody.replaceChildren();
     if (!items.length) {
-      listBody.append(collectPlaceholderRow(8, '还没有采集批次。'));
+      listBody.append(collectEmptyRow(7, '还没有采集批次。', '新增批次', openBatchForm));
       return;
     }
     items.forEach((batch) => {
@@ -1473,16 +1731,14 @@ async function mountBatches(root) {
       const link = collectEl('a', 'mono', `#${batch.id}`);
       link.href = `#/collect-batches/${batch.id}`;
       batchCell.append(link);
+      if (batch.label) batchCell.append(collectEl('small', 'collect-batch-label', batch.label));
       const statusCell = document.createElement('td');
       statusCell.append(badge(batch.status));
       row.append(
         batchCell,
-        collectTextCell(batch.label || '—'),
-        collectTextCell(collectTriggerLabel(batch.trigger)),
+        collectTriggerCell(batch),
         statusCell,
-        collectTextCell(
-          `${batch.clients_ok} / ${batch.clients_failed} / ${batch.clients_skipped} / ${batch.clients_total}`,
-        ),
+        collectClientCountsCell(batch),
         collectTextCell(fmtTime(batch.created_at_ms)),
         collectTextCell(fmtTime(batch.finished_at_ms)),
         collectTextCell(
@@ -1497,24 +1753,63 @@ async function mountBatches(root) {
 
   async function refresh() {
     if (mountSeq !== collectBatchMount) return;
-    setBusy(refreshButton, true);
     try {
       const data = await adminApi('/collect/batches?limit=50&offset=0');
       if (mountSeq !== collectBatchMount) return;
-      renderList(data && Array.isArray(data.items) ? data.items : []);
+      const items = data && Array.isArray(data.items) ? data.items : [];
+      batchTotal = data && typeof data.total === 'number' ? data.total : items.length;
+      updateBatchTotal();
+      renderList(items);
     } catch (err) {
       if (mountSeq !== collectBatchMount) return;
       if (err instanceof ApiError && err.status === 401) return;
       toast(collectErrorText(err, '刷新失败。'), 'error');
+    }
+  }
+
+  async function refreshAll() {
+    if (mountSeq !== collectBatchMount) return;
+    const scheduleSelection = schedulePicker.selected();
+    const batchSelection = clientPicker.selected();
+    setRefreshBusy(refreshButton, true);
+    try {
+      const results = await Promise.all([
+        adminApi('/collect/batches?limit=50&offset=0'),
+        adminApi('/collect/schedules'),
+        adminApi('/collect/clients'),
+      ]);
+      if (mountSeq !== collectBatchMount) return;
+      const batchPage = results[0] && typeof results[0] === 'object' ? results[0] : {};
+      const items = Array.isArray(batchPage.items) ? batchPage.items : [];
+      batchTotal = typeof batchPage.total === 'number' ? batchPage.total : items.length;
+      updateBatchTotal();
+      renderList(items);
+      setScheduleItems(
+        results[1] && Array.isArray(results[1].items) ? results[1].items : [],
+      );
+      renderSchedules();
+      const nextClients = Array.isArray(results[2]) ? results[2].slice() : clients;
+      clients = nextClients;
+      installSchedulePicker(scheduleSelection);
+      installBatchPicker(batchSelection);
+      updateScheduleSubmit();
+      updateSubmit();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      toast(collectErrorText(err, '刷新失败。'), 'error');
     } finally {
-      if (mountSeq === collectBatchMount) setBusy(refreshButton, false);
+      if (mountSeq === collectBatchMount) setRefreshBusy(refreshButton, false);
     }
   }
 
   async function createBatch() {
     errorNode.hidden = true;
     const clientIds = clientPicker.selected();
-    if (!clientIds.length) return;
+    if (!clientIds.length) {
+      errorNode.textContent = '请至少选择一个客户端。';
+      errorNode.hidden = false;
+      return;
+    }
     const label = labelInput.value.trim();
     const sourceKeys = sourceInput.value
       .split(',')
@@ -1568,6 +1863,12 @@ async function mountBatches(root) {
       updateSubmit();
     }
   }
+
+  renderSchedules();
+  updateBatchTotal();
+  renderList(batches);
+  updateScheduleSubmit();
+  updateSubmit();
 }
 
 /* ---------- Batch detail ---------- */
@@ -1579,8 +1880,15 @@ async function mountBatchDetail(root, id) {
   root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
 
   let detail;
+  let detailSchedules = [];
   try {
-    detail = await adminApi(`/collect/batches/${id}`);
+    const results = await Promise.all([
+      adminApi(`/collect/batches/${id}`),
+      adminApi('/collect/schedules').catch(() => null),
+    ]);
+    detail = results[0];
+    detailSchedules =
+      results[1] && Array.isArray(results[1].items) ? results[1].items : [];
   } catch (err) {
     if (mountSeq !== collectBatchMount) return;
     if (err instanceof ApiError && err.status === 401) return;
@@ -1596,6 +1904,10 @@ async function mountBatchDetail(root, id) {
 
   const batch = detail.batch;
   const jobs = Array.isArray(detail.jobs) ? detail.jobs : [];
+  const sourceSchedule =
+    batch.schedule_id === null || batch.schedule_id === undefined
+      ? null
+      : detailSchedules.find((item) => item.id === batch.schedule_id) || null;
   root.replaceChildren();
 
   const toolbar = collectEl('div', 'toolbar');
@@ -1611,13 +1923,17 @@ async function mountBatchDetail(root, id) {
   const infoHead = collectEl('header', 'panel-head');
   const infoHeading = collectEl('div');
   const title = batch.label ? `批次 #${batch.id} · ${batch.label}` : `批次 #${batch.id}`;
+  const triggerParts = [`触发方式 ${collectTriggerLabel(batch.trigger)}`];
+  if (batch.schedule_id) {
+    triggerParts.push(
+      `定时采集 ${collectScheduleName(sourceSchedule || { id: batch.schedule_id })}`,
+    );
+  } else if (batch.requested_by) {
+    triggerParts.push(`发起人 ${batch.requested_by}`);
+  }
   infoHeading.append(
     collectEl('h2', '', title),
-    collectEl(
-      'p',
-      '',
-      `触发方式 ${collectTriggerLabel(batch.trigger)}${batch.requested_by ? ` · 发起人 ${batch.requested_by}` : ''}`,
-    ),
+    collectEl('p', '', triggerParts.join(' · ')),
   );
   infoHead.append(infoHeading, badge(batch.status));
   const infoList = document.createElement('dl');
@@ -1626,6 +1942,13 @@ async function mountBatchDetail(root, id) {
   collectDefinition(infoList, '失败', String(batch.clients_failed));
   collectDefinition(infoList, '跳过', String(batch.clients_skipped));
   collectDefinition(infoList, '总数', String(batch.clients_total));
+  if (batch.schedule_id) {
+    collectDefinition(
+      infoList,
+      '定时采集',
+      collectScheduleName(sourceSchedule || { id: batch.schedule_id }),
+    );
+  }
   collectDefinition(infoList, '单来源超时', collectMillisAsSeconds(batch.source_timeout_ms));
   collectDefinition(infoList, '任务总预算', collectMillisAsSeconds(batch.budget_ms));
   collectDefinition(

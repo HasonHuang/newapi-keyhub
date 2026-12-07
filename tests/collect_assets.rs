@@ -206,6 +206,21 @@ fn collect_js_clears_picker_after_batch_create() {
     assert!(assets::COLLECT_JS.contains("clientPicker.setSelected([])"));
 }
 
+#[test]
+fn collect_js_links_batches_to_schedule_rows() {
+    assert!(assets::COLLECT_JS.contains("schedule_id"));
+    assert!(assets::COLLECT_JS.contains("collectScheduleName"));
+    assert!(assets::COLLECT_JS.contains("collect-schedule-link"));
+    assert!(assets::COLLECT_JS.contains("focusScheduleRow"));
+}
+
+#[test]
+fn collect_js_creates_clients_from_picker_empty_state() {
+    assert!(assets::COLLECT_JS.contains("onCreateClient"));
+    assert!(assets::COLLECT_JS.contains("createClientAndSelect"));
+    assert!(assets::COLLECT_JS.contains("新增采集客户端"));
+}
+
 #[tokio::test]
 async fn collect_js_is_served() {
     let response = test_app()

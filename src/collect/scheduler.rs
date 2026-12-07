@@ -149,6 +149,7 @@ pub fn fire_schedule(
             source_keys: schedule.source_keys.clone(),
             trigger: CollectTrigger::Schedule,
             parent_batch_id: None,
+            schedule_id: Some(schedule.id),
             requested_by: Some("schedule".to_string()),
             overrides: BatchOverrides {
                 source_timeout_ms: Some(schedule.source_timeout_ms),
@@ -276,7 +277,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let hub = CollectHub::new();
         let client = seed_client(&db);
-        seed_schedule(&db, client, true);
+        let schedule = seed_schedule(&db, client, true);
         let settings = CollectSettings::default();
         let mut runtime = SchedulerRuntime::default();
         let now = Local::now();
@@ -289,6 +290,7 @@ mod tests {
         let batches = db.list_collect_batches(10).unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].trigger, CollectTrigger::Schedule);
+        assert_eq!(batches[0].schedule_id, Some(schedule.id));
         assert_eq!(batches[0].source_timeout_ms, 7_000);
         assert_eq!(batches[0].budget_ms, 50_000);
         assert_eq!(batches[0].job_deadline_secs, 300);
@@ -309,6 +311,7 @@ mod tests {
                 source_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
+                schedule_id: None,
                 requested_by: None,
                 overrides: BatchOverrides::default(),
             },

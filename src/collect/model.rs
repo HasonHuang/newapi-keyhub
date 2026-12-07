@@ -257,6 +257,7 @@ pub struct CollectBatch {
     pub trigger: CollectTrigger,
     pub status: BatchStatus,
     pub parent_batch_id: Option<i64>,
+    pub schedule_id: Option<i64>,
     pub requested_by: Option<String>,
     pub clients_total: i64,
     pub clients_ok: i64,

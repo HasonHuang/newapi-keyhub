@@ -185,6 +185,7 @@ mod tests {
                 source_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
+                schedule_id: None,
                 requested_by: None,
                 overrides: BatchOverrides::default(),
             },
@@ -565,6 +566,7 @@ mod tests {
                 source_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
+                schedule_id: None,
                 requested_by: None,
                 overrides: BatchOverrides {
                     source_timeout_ms: None,

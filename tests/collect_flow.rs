@@ -523,7 +523,9 @@ async fn scheduled_run_now_applies_batch_parameters() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "run schedule failed: {body}");
-    assert_eq!(body_of(&body)["batch"]["trigger"], "schedule");
+    let created = body_of(&body);
+    assert_eq!(created["batch"]["trigger"], "schedule");
+    assert_eq!(created["batch"]["schedule_id"], json!(schedule_id));
 
     let poll = poll_collect(&app, &token, "claude").await;
     let collect = poll

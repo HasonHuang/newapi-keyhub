@@ -559,6 +559,7 @@ a {
 .field {
   display: grid;
   gap: 6px;
+  align-content: start;
 }
 
 .field > label,
@@ -2679,6 +2680,7 @@ textarea:disabled {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+  align-items: start;
 }
 
 .modal-help {
@@ -3702,6 +3704,172 @@ textarea:disabled {
   gap: 12px;
 }
 
+.collect-schedule-form .required {
+  margin-left: 3px;
+}
+
+/* ---------- Collect batch page ---------- */
+
+.panel-heading-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.collect-inline-form {
+  margin: 0 20px 16px;
+  padding: 14px 16px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.collect-inline-form .collect-form,
+.collect-inline-form .collect-schedule-form {
+  padding: 0;
+}
+
+.collect-form-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.collect-form-head-copy {
+  display: grid;
+  gap: 2px;
+}
+
+.collect-form-head h3 {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.collect-clients-empty {
+  grid-column: 1 / -1;
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.collect-clients-empty p {
+  margin: 0;
+}
+
+.collect-clients-empty .btn {
+  margin-top: 6px;
+}
+
+.table-empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+}
+
+.table-empty p {
+  margin: 0;
+}
+
+.collect-schedule-name {
+  display: grid;
+  gap: 2px;
+}
+
+.collect-schedule-name strong {
+  font-weight: 600;
+}
+
+.collect-schedule-name small,
+.collect-batch-label {
+  display: block;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.collect-batch-label {
+  margin-top: 2px;
+}
+
+.collect-skip {
+  color: var(--warning);
+}
+
+.collect-trigger-cell .badge {
+  margin-right: 6px;
+}
+
+.collect-schedule-link {
+  color: var(--primary);
+  font-size: 12.5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.collect-schedule-link:hover,
+.collect-schedule-link:focus-visible {
+  text-decoration: underline;
+}
+
+.collect-counts {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.collect-count {
+  font-weight: 600;
+}
+
+.collect-count.is-ok {
+  color: var(--success);
+}
+
+.collect-count.is-failed {
+  color: var(--danger);
+}
+
+.collect-count.is-skipped {
+  color: var(--warning);
+}
+
+.collect-count.is-total {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.collect-count-sep {
+  padding: 0 2px;
+  color: var(--text-subtle);
+}
+
+.data-table tbody tr.is-highlighted {
+  animation: collect-row-highlight 1.8s ease;
+}
+
+@keyframes collect-row-highlight {
+  0%,
+  100% {
+    background: transparent;
+  }
+  15%,
+  70% {
+    background: color-mix(in srgb, var(--primary) 14%, transparent);
+  }
+}
+
 @keyframes toast-progress {
   from {
     transform: scaleX(1);
@@ -3860,6 +4028,20 @@ textarea:disabled {
   .collect-grid,
   .collect-client-options {
     grid-template-columns: 1fr;
+  }
+
+  .collect-view .panel-head {
+    flex-wrap: wrap;
+  }
+
+  .collect-view .panel-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .collect-inline-form {
+    margin: 0 14px 14px;
+    padding: 12px;
   }
 
   .collect-source-form {

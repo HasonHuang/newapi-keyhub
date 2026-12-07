@@ -15,7 +15,7 @@ use crate::model::{
 use crate::validation::{NormalizedIngest, RuleBatchInput, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
 pub const SETTING_PUSH_HISTORY_RETENTION: &str = "push_history_retention";
@@ -136,6 +136,13 @@ CHECK (key_mode IN ('replace', 'append'));
 ALTER TABLE channel_approvals
 ADD COLUMN approved_key_mode TEXT NOT NULL DEFAULT 'replace'
 CHECK (approved_key_mode IN ('replace', 'append'));
+"#;
+
+const SCHEMA_V5: &str = r#"
+ALTER TABLE collect_batches
+ADD COLUMN schedule_id INTEGER REFERENCES collect_batch_schedules(id) ON DELETE SET NULL;
+CREATE INDEX ix_collect_batches_schedule
+    ON collect_batches(schedule_id, created_at_ms DESC);
 "#;
 
 const SCHEMA_V4: &str = r#"
@@ -1496,6 +1503,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    let version = read_user_version(conn)?;
+    if version < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V5)?;
+        tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+
     // Repair rows written by an older binary after the v2 migration, or rows
     // with damaged models data. The model column remains the fallback.
     let repaired = conn.execute(
@@ -1989,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v3_to_v4_and_preserves_keys() {
+    fn migrates_v3_to_current_and_preserves_keys() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_V1).unwrap();
         conn.execute_batch(SCHEMA_V2).unwrap();
@@ -2005,7 +2020,16 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, SCHEMA_VERSION);
+        let schedule_column: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('collect_batches')
+                  WHERE name = 'schedule_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(schedule_column, 1);
         let count: i64 = conn
             .query_row("SELECT count(*) FROM api_keys", [], |r| r.get(0))
             .unwrap();
