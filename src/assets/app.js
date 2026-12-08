@@ -14,11 +14,11 @@ const VIEWS = {
   },
   keys: {
     title: 'API Keys',
-    subtitle: '来源只保留最新 Key。旧 Key 自动作废并保留记录。',
+    subtitle: '每个订阅只保留最新 Key。旧 Key 自动作废并保留记录。',
   },
   rules: {
     title: '推送规则',
-    subtitle: '把来源与模型映射到 NewAPI 渠道。',
+    subtitle: '把订阅与模型映射到 NewAPI 渠道。',
   },
   channels: {
     title: '渠道授权',
@@ -34,7 +34,7 @@ const VIEWS = {
   },
   'collect-clients': {
     title: '采集客户端',
-    subtitle: '管理主动采集客户端、令牌与来源。',
+    subtitle: '管理主动采集客户端、令牌与订阅。',
   },
   'collect-batches': {
     title: '采集批次',
@@ -493,7 +493,7 @@ function actionButton(label, icon, variant, handler) {
 
 async function loadOverview(seq = state.viewSeq) {
   $('#stat-active-keys').textContent = '–';
-  $('#stat-sources').textContent = '–';
+  $('#stat-subscriptions').textContent = '–';
   $('#stat-rules').textContent = '–';
   $('#stat-next-push').textContent = '–';
   setTablePlaceholder('#recent-runs-body', 5);
@@ -521,10 +521,10 @@ function renderStats() {
     stats.invalidated_keys > 0
       ? `另有 ${formatNumber(stats.invalidated_keys)} 条已作废`
       : '正在使用';
-  $('#stat-sources').textContent = formatNumber(stats.sources);
+  $('#stat-subscriptions').textContent = formatNumber(stats.subscriptions);
   $('#stat-rules').textContent = `${formatNumber(stats.rules_enabled)} / ${formatNumber(stats.rules_total)}`;
   $('#stat-rules-hint').textContent =
-    stats.rules_total > 0 ? '启用 / 全部规则' : '来源 + 模型 → 渠道';
+    stats.rules_total > 0 ? '启用 / 全部规则' : '订阅 + 模型 → 渠道';
 
   const next = nextScheduledRun(stats);
   if (next) {
@@ -666,7 +666,7 @@ function showBanner(title, text, variant, actionLabel, onAction) {
 }
 
 function shellCommand(origin) {
-  return `curl -X POST ${origin}/api/v1/keys \\\n  -H 'Authorization: Bearer <INGEST_TOKEN>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"key":"sk-...","source":"src","model":["gpt-4o","gpt-4o-mini"]}'`;
+  return `curl -X POST ${origin}/api/v1/keys \\\n  -H 'Authorization: Bearer <INGEST_TOKEN>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"key":"sk-...","subscription":"anthropic/console","model":["claude-sonnet-4-5","claude-opus-4-5"]}'`;
 }
 
 function updateIngestSnippet() {
@@ -729,7 +729,7 @@ function renderKeys() {
       const isRevealed = revealed.has(item.id);
       const keyText = isRevealed ? item.key : maskKey(item.key);
       return `<tr>
-        <td><div class="row-primary"><strong>${esc(item.source)}</strong><small>#${item.id}</small></div></td>
+        <td><div class="row-primary"><strong>${esc(item.subscription)}</strong><small>#${item.id}</small></div></td>
         <td>${modelChips(item.models, item.model)}</td>
         <td>
           <div class="key-field">
@@ -800,7 +800,7 @@ function handleKeysTableClick(event) {
   if (action === 'invalidate') {
     confirmAction({
       title: '作废这个 Key？',
-      message: `来源 <strong>${esc(item.source)}</strong> 将可以上报新 Key。本操作不会清空 NewAPI 渠道。`,
+      message: `订阅 <strong>${esc(item.subscription)}</strong> 将可以上报新 Key。本操作不会清空 NewAPI 渠道。`,
       confirmLabel: '作废 Key',
       danger: true,
     }).then(async (confirmed) => {
@@ -906,20 +906,20 @@ function openAddKeyModal() {
     </div>
     <div class="form-row">
       <div class="field">
-        <label for="add-key-source">来源 <span class="required">*</span></label>
-        <input id="add-key-source" name="source" autocomplete="off" placeholder="例如 github-repo" required>
-        <p class="field-hint">来源是身份。区分大小写。同一来源只保留最新 Key。</p>
+        <label for="add-key-subscription">订阅 <span class="required">*</span></label>
+        <input id="add-key-subscription" name="subscription" autocomplete="off" placeholder="例如 anthropic/console" required>
+        <p class="field-hint">订阅是 Key 的身份。格式：供应商标识/订阅标识。区分大小写。同一订阅只保留最新 Key。</p>
       </div>
       <div class="field">
         <label for="add-key-model">模型 <span class="required">*</span></label>
-        <input id="add-key-model" name="model" autocomplete="off" placeholder="例如 gpt-4o, gpt-4o-mini" required>
+        <input id="add-key-model" name="model" autocomplete="off" placeholder="例如 claude-sonnet-4-5, claude-opus-4-5" required>
         <p class="field-hint">可填多个模型，用逗号分隔。任意一个模型匹配规则即可推送。</p>
       </div>
     </div>
     <p id="add-key-error" class="form-error" role="alert" hidden></p>
     <div class="notice notice-warning">
       <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-      <p>同一来源上报新 Key 时，旧 Key 立即作废。请确认来源名正确。</p>
+      <p>同一订阅上报新 Key 时，旧 Key 立即作废。请确认订阅名正确。</p>
     </div>
   </form>`;
 
@@ -940,7 +940,7 @@ function openAddKeyModal() {
             .filter((value, index, list) => list.indexOf(value) === index);
           const payload = {
             key: form.key.value,
-            source: form.source.value,
+            subscription: form.subscription.value,
             model: models.length === 1 ? models[0] : models,
           };
           const error = $('#add-key-error');
@@ -982,15 +982,15 @@ function openEditKeyModal(item) {
     </div>
     <div class="form-row">
       <div class="field">
-        <label for="edit-key-source">来源</label>
-        <input id="edit-key-source" value="${escAttr(item.source)}" readonly>
+        <label for="edit-key-subscription">订阅</label>
+        <input id="edit-key-subscription" value="${escAttr(item.subscription)}" readonly>
       </div>
       <div class="field">
         <label for="edit-key-models">模型</label>
         <input id="edit-key-models" value="${escAttr(models.join(', '))}" readonly>
       </div>
     </div>
-    <p class="field-hint">仅 Key 值可修改。来源、模型、状态和上报时间保持不变。</p>
+    <p class="field-hint">仅 Key 值可修改。订阅、模型、状态和上报时间保持不变。</p>
     <p id="edit-key-error" class="form-error" role="alert" hidden></p>
   </form>`;
 
@@ -1065,7 +1065,7 @@ function renderRules() {
         ? channelLedgerText(state.channelAuth.get(rule.channel_id), true)
         : '';
       return `<tr>
-        <td><div class="row-primary"><div class="rule-mapping">${ruleChip(rule.source)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model, true)}</div><small>规则 #${rule.id}</small></div></td>
+        <td><div class="row-primary"><div class="rule-mapping">${ruleChip(rule.subscription)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model, true)}</div><small>规则 #${rule.id}</small></div></td>
         <td><div class="row-primary"><span class="nowrap">${channelLabel(rule.channel_id)}</span>${ledger ? `<small>${esc(ledger)}</small>` : ''}</div></td>
         <td>${keyModeChip(rule.key_mode)}</td>
         <td>${ruleAuthStatus(rule.channel_id)}</td>
@@ -1156,7 +1156,7 @@ function handleRulesTableClick(event) {
   if (action === 'delete') {
     confirmAction({
       title: '删除这条规则？',
-      message: `删除后，匹配 <strong>${esc(rule.source)}</strong> / <strong>${esc(rule.model)}</strong> 的 Key 不再进入渠道 <strong>#${rule.channel_id}</strong>。远端已有 Key 不会自动清除。`,
+      message: `删除后，匹配 <strong>${esc(rule.subscription)}</strong> / <strong>${esc(rule.model)}</strong> 的 Key 不再进入渠道 <strong>#${rule.channel_id}</strong>。远端已有 Key 不会自动清除。`,
       confirmLabel: '删除规则',
       danger: true,
     }).then(async (confirmed) => {
@@ -1178,7 +1178,7 @@ function handleRulesTableClick(event) {
     adminApi(`/rules/${id}`, {
       method: 'PUT',
       body: {
-        source: rule.source,
+        subscription: rule.subscription,
         model: rule.model,
         channel_id: rule.channel_id,
         enabled: next,
@@ -1247,10 +1247,10 @@ function openRuleModal(rule = null) {
         )
         .join('')
     : '';
-  const sourceHint = '* 匹配任意字符。可与文本组合，例如 repo-*。';
+  const subscriptionHint = '* 匹配任意字符。可与文本组合，例如 anthropic/*。';
   const modelHint = editing
-    ? '可添加 1 个或多个模型。保存后每条规则只包含一个模型；新增的模型会创建新规则。* 可与文本组合，例如 gpt*。Key 有多个模型时，任意一个匹配即可。'
-    : '可添加 1 个或多个模型；用逗号、顿号或 Enter 分隔。* 可与文本组合，例如 gpt*。Key 有多个模型时，任意一个匹配即可。';
+    ? '可添加 1 个或多个模型。保存后每条规则只包含一个模型；新增的模型会创建新规则。* 可与文本组合，例如 claude-*。Key 有多个模型时，任意一个匹配即可。模型只用于匹配 Key；渠道模型由 NewAPI 管理。'
+    : '可添加 1 个或多个模型；用逗号、顿号或 Enter 分隔。* 可与文本组合，例如 claude-*。Key 有多个模型时，任意一个匹配即可。模型只用于匹配 Key；渠道模型由 NewAPI 管理。';
   const channelHint = metadataFresh
     ? '从 NewAPI 列表选择渠道，或手动输入渠道 ID。'
     : state.channelMetaStale
@@ -1263,11 +1263,11 @@ function openRuleModal(rule = null) {
     <div class="form-row">
       <div class="field">
         <div class="field-label-row">
-          <label for="rule-source">来源 <span class="required">*</span></label>
-          ${ruleHelpButton(sourceHint)}
+          <label for="rule-subscription">订阅 <span class="required">*</span></label>
+          ${ruleHelpButton(subscriptionHint)}
         </div>
-        <input id="rule-source" name="source" autocomplete="off" value="${escAttr(rule ? rule.source : '*')}" placeholder="例如 github-repo 或 gpt*" aria-describedby="rule-source-hint" required>
-        <p id="rule-source-hint" class="sr-only">${esc(sourceHint)}</p>
+        <input id="rule-subscription" name="subscription" autocomplete="off" value="${escAttr(rule ? rule.subscription : '*')}" placeholder="例如 anthropic/* 或 anthropic/console" aria-describedby="rule-subscription-hint" required>
+        <p id="rule-subscription-hint" class="sr-only">${esc(subscriptionHint)}</p>
       </div>
       <div class="field">
         <div class="field-label-row">
@@ -1385,7 +1385,7 @@ function openRuleModal(rule = null) {
             if (confirmInput) confirmInput.focus();
             return false;
           }
-          const source = form.source.value.trim();
+          const subscription = form.subscription.value.trim();
           const channelId = Number(form.channel_id.value);
           const enabled = $('#rule-enabled').checked;
 
@@ -1399,13 +1399,13 @@ function openRuleModal(rule = null) {
             modelInputEl.focus();
             return false;
           }
-          if (source) {
+          if (subscription) {
             if (editing) {
               const first = modelValues[0];
               const conflict = state.rules.some(
                 (item) =>
                   item.id !== rule.id &&
-                  item.source === source &&
+                  item.subscription === subscription &&
                   item.model === first &&
                   item.channel_id === channelId,
               );
@@ -1418,20 +1418,20 @@ function openRuleModal(rule = null) {
               const duplicates = modelValues.filter((model) =>
                 state.rules.some(
                   (item) =>
-                    item.source === source &&
+                    item.subscription === subscription &&
                     item.model === model &&
                     item.channel_id === channelId,
                 ),
               );
               if (duplicates.length) {
-                modelFieldError(`已存在相同来源、模型和渠道的规则：${duplicates.join('、')}。`);
+                modelFieldError(`已存在相同订阅、模型和渠道的规则：${duplicates.join('、')}。`);
                 modelInputEl.focus();
                 return false;
               }
             }
           }
           const payload = {
-            source,
+            subscription,
             models: [...modelValues],
             channel_id: channelId,
             enabled,
@@ -1477,7 +1477,7 @@ function openRuleModal(rule = null) {
           } catch (err) {
             const field = err.field;
             if (err.code === 'duplicate_record') {
-              modelFieldError('已存在相同来源、模型和渠道的规则。请调整模型顺序或删除重复规则。');
+              modelFieldError('已存在相同订阅、模型和渠道的规则。请调整模型顺序或删除重复规则。');
               modelInputEl.focus();
             } else if (field === 'models' || field === 'model') {
               modelFieldError(err.message);
@@ -1530,7 +1530,7 @@ function openRuleModal(rule = null) {
 
   function updateModelSummary() {
     if (!modelSummaryEl) return;
-    const source = form.source.value.trim() || '*';
+    const subscription = form.subscription.value.trim() || '*';
     const channelId = Number(channelInput.value);
     const mode = checkedMode() === 'append' ? '追加' : '覆盖';
     const preview = [...modelValues];
@@ -1543,8 +1543,8 @@ function openRuleModal(rule = null) {
       const channel =
         Number.isInteger(channelId) && channelId > 0 ? `渠道 #${channelId}` : '渠道（未填写）';
       modelSummaryEl.textContent = editing
-        ? `保存后：${source} + ${preview.join('、')} → ${channel}（${mode}）；新增模型会创建新规则。`
-        : `将创建 ${formatNumber(preview.length)} 条规则：${source} + ${preview.join('、')} → ${channel}（${mode}）。`;
+        ? `保存后：${subscription} + ${preview.join('、')} → ${channel}（${mode}）；新增模型会创建新规则。`
+        : `将创建 ${formatNumber(preview.length)} 条规则：${subscription} + ${preview.join('、')} → ${channel}（${mode}）。`;
     }
     if (announcedModelCount !== null && announcedModelCount !== modelValues.length) {
       modelAnnounceEl.textContent = modelValues.length
@@ -1651,7 +1651,7 @@ function openRuleModal(rule = null) {
     commitModelInput();
   });
   modelInputEl.addEventListener('input', updateModelSummary);
-  form.source.addEventListener('input', () => {
+  form.subscription.addEventListener('input', () => {
     clearModelErrorIfIdle();
     updateModelSummary();
   });
@@ -1768,7 +1768,7 @@ function openRuleModal(rule = null) {
   });
   updateRuleModeState();
   if (!editing) {
-    window.setTimeout(() => $('#rule-source').focus(), 40);
+    window.setTimeout(() => $('#rule-subscription').focus(), 40);
   }
 }
 
@@ -2107,8 +2107,8 @@ function renderCollectSettings(settings) {
   enabled.classList.toggle('is-on', isEnabled);
   enabled.setAttribute('aria-checked', String(isEnabled));
   enabled.setAttribute('aria-label', isEnabled ? '停用主动采集' : '启用主动采集');
-  $('#collect-settings-source-timeout').value = String(
-    Math.round((Number(settings.source_timeout_ms) || 5000) / 1000),
+  $('#collect-settings-subscription-timeout').value = String(
+    Math.round((Number(settings.subscription_timeout_ms) || 5000) / 1000),
   );
   $('#collect-settings-budget').value = String(
     Math.round((Number(settings.budget_ms) || 60000) / 1000),
@@ -2135,12 +2135,12 @@ function toggleCollectSettings() {
 async function saveCollectSettings() {
   const button = $('#collect-settings-save');
   const error = $('#collect-settings-error');
-  const sourceSeconds = Number.parseInt($('#collect-settings-source-timeout').value, 10);
+  const subscriptionSeconds = Number.parseInt($('#collect-settings-subscription-timeout').value, 10);
   const budgetSeconds = Number.parseInt($('#collect-settings-budget').value, 10);
   const deadlineSeconds = Number.parseInt($('#collect-settings-deadline').value, 10);
   const message =
-    !Number.isInteger(sourceSeconds) || sourceSeconds < 1 || sourceSeconds > 30
-      ? '单来源超时必须在 1 到 30 秒之间。'
+    !Number.isInteger(subscriptionSeconds) || subscriptionSeconds < 1 || subscriptionSeconds > 30
+      ? '单订阅超时必须在 1 到 30 秒之间。'
       : !Number.isInteger(budgetSeconds) || budgetSeconds < 1 || budgetSeconds > 300
         ? '任务总预算必须在 1 到 300 秒之间。'
         : !Number.isInteger(deadlineSeconds) || deadlineSeconds < 60 || deadlineSeconds > 4200
@@ -2159,7 +2159,7 @@ async function saveCollectSettings() {
       body: {
         ...(state.collectSettings || {}),
         enabled: $('#collect-settings-enabled').getAttribute('aria-checked') === 'true',
-        source_timeout_ms: sourceSeconds * 1000,
+        subscription_timeout_ms: subscriptionSeconds * 1000,
         budget_ms: budgetSeconds * 1000,
         job_deadline_secs: deadlineSeconds,
       },
@@ -2731,7 +2731,7 @@ function authorizationRow(item) {
   return `<tr class="${stateClass}" role="row">
     <td role="cell" data-label="渠道"><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${esc(channelCapabilityLabel(meta))}</small></div></td>
     <td role="cell" data-label="规则"><div class="row-primary"><strong>${formatNumber(item.enabled_rule_count)} 启用</strong>${disabledRules}</div></td>
-    <td role="cell" data-label="写入 Key"><div class="row-primary"><strong>${formatNumber(item.matching_key_count)}</strong>${item.key_mode ? `<small>${esc(channelSourceCounts(item))}</small>` : ''}</div></td>
+    <td role="cell" data-label="写入 Key"><div class="row-primary"><strong>${formatNumber(item.matching_key_count)}</strong>${item.key_mode ? `<small>${esc(channelSubscriptionCounts(item))}</small>` : ''}</div></td>
     <td role="cell" data-label="当前方式"><div class="row-primary">${keyModeChip(item.key_mode)}${!item.key_mode && item.preauthorize_key_mode ? `<small>预授权 ${keyModeText(item.preauthorize_key_mode)}</small>` : ''}</div></td>
     <td role="cell" data-label="授权方式">${keyModeChip(item.approved_key_mode)}</td>
     <td role="cell" data-label="状态">${authStatusChip(item.state)}</td>
@@ -3006,7 +3006,7 @@ async function openChannelAuth(channelId) {
   const ruleItems = enabledRules
     .map(
       (rule) =>
-        `<li><span class="mono">${esc(rule.source)} / ${esc(rule.model)}</span>${keyModeChip(rule.key_mode)}</li>`,
+        `<li><span class="mono">${esc(rule.subscription)} / ${esc(rule.model)}</span>${keyModeChip(rule.key_mode)}</li>`,
     )
     .join('');
   const keys = previewChannel ? previewChannel.keys || [] : [];
@@ -3015,7 +3015,7 @@ async function openChannelAuth(channelId) {
   const keyItems = visible
     .map(
       (key) =>
-        `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
+        `<li><span class="mono">${esc(key.subscription)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
     )
     .join('');
 
@@ -3143,7 +3143,7 @@ function keyModeText(mode) {
   return '未知';
 }
 
-function channelSourceCounts(item) {
+function channelSubscriptionCounts(item) {
   const replace = Number(item.replace_key_count) || 0;
   const append = Number(item.append_key_count) || 0;
   return `覆盖 ${formatNumber(replace)} + 追加 ${formatNumber(append)}`;
@@ -3194,7 +3194,7 @@ function previewTotals(channels) {
 }
 
 function previewKeyItem(key) {
-  return `<li><span class="mono">${esc(key.source)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`;
+  return `<li><span class="mono">${esc(key.subscription)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`;
 }
 
 function wildcardMatch(pattern, value) {
@@ -3228,7 +3228,7 @@ function ruleMatchesKey(rule, key) {
   if (!rule.enabled) return false;
   const models = key.models && key.models.length ? key.models : [key.model];
   return (
-    wildcardMatch(rule.source, key.source) &&
+    wildcardMatch(rule.subscription, key.subscription) &&
     models.some((model) => wildcardMatch(rule.model, model))
   );
 }
@@ -3247,7 +3247,7 @@ function matchedRulesForChannel(channel, rules) {
 function previewRuleRow(rule) {
   return `<li class="preview-rule">
     <span class="preview-rule-id">#${rule.id}</span>
-    <span class="preview-rule-pattern"><span class="mono">${esc(rule.source)}</span><span class="rule-mapping-arrow" aria-hidden="true">→</span><span class="mono">${esc(rule.model)}</span></span>
+    <span class="preview-rule-pattern"><span class="mono">${esc(rule.subscription)}</span><span class="rule-mapping-arrow" aria-hidden="true">→</span><span class="mono">${esc(rule.model)}</span></span>
     ${keyModeChip(rule.key_mode)}
   </li>`;
 }

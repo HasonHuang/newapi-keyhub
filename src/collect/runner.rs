@@ -4,7 +4,7 @@ use anyhow::Result;
 use tokio::sync::watch;
 
 use crate::collect::batch::recompute_batch;
-use crate::collect::model::{CollectJob, RequestedSource};
+use crate::collect::model::{CollectJob, RequestedSubscription};
 use crate::collect::settings::CollectSettings;
 use crate::state::AppState;
 use crate::store::Db;
@@ -13,7 +13,7 @@ use crate::store::Db;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliverableJob {
     pub job: CollectJob,
-    pub sources: Vec<RequestedSource>,
+    pub subscriptions: Vec<RequestedSubscription>,
     pub budget_ms: u64,
 }
 
@@ -24,7 +24,7 @@ pub struct DeliverableJob {
 pub fn take_next_job(
     db: &Db,
     client_id: i64,
-    current_sources: &[String],
+    current_subscriptions: &[String],
     settings: &CollectSettings,
     now_ms: i64,
 ) -> Result<Option<DeliverableJob>> {
@@ -49,17 +49,17 @@ pub fn take_next_job(
             return Ok(None);
         }
 
-        let mut sources = Vec::new();
-        for source in &candidate.requested_sources {
-            if current_sources.contains(&source.source_key) {
-                sources.push(source.clone());
+        let mut subscriptions = Vec::new();
+        for subscription in &candidate.requested_subscriptions {
+            if current_subscriptions.contains(&subscription.subscription_key) {
+                subscriptions.push(subscription.clone());
             } else {
-                db.insert_skipped_collect_item(candidate.id, source, now_ms)?;
+                db.insert_skipped_collect_item(candidate.id, subscription, now_ms)?;
             }
         }
 
-        if sources.is_empty() {
-            db.fail_collect_job_no_available_sources(candidate.id, now_ms)?;
+        if subscriptions.is_empty() {
+            db.fail_collect_job_no_available_subscriptions(candidate.id, now_ms)?;
             if let Some(batch_id) = candidate.batch_id {
                 recompute_batch(db, batch_id, now_ms)?;
             }
@@ -72,7 +72,7 @@ pub fn take_next_job(
         }
         return Ok(Some(DeliverableJob {
             job,
-            sources,
+            subscriptions,
             budget_ms,
         }));
     }
@@ -139,7 +139,7 @@ mod tests {
     use crate::collect::auth::{NewCollectClient, create_client};
     use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
     use crate::collect::model::{BatchStatus, CollectTrigger, ItemStatus, JobStatus};
-    use crate::collect::source::CollectSourcePatch;
+    use crate::collect::subscription::CollectSubscriptionPatch;
 
     fn new_client(db: &Db, slug: &str, now_ms: i64) -> i64 {
         create_client(
@@ -155,15 +155,15 @@ mod tests {
         .id
     }
 
-    fn enable_source(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_sources(client_id, &[key.into()], 10)
+    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
+        db.upsert_collect_subscriptions(client_id, &[key.into()], 10)
             .unwrap();
-        db.update_collect_source(
+        db.update_collect_subscription(
             client_id,
             key,
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             20,
@@ -182,7 +182,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids,
-                source_keys: None,
+                subscription_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -220,12 +220,12 @@ mod tests {
     }
 
     #[test]
-    fn take_next_job_filters_unavailable_sources_and_marks_delivered() {
+    fn take_next_job_filters_unavailable_subscriptions_and_marks_delivered() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
-        enable_source(&db, client, "b");
+        enable_subscription(&db, client, "a");
+        enable_subscription(&db, client, "b");
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
@@ -237,16 +237,16 @@ mod tests {
         assert_eq!(deliverable.job.status, JobStatus::Delivered);
         assert_eq!(deliverable.job.attempt, 1);
         assert_eq!(deliverable.job.delivered_at_ms, Some(1_000));
-        assert_eq!(deliverable.sources.len(), 1);
-        assert_eq!(deliverable.sources[0].source_key, "a");
+        assert_eq!(deliverable.subscriptions.len(), 1);
+        assert_eq!(deliverable.subscriptions[0].subscription_key, "a");
         assert_eq!(deliverable.budget_ms, 60_000);
 
         let items = db.collect_job_items(job_id).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].source_key, "b");
+        assert_eq!(items[0].subscription_key, "b");
         assert_eq!(items[0].status, ItemStatus::Skipped);
         assert_eq!(items[0].error_code.as_deref(), Some("unavailable"));
-        assert_eq!(items[0].ingest_source.as_deref(), Some("cli_a/b"));
+        assert_eq!(items[0].ingest_subscription.as_deref(), Some("cli_a/b"));
 
         let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
         assert_eq!(batch.status, BatchStatus::Running);
@@ -254,12 +254,12 @@ mod tests {
     }
 
     #[test]
-    fn no_available_sources_fails_job_and_returns_none() {
+    fn no_available_subscriptions_fails_job_and_returns_none() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
-        enable_source(&db, client, "b");
+        enable_subscription(&db, client, "a");
+        enable_subscription(&db, client, "b");
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
@@ -268,7 +268,10 @@ mod tests {
         assert!(deliverable.is_none());
         let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Failed);
-        assert_eq!(jobs[0].error_code.as_deref(), Some("no_available_sources"));
+        assert_eq!(
+            jobs[0].error_code.as_deref(),
+            Some("no_available_subscriptions")
+        );
         assert_eq!(jobs[0].finished_at_ms, Some(1_000));
         assert_eq!(jobs[0].attempt, 0);
 
@@ -290,7 +293,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
+        enable_subscription(&db, client, "a");
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
@@ -321,8 +324,8 @@ mod tests {
         let settings = CollectSettings::default();
         let delivered_client = new_client(&db, "cli_a", 1);
         let queued_client = new_client(&db, "cli_b", 1);
-        enable_source(&db, delivered_client, "a");
-        enable_source(&db, queued_client, "a");
+        enable_subscription(&db, delivered_client, "a");
+        enable_subscription(&db, queued_client, "a");
         let batch = make_batch(&db, vec![delivered_client, queued_client], &settings, 0);
         let delivered_job = batch
             .jobs
@@ -378,7 +381,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
+        enable_subscription(&db, client, "a");
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
@@ -403,8 +406,8 @@ mod tests {
         let settings = CollectSettings::default();
         let delivered_client = new_client(&db, "cli_a", 1);
         let queued_client = new_client(&db, "cli_b", 1);
-        enable_source(&db, delivered_client, "a");
-        enable_source(&db, queued_client, "a");
+        enable_subscription(&db, delivered_client, "a");
+        enable_subscription(&db, queued_client, "a");
         let batch = make_batch(&db, vec![delivered_client, queued_client], &settings, 0);
         let delivered_job = batch
             .jobs
@@ -443,7 +446,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
+        enable_subscription(&db, client, "a");
         let creation = make_batch(&db, vec![client], &settings, 0);
         let queued_job = creation.jobs[0].id;
 
@@ -459,7 +462,7 @@ mod tests {
                 creation.batch.id,
                 client,
                 CollectTrigger::Manual,
-                &creation.jobs[0].requested_sources,
+                &creation.jobs[0].requested_subscriptions,
                 settings.budget_ms,
                 180_000,
                 0,
@@ -476,12 +479,12 @@ mod tests {
     }
 
     #[test]
-    fn filtered_source_is_not_inserted_twice_on_second_call() {
+    fn filtered_subscription_is_not_inserted_twice_on_second_call() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
-        enable_source(&db, client, "b");
+        enable_subscription(&db, client, "a");
+        enable_subscription(&db, client, "b");
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
@@ -495,7 +498,7 @@ mod tests {
 
         let items = db.collect_job_items(job_id).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].source_key, "b");
+        assert_eq!(items[0].subscription_key, "b");
         assert_eq!(items[0].created_at_ms, 1_000);
     }
 
@@ -505,8 +508,8 @@ mod tests {
         let settings = CollectSettings::default();
         let delivered_client = new_client(&db, "cli_a", 1);
         let queued_client = new_client(&db, "cli_b", 1);
-        enable_source(&db, delivered_client, "a");
-        enable_source(&db, queued_client, "a");
+        enable_subscription(&db, delivered_client, "a");
+        enable_subscription(&db, queued_client, "a");
         let batch = make_batch(&db, vec![delivered_client, queued_client], &settings, 0);
         take_next_job(&db, delivered_client, &["a".into()], &settings, 1_000)
             .unwrap()
@@ -532,8 +535,8 @@ mod tests {
         let settings = CollectSettings::default();
         let expiring_client = new_client(&db, "cli_a", 1);
         let succeeded_client = new_client(&db, "cli_b", 1);
-        enable_source(&db, expiring_client, "a");
-        enable_source(&db, succeeded_client, "a");
+        enable_subscription(&db, expiring_client, "a");
+        enable_subscription(&db, succeeded_client, "a");
         let batch = make_batch(&db, vec![expiring_client, succeeded_client], &settings, 0);
         let succeeded_job = batch
             .jobs
@@ -557,19 +560,19 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
+        enable_subscription(&db, client, "a");
         let creation = create_batch(
             &db,
             &NewBatch {
                 label: None,
                 client_ids: vec![client],
-                source_keys: None,
+                subscription_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
                 requested_by: None,
                 overrides: BatchOverrides {
-                    source_timeout_ms: None,
+                    subscription_timeout_ms: None,
                     budget_ms: Some(20_000),
                     job_deadline_secs: None,
                 },
@@ -592,7 +595,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client, "a");
+        enable_subscription(&db, client, "a");
         let creation = make_batch(&db, vec![client], &settings, 0);
 
         // Deadline is 180_000 ms. At 130_000 ms only 50_000 ms remain.

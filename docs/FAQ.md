@@ -99,13 +99,13 @@ docker compose exec -it newapi-keyhub newapi-keyhub passwd
 检查字段：
 
 - `key` 不能为空，不能包含换行或控制字符。
-- `source` 不能为空。
+- `subscription` 不能为空。
 - `model` 不能是空数组。最多 32 个模型。
 - 请求体不能超过 64 KiB。
 
 ## NewAPI 渠道保留旧 Key
 
-追加不会删除旧 Key。覆盖会替换 Key 集合。如果来源没有新的有效 Key，服务不会发送空列表。NewAPI 也不能把多 Key 渠道清空到 0 个 Key。
+追加不会删除旧 Key。覆盖会替换 Key 集合。如果订阅没有新的有效 Key，服务不会发送空列表。NewAPI 也不能把多 Key 渠道清空到 0 个 Key。
 
 请在 NewAPI 中删除并重建渠道，或人工清理。
 

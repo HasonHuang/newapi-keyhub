@@ -4,7 +4,8 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{TransactionBehavior, params};
 
 use crate::collect::model::{
-    BatchStatus, ClientStatus, CollectBatch, CollectJob, CollectTrigger, JobStatus, RequestedSource,
+    BatchStatus, ClientStatus, CollectBatch, CollectJob, CollectTrigger, JobStatus,
+    RequestedSubscription,
 };
 use crate::collect::settings::CollectSettings;
 use crate::collect::store::new_job_uid;
@@ -13,7 +14,7 @@ use crate::store::Db;
 /// Optional per-batch overrides for collect timing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BatchOverrides {
-    pub source_timeout_ms: Option<u64>,
+    pub subscription_timeout_ms: Option<u64>,
     pub budget_ms: Option<u64>,
     pub job_deadline_secs: Option<u64>,
 }
@@ -23,7 +24,7 @@ pub struct BatchOverrides {
 pub struct NewBatch {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub source_keys: Option<Vec<String>>,
+    pub subscription_keys: Option<Vec<String>>,
     pub trigger: CollectTrigger,
     pub parent_batch_id: Option<i64>,
     pub schedule_id: Option<i64>,
@@ -62,10 +63,10 @@ pub fn create_batch(
         .filter(|id| seen.insert(*id))
         .collect();
     let clients_total = client_ids.len() as i64;
-    let source_timeout_ms = input
+    let subscription_timeout_ms = input
         .overrides
-        .source_timeout_ms
-        .unwrap_or(settings.source_timeout_ms);
+        .subscription_timeout_ms
+        .unwrap_or(settings.subscription_timeout_ms);
     let budget_ms = input.overrides.budget_ms.unwrap_or(settings.budget_ms);
     let deadline_secs = input
         .overrides
@@ -73,7 +74,7 @@ pub fn create_batch(
         .unwrap_or(settings.job_deadline_secs);
 
     // Read phase. Decide the job set and the skip reasons.
-    let mut planned: Vec<(i64, Vec<RequestedSource>)> = Vec::new();
+    let mut planned: Vec<(i64, Vec<RequestedSubscription>)> = Vec::new();
     let mut skipped: Vec<SkippedClient> = Vec::new();
     for &client_id in &client_ids {
         let Some(client) = db.collect_client(client_id)? else {
@@ -108,33 +109,35 @@ pub fn create_batch(
             continue;
         }
 
-        let mut sources: Vec<_> = db
-            .list_collect_sources(client_id)?
+        let mut subscriptions: Vec<_> = db
+            .list_collect_subscriptions(client_id)?
             .into_iter()
-            .filter(|source| source.enabled && source.available && !source.models.is_empty())
+            .filter(|subscription| {
+                subscription.enabled && subscription.available && !subscription.models.is_empty()
+            })
             .collect();
-        if let Some(keys) = &input.source_keys {
-            sources.retain(|source| keys.contains(&source.source_key));
+        if let Some(keys) = &input.subscription_keys {
+            subscriptions.retain(|subscription| keys.contains(&subscription.subscription_key));
         }
-        sources.sort_by(|left, right| left.source_key.cmp(&right.source_key));
-        sources.truncate(settings.max_sources_per_job as usize);
-        if sources.is_empty() {
+        subscriptions.sort_by(|left, right| left.subscription_key.cmp(&right.subscription_key));
+        subscriptions.truncate(settings.max_subscriptions_per_job as usize);
+        if subscriptions.is_empty() {
             skipped.push(SkippedClient {
                 client_id,
-                reason: "no_sources",
+                reason: "no_subscriptions",
             });
             continue;
         }
-        let requested_sources = sources
+        let requested_subscriptions = subscriptions
             .into_iter()
-            .map(|source| RequestedSource {
-                source_key: source.source_key,
-                ingest_source: source.ingest_source,
-                models: source.models,
-                timeout_ms: source_timeout_ms,
+            .map(|subscription| RequestedSubscription {
+                subscription_key: subscription.subscription_key,
+                ingest_subscription: subscription.ingest_subscription,
+                models: subscription.models,
+                timeout_ms: subscription_timeout_ms,
             })
             .collect();
-        planned.push((client_id, requested_sources));
+        planned.push((client_id, requested_subscriptions));
     }
 
     let clients_skipped = skipped.len() as i64;
@@ -144,7 +147,7 @@ pub fn create_batch(
             "INSERT INTO collect_batches
                 (label, trigger, status, parent_batch_id, schedule_id, requested_by,
                  clients_total, clients_ok, clients_failed, clients_skipped,
-                 source_timeout_ms, budget_ms, job_deadline_secs, created_at_ms)
+                 subscription_timeout_ms, budget_ms, job_deadline_secs, created_at_ms)
              VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, 0, 0, ?7, ?8, ?9, ?10, ?11)",
             params![
                 input.label,
@@ -154,7 +157,7 @@ pub fn create_batch(
                 input.requested_by,
                 clients_total,
                 clients_skipped,
-                source_timeout_ms as i64,
+                subscription_timeout_ms as i64,
                 budget_ms as i64,
                 deadline_secs as i64,
                 now_ms,
@@ -163,12 +166,12 @@ pub fn create_batch(
         let batch_id = tx.last_insert_rowid();
 
         let deadline_at_ms = now_ms + (deadline_secs as i64) * 1_000;
-        for (client_id, requested_sources) in &planned {
-            let requested_sources = serde_json::to_string(requested_sources)?;
+        for (client_id, requested_subscriptions) in &planned {
+            let requested_subscriptions = serde_json::to_string(requested_subscriptions)?;
             tx.execute(
                 "INSERT INTO collect_jobs
                     (job_uid, batch_id, client_id, trigger, status,
-                     requested_sources, attempt, budget_ms, created_at_ms,
+                     requested_subscriptions, attempt, budget_ms, created_at_ms,
                      delivered_at_ms, deadline_at_ms, finished_at_ms)
                  VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, ?7, NULL, ?8, NULL)",
                 params![
@@ -176,7 +179,7 @@ pub fn create_batch(
                     batch_id,
                     client_id,
                     input.trigger.as_str(),
-                    requested_sources,
+                    requested_subscriptions,
                     budget_ms as i64,
                     now_ms,
                     deadline_at_ms,
@@ -326,9 +329,9 @@ mod tests {
     use super::*;
     use crate::collect::auth::{NewCollectClient, create_client};
     use crate::collect::model::{
-        ClientStatus, CollectClient, JobStatus, NewCollectEvent, RequestedSource,
+        ClientStatus, CollectClient, JobStatus, NewCollectEvent, RequestedSubscription,
     };
-    use crate::collect::source::CollectSourcePatch;
+    use crate::collect::subscription::CollectSubscriptionPatch;
     use crate::model::Trigger;
 
     fn new_client(db: &Db, slug: &str, now_ms: i64) -> CollectClient {
@@ -344,15 +347,15 @@ mod tests {
         .0
     }
 
-    fn enable_source(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_sources(client_id, &[key.into()], 10)
+    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
+        db.upsert_collect_subscriptions(client_id, &[key.into()], 10)
             .unwrap();
-        db.update_collect_source(
+        db.update_collect_subscription(
             client_id,
             key,
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             20,
@@ -364,7 +367,7 @@ mod tests {
         NewBatch {
             label: None,
             client_ids,
-            source_keys: None,
+            subscription_keys: None,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             schedule_id: None,
@@ -385,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_skips_disabled_busy_and_empty_sources() {
+    fn batch_skips_disabled_busy_and_empty_subscriptions() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let (a, _) = create_client(
@@ -406,13 +409,14 @@ mod tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_sources(a.id, &["x".into()], 10).unwrap();
-        db.update_collect_source(
+        db.upsert_collect_subscriptions(a.id, &["x".into()], 10)
+            .unwrap();
+        db.update_collect_subscription(
             a.id,
             "x",
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             20,
@@ -423,7 +427,7 @@ mod tests {
             &NewBatch {
                 label: Some("incident".into()),
                 client_ids: vec![a.id, b.id],
-                source_keys: None,
+                subscription_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -456,45 +460,46 @@ mod tests {
     }
 
     #[test]
-    fn batch_truncates_sources_to_limit() {
+    fn batch_truncates_subscriptions_to_limit() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings {
-            max_sources_per_job: 2,
+            max_subscriptions_per_job: 2,
             ..Default::default()
         };
         let client = new_client(&db, "cli_a", 1);
         for key in ["d", "b", "a", "c"] {
-            enable_source(&db, client.id, key);
+            enable_subscription(&db, client.id, key);
         }
         let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 100).unwrap();
         assert_eq!(creation.jobs.len(), 1);
         let keys: Vec<&str> = creation.jobs[0]
-            .requested_sources
+            .requested_subscriptions
             .iter()
-            .map(|source| source.source_key.as_str())
+            .map(|subscription| subscription.subscription_key.as_str())
             .collect();
         assert_eq!(keys, ["a", "b"]);
         assert_eq!(
-            creation.jobs[0].requested_sources[0].timeout_ms,
-            settings.source_timeout_ms
+            creation.jobs[0].requested_subscriptions[0].timeout_ms,
+            settings.subscription_timeout_ms
         );
     }
 
     #[test]
     fn job_snapshot_never_exceeds_the_protocol_item_limit() {
         let db = Db::in_memory().unwrap();
-        db.set_setting("collect_max_sources_per_job", "9").unwrap();
+        db.set_setting("collect_max_subscriptions_per_job", "9")
+            .unwrap();
         let settings = CollectSettings::load(&db).unwrap();
-        assert_eq!(settings.max_sources_per_job, 8);
+        assert_eq!(settings.max_subscriptions_per_job, 8);
 
         let client = new_client(&db, "cli_a", 1);
         for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
-            enable_source(&db, client.id, key);
+            enable_subscription(&db, client.id, key);
         }
         let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 100).unwrap();
 
         assert_eq!(creation.jobs.len(), 1);
-        assert_eq!(creation.jobs[0].requested_sources.len(), 8);
+        assert_eq!(creation.jobs[0].requested_subscriptions.len(), 8);
     }
 
     #[test]
@@ -532,7 +537,7 @@ mod tests {
     fn create_batch_dedupes_client_ids() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client.id, client.id, client.id]),
@@ -549,7 +554,7 @@ mod tests {
     fn batch_inserts_one_created_event() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let mut input = manual_batch(vec![client.id]);
         input.label = Some("nightly".into());
         input.requested_by = Some("admin".into());
@@ -566,7 +571,7 @@ mod tests {
     fn create_batch_reports_exact_skip_reasons() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
-        let no_sources = new_client(&db, "cli_none", 1);
+        let no_subscriptions = new_client(&db, "cli_none", 1);
         let disabled = new_client(&db, "cli_disabled", 1);
         db.set_collect_client_status(disabled.id, ClientStatus::Disabled, 5)
             .unwrap();
@@ -574,13 +579,19 @@ mod tests {
         db.set_collect_client_status(revoked.id, ClientStatus::Revoked, 5)
             .unwrap();
         let busy = new_client(&db, "cli_busy", 1);
-        enable_source(&db, busy.id, "x");
+        enable_subscription(&db, busy.id, "x");
         let first = create_batch(&db, &manual_batch(vec![busy.id]), &settings, 50).unwrap();
         assert_eq!(first.jobs.len(), 1);
 
         let creation = create_batch(
             &db,
-            &manual_batch(vec![no_sources.id, disabled.id, revoked.id, busy.id, 999]),
+            &manual_batch(vec![
+                no_subscriptions.id,
+                disabled.id,
+                revoked.id,
+                busy.id,
+                999,
+            ]),
             &settings,
             100,
         )
@@ -590,7 +601,7 @@ mod tests {
             .iter()
             .map(|skipped| (skipped.client_id, skipped.reason))
             .collect();
-        assert!(reasons.contains(&(no_sources.id, "no_sources")));
+        assert!(reasons.contains(&(no_subscriptions.id, "no_subscriptions")));
         assert!(reasons.contains(&(disabled.id, "disabled")));
         assert!(reasons.contains(&(revoked.id, "revoked")));
         assert!(reasons.contains(&(busy.id, "busy")));
@@ -602,24 +613,24 @@ mod tests {
     }
 
     #[test]
-    fn create_batch_snapshots_sources_and_deadline() {
+    fn create_batch_snapshots_subscriptions_and_deadline() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings {
-            source_timeout_ms: 7_000,
+            subscription_timeout_ms: 7_000,
             ..Default::default()
         };
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 1_000).unwrap();
         let job = &creation.jobs[0];
         assert_eq!(job.status, JobStatus::Queued);
         assert_eq!(job.attempt, 0);
         assert_eq!(job.deadline_at_ms, 1_000 + 180_000);
         assert_eq!(
-            job.requested_sources,
-            vec![RequestedSource {
-                source_key: "x".into(),
-                ingest_source: "cli_a/x".into(),
+            job.requested_subscriptions,
+            vec![RequestedSubscription {
+                subscription_key: "x".into(),
+                ingest_subscription: "cli_a/x".into(),
                 models: vec!["m".into()],
                 timeout_ms: 7_000,
             }]
@@ -633,10 +644,10 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let mut input = manual_batch(vec![client.id]);
         input.overrides = BatchOverrides {
-            source_timeout_ms: Some(7_000),
+            subscription_timeout_ms: Some(7_000),
             budget_ms: Some(50_000),
             job_deadline_secs: Some(300),
         };
@@ -644,8 +655,8 @@ mod tests {
         let job = &creation.jobs[0];
         assert_eq!(job.deadline_at_ms, 301_000);
         assert_eq!(job.budget_ms, 50_000);
-        assert_eq!(job.requested_sources[0].timeout_ms, 7_000);
-        assert_eq!(creation.batch.source_timeout_ms, 7_000);
+        assert_eq!(job.requested_subscriptions[0].timeout_ms, 7_000);
+        assert_eq!(creation.batch.subscription_timeout_ms, 7_000);
         assert_eq!(creation.batch.budget_ms, 50_000);
         assert_eq!(creation.batch.job_deadline_secs, 300);
     }
@@ -654,36 +665,39 @@ mod tests {
     fn create_batch_defaults_to_settings() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings {
-            source_timeout_ms: 4_000,
+            subscription_timeout_ms: 4_000,
             budget_ms: 45_000,
             job_deadline_secs: 240,
             ..Default::default()
         };
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let creation = create_batch(&db, &manual_batch(vec![client.id]), &settings, 1_000).unwrap();
-        assert_eq!(creation.jobs[0].requested_sources[0].timeout_ms, 4_000);
+        assert_eq!(
+            creation.jobs[0].requested_subscriptions[0].timeout_ms,
+            4_000
+        );
         assert_eq!(creation.jobs[0].budget_ms, 45_000);
         assert_eq!(creation.jobs[0].deadline_at_ms, 241_000);
-        assert_eq!(creation.batch.source_timeout_ms, 4_000);
+        assert_eq!(creation.batch.subscription_timeout_ms, 4_000);
         assert_eq!(creation.batch.budget_ms, 45_000);
         assert_eq!(creation.batch.job_deadline_secs, 240);
     }
 
     #[test]
-    fn create_batch_source_filter_intersects_requested_keys() {
+    fn create_batch_subscription_filter_intersects_requested_keys() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
         for key in ["a", "b", "c"] {
-            enable_source(&db, client.id, key);
+            enable_subscription(&db, client.id, key);
         }
         let mut input = manual_batch(vec![client.id]);
-        input.source_keys = Some(vec!["c".into(), "a".into()]);
+        input.subscription_keys = Some(vec!["c".into(), "a".into()]);
         let creation = create_batch(&db, &input, &CollectSettings::default(), 100).unwrap();
         let keys: Vec<&str> = creation.jobs[0]
-            .requested_sources
+            .requested_subscriptions
             .iter()
-            .map(|source| source.source_key.as_str())
+            .map(|subscription| subscription.subscription_key.as_str())
             .collect();
         assert_eq!(keys, ["a", "c"]);
     }
@@ -692,7 +706,7 @@ mod tests {
     fn recompute_all_success_marks_batch_success() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client.id]),
@@ -716,8 +730,8 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let first = new_client(&db, "cli_a", 1);
         let second = new_client(&db, "cli_b", 1);
-        enable_source(&db, first.id, "x");
-        enable_source(&db, second.id, "x");
+        enable_subscription(&db, first.id, "x");
+        enable_subscription(&db, second.id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![first.id, second.id]),
@@ -738,7 +752,7 @@ mod tests {
     fn recompute_skipped_client_with_all_success_marks_partial() {
         let db = Db::in_memory().unwrap();
         let eligible = new_client(&db, "cli_ok", 1);
-        enable_source(&db, eligible.id, "x");
+        enable_subscription(&db, eligible.id, "x");
         let skipped = new_client(&db, "cli_none", 1);
         let creation = create_batch(
             &db,
@@ -760,7 +774,7 @@ mod tests {
     fn recompute_all_failed_marks_batch_failed() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client.id]),
@@ -779,7 +793,7 @@ mod tests {
     fn recompute_queued_job_marks_batch_running() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client.id]),
@@ -832,7 +846,7 @@ mod tests {
     fn collect_job_items_is_empty_for_a_new_job() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
-        enable_source(&db, client.id, "x");
+        enable_subscription(&db, client.id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client.id]),

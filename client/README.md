@@ -1,8 +1,8 @@
 # KeyHub 采集客户端
 
-`keyhub-collect.sh` 从 KeyHub 服务端领取采集任务。它在本机运行来源脚本，然后上报结果。脚本只使用 POSIX `sh`。它不需要 SQLite、`jq` 或 Node.js。
+`keyhub-collect.sh` 从 KeyHub 服务端领取采集任务。它在本机运行订阅脚本，然后上报结果。脚本只使用 POSIX `sh`。它不需要 SQLite、`jq` 或 Node.js。
 
-每次 cron 运行只做一轮：长轮询、执行来源、上报结果。它不留常驻进程。
+每次 cron 运行只做一轮：长轮询、执行订阅、上报结果。它不留常驻进程。
 
 启用主动采集是管理 API 操作。当前版本的管理台没有启用开关。命令见 [docs/usage.md](../docs/usage.md) 的“14.1 启用功能”。
 
@@ -12,17 +12,17 @@
 | --- | --- |
 | `keyhub-collect.sh` | 客户端主脚本 |
 | `agent.env.example` | 配置示例 |
-| `sources.d.example/env.sh` | 来源脚本示例 |
+| `subscriptions.d.example/env.sh` | 订阅脚本示例 |
 | `test/run.sh` | 本地测试 |
 
 ## 安装
 
 1. 复制 `keyhub-collect.sh` 到 `/usr/local/bin/`。
-2. 创建配置目录和来源目录。
+2. 创建配置目录和订阅目录。
 
 ```sh
-mkdir -p /etc/keyhub/sources.d
-chmod 700 /etc/keyhub /etc/keyhub/sources.d
+mkdir -p /etc/keyhub/subscriptions.d
+chmod 700 /etc/keyhub /etc/keyhub/subscriptions.d
 ```
 
 3. 复制配置示例。
@@ -62,24 +62,24 @@ sh /usr/local/bin/keyhub-collect.sh check
 | --- | --- | --- |
 | `POLL_TIMEOUT_MS` | `25000` | 长轮询等待时间，单位毫秒。 |
 | `HTTP_TIMEOUT_SECS` | `35` | curl 总超时，单位秒。 |
-| `SOURCE_TIMEOUT_SECS` | `5` | 单个来源的超时上限，单位秒。 |
-| `MAX_SOURCES_PER_JOB` | `8` | 每次上报的来源上限。范围为 `1..=8`。服务端最多接受 8 个。 |
+| `SUBSCRIPTION_TIMEOUT_SECS` | `5` | 单个订阅的超时上限，单位秒。 |
+| `MAX_SUBSCRIPTIONS_PER_JOB` | `8` | 每次上报的订阅上限。范围为 `1..=8`。服务端最多接受 8 个。 |
 | `LOCK_DIR` | 运行时目录下的锁目录 | 防止两个实例同时运行。 |
-| `SOURCES_DIR` | `/etc/keyhub/sources.d` | 来源脚本目录。 |
-| `ENV_SOURCES` | `ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY` | 从环境变量读取的来源 key。 |
+| `SUBSCRIPTIONS_DIR` | `/etc/keyhub/subscriptions.d` | 订阅脚本目录。 |
+| `ENV_SUBSCRIPTIONS` | `ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY` | 从环境变量读取的订阅标识。 |
 | `RUN_BUDGET_SECS` | `120` | 单次运行预算，单位秒。用于清理残留锁。 |
 
 配置是 shell 语法。脚本用 `.` 读取它。请只让受信用户写入该文件。
 
 客户端通过请求头发送令牌，并在请求正文中发送 Key。远程连接必须使用 `https://`。`http://` 只允许回环主机，因为回环流量不离开本机。
 
-## 来源
+## 订阅
 
-来源有两类。脚本优先。
+订阅有两类。脚本优先。
 
-### 脚本来源
+### 脚本订阅
 
-把可执行文件放在 `$SOURCES_DIR/<key>.sh`。`<key>` 必须匹配 `[A-Za-z0-9._-]{1,64}`。
+把可执行文件放在 `$SUBSCRIPTIONS_DIR/<key>.sh`。`<key>` 必须匹配 `[A-Za-z0-9._-]{1,64}`。
 
 脚本必须满足以下条件。否则客户端上报 `permission_denied`。
 
@@ -88,8 +88,8 @@ sh /usr/local/bin/keyhub-collect.sh check
 - 所有者必须有执行权限。
 
 ```sh
-chown agent:agent /etc/keyhub/sources.d/env.sh
-chmod 700 /etc/keyhub/sources.d/env.sh
+chown agent:agent /etc/keyhub/subscriptions.d/env.sh
+chmod 700 /etc/keyhub/subscriptions.d/env.sh
 ```
 
 脚本的约定：
@@ -114,26 +114,26 @@ printf '%s\n' "$MY_API_KEY"
 printf '%s\n' "model-a,model-b"
 ```
 
-### 环境变量来源
+### 环境变量订阅
 
-把变量名加入 `ENV_SOURCES`。客户端用 `printenv` 读取它。变量为空时上报 `not_found`。
+把变量名加入 `ENV_SUBSCRIPTIONS`。客户端用 `printenv` 读取它。变量为空时上报 `not_found`。
 
-环境变量来源适合 systemd 或 launchd 注入密钥的场景。
+环境变量订阅适合 systemd 或 launchd 注入密钥的场景。
 
 ## 命令
 
 ```sh
 keyhub-collect.sh          # 同 run
 keyhub-collect.sh run      # 轮询一次。有任务就执行并上报。
-keyhub-collect.sh check    # 发送 CHECK。它执行本地检查，不执行来源。
+keyhub-collect.sh check    # 发送 CHECK。它执行本地检查，不执行订阅脚本。
 ```
 
 `check` 输出示例：
 
 ```text
 client: cli_ab12 active
-source claude-main: available (local: script)
-source openai: missing (local: env)
+subscription console: available (local: script)
+subscription bedrock: missing (local: env)
 token file: ok
 config: ok
 ```
@@ -143,9 +143,9 @@ config: ok
 每次运行只做一轮。脚本先加锁，再发一次长轮询。`POLL_TIMEOUT_MS` 默认为 `25000`。服务端最多持有请求 25 秒。`HTTP_TIMEOUT_SECS` 默认为 `35`。它必须大于轮询时间。
 
 - `IDLE`：当前没有任务。脚本退出 `0`。
-- `COLLECT`：收到任务。脚本执行来源脚本，然后调用 `/send` 上报结果。
+- `COLLECT`：收到任务。脚本执行订阅脚本，然后调用 `/send` 上报结果。
 
-`run` 需要锁。`check` 不需要锁。它不领取任务，也不执行来源。
+`run` 需要锁。`check` 不需要锁。它不领取任务，也不执行订阅。
 
 ## 退出码
 
@@ -154,7 +154,7 @@ config: ok
 | `0` | 成功、`IDLE` 或 `check` 成功。 |
 | `2` | 配置错误、参数错误、服务端 404 或协议版本不支持（HTTP 426）。 |
 | `3` | 认证失败，或客户端被禁用、吊销。 |
-| `4` | 结果已上报，但至少一个来源失败。 |
+| `4` | 结果已上报，但至少一个订阅失败。 |
 | `5` | 网络或服务端错误。结果未确认。协议版本错误除外。 |
 | `6` | 另一个实例持有锁，或服务端返回 `already_polling`。 |
 
@@ -195,7 +195,7 @@ ExecStart=/usr/local/bin/keyhub-collect.sh run
 EnvironmentFile=-/etc/keyhub/agent.env
 ```
 
-服务单元使用专用用户。令牌文件、来源目录、来源脚本和运行目录必须属于 `keyhub-agent`。`/etc/keyhub` 与 `agent.token` 的权限为 `0700`、`0600`。如果使用 systemd 用户单元，请把服务放入对应用户的 `~/.config/systemd/user/`。
+服务单元使用专用用户。令牌文件、订阅目录、订阅脚本和运行目录必须属于 `keyhub-agent`。`/etc/keyhub` 与 `agent.token` 的权限为 `0700`、`0600`。如果使用 systemd 用户单元，请把服务放入对应用户的 `~/.config/systemd/user/`。
 
 ```ini
 # /etc/systemd/system/keyhub-collect.timer
@@ -219,7 +219,7 @@ WantedBy=timers.target
 - 客户端用 `Authorization: Bearer` 请求头发送令牌。
 - 结果临时文件的权限为 `0600`。脚本退出时删除它。
 - Key 只出现在发往服务端的正文中。
-- 来源脚本以运行客户端的用户身份执行。请限制该用户的权限。
+- 订阅脚本以运行客户端的用户身份执行。请限制该用户的权限。
 
 ## 故障排查
 
@@ -230,8 +230,8 @@ WantedBy=timers.target
 | 退出码 `2`，HTTP 426 | 客户端与服务端协议版本不匹配。升级客户端。 |
 | 退出码 `5` | 服务地址、网络、代理和协议版本。 |
 | 退出码 `6` | 是否有另一个实例。锁目录是否残留。 |
-| 来源为 `not_found` | 脚本文件是否存在。环境变量是否为空。 |
-| 来源为 `permission_denied` | 脚本是否属于当前用户。脚本权限是否为 `0700`。所有者是否有执行权限。 |
-| 来源为 `timeout` | 脚本是否超过 `SOURCE_TIMEOUT_SECS`。 |
-| 来源为 `bad_format` | 输出第一行是否为 Key。输出是否含控制字符。 |
-| 来源为 `multiple_keys` | 输出是否多于两行非空内容。 |
+| 订阅为 `not_found` | 脚本文件是否存在。环境变量是否为空。 |
+| 订阅为 `permission_denied` | 脚本是否属于当前用户。脚本权限是否为 `0700`。所有者是否有执行权限。 |
+| 订阅为 `timeout` | 脚本是否超过 `SUBSCRIPTION_TIMEOUT_SECS`。 |
+| 订阅为 `bad_format` | 输出第一行是否为 Key。输出是否含控制字符。 |
+| 订阅为 `multiple_keys` | 输出是否多于两行非空内容。 |

@@ -146,13 +146,13 @@ pub fn fire_schedule(
         &NewBatch {
             label: schedule.label.clone(),
             client_ids: schedule.client_ids.clone(),
-            source_keys: schedule.source_keys.clone(),
+            subscription_keys: schedule.subscription_keys.clone(),
             trigger: CollectTrigger::Schedule,
             parent_batch_id: None,
             schedule_id: Some(schedule.id),
             requested_by: Some("schedule".to_string()),
             overrides: BatchOverrides {
-                source_timeout_ms: Some(schedule.source_timeout_ms),
+                subscription_timeout_ms: Some(schedule.subscription_timeout_ms),
                 budget_ms: Some(schedule.budget_ms),
                 job_deadline_secs: Some(schedule.job_deadline_secs),
             },
@@ -211,8 +211,8 @@ pub async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) {
 mod tests {
     use super::*;
     use crate::collect::auth::{NewCollectClient, create_client};
-    use crate::collect::source::CollectSourcePatch;
     use crate::collect::store::NewCollectBatchSchedule;
+    use crate::collect::subscription::CollectSubscriptionPatch;
     use chrono::Duration;
 
     fn seed_client(db: &Db) -> i64 {
@@ -225,14 +225,14 @@ mod tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_sources(client.id, &["x".into()], 2)
+        db.upsert_collect_subscriptions(client.id, &["x".into()], 2)
             .unwrap();
-        db.update_collect_source(
+        db.update_collect_subscription(
             client.id,
             "x",
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             3,
@@ -246,8 +246,8 @@ mod tests {
             &NewCollectBatchSchedule {
                 label: Some("every second".into()),
                 client_ids: vec![client_id],
-                source_keys: None,
-                source_timeout_ms: 7_000,
+                subscription_keys: None,
+                subscription_timeout_ms: 7_000,
                 budget_ms: 50_000,
                 job_deadline_secs: 300,
                 expression: "* * * * * *".into(),
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].trigger, CollectTrigger::Schedule);
         assert_eq!(batches[0].schedule_id, Some(schedule.id));
-        assert_eq!(batches[0].source_timeout_ms, 7_000);
+        assert_eq!(batches[0].subscription_timeout_ms, 7_000);
         assert_eq!(batches[0].budget_ms, 50_000);
         assert_eq!(batches[0].job_deadline_secs, 300);
     }
@@ -308,7 +308,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids: vec![client],
-                source_keys: None,
+                subscription_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -361,8 +361,8 @@ mod tests {
 mod review_regression_tests {
     use super::*;
     use crate::collect::auth::{NewCollectClient, create_client};
-    use crate::collect::source::CollectSourcePatch;
     use crate::collect::store::NewCollectBatchSchedule;
+    use crate::collect::subscription::CollectSubscriptionPatch;
     use chrono::Duration;
 
     fn seed(tmp: &str) -> (Db, CollectHub, i64) {
@@ -376,14 +376,14 @@ mod review_regression_tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_sources(client.id, &["x".into()], 2)
+        db.upsert_collect_subscriptions(client.id, &["x".into()], 2)
             .unwrap();
-        db.update_collect_source(
+        db.update_collect_subscription(
             client.id,
             "x",
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             3,
@@ -398,8 +398,8 @@ mod review_regression_tests {
             &NewCollectBatchSchedule {
                 label: Some("every second".into()),
                 client_ids: vec![client_id],
-                source_keys: None,
-                source_timeout_ms: 5_000,
+                subscription_keys: None,
+                subscription_timeout_ms: 5_000,
                 budget_ms: 60_000,
                 job_deadline_secs: 180,
                 expression: "* * * * * *".into(),
@@ -444,8 +444,8 @@ mod review_regression_tests {
             &NewCollectBatchSchedule {
                 label: schedule.label.clone(),
                 client_ids: schedule.client_ids.clone(),
-                source_keys: None,
-                source_timeout_ms: 5_000,
+                subscription_keys: None,
+                subscription_timeout_ms: 5_000,
                 budget_ms: 60_000,
                 job_deadline_secs: 180,
                 expression: "* * * * * *".into(),

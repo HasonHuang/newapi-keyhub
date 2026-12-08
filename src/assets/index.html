@@ -151,14 +151,14 @@
             <p class="stat-hint" id="stat-active-keys-hint">正在使用</p>
           </article>
           <article class="stat-card">
-            <div class="stat-head"><span class="stat-label">来源</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg></span></div>
-            <p class="stat-value" id="stat-sources">–</p>
-            <p class="stat-hint">一个来源保留一个 Key</p>
+            <div class="stat-head"><span class="stat-label">订阅</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg></span></div>
+            <p class="stat-value" id="stat-subscriptions">–</p>
+            <p class="stat-hint">一个订阅保留一个 Key</p>
           </article>
           <article class="stat-card">
             <div class="stat-head"><span class="stat-label">启用规则</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg></span></div>
             <p class="stat-value" id="stat-rules">–</p>
-            <p class="stat-hint" id="stat-rules-hint">来源 + 模型 → 渠道</p>
+            <p class="stat-hint" id="stat-rules-hint">订阅 + 模型 → 渠道</p>
           </article>
           <article class="stat-card">
             <div class="stat-head"><span class="stat-label">下次推送</span><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span></div>
@@ -195,7 +195,7 @@
               <pre id="ingest-curl"><code>curl -X POST &lt;origin&gt;/api/v1/keys \
   -H 'Authorization: Bearer &lt;INGEST_TOKEN&gt;' \
   -H 'Content-Type: application/json' \
-  -d '{"key":"sk-...","source":"my-source","model":["gpt-4o","gpt-4o-mini"]}'</code></pre>
+  -d '{"key":"sk-...","subscription":"anthropic/console","model":["claude-sonnet-4-5","claude-opus-4-5"]}'</code></pre>
               <button type="button" class="btn btn-icon btn-ghost code-copy" id="copy-curl-btn" aria-label="复制上报命令">
                 <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
               </button>
@@ -215,7 +215,7 @@
           <div class="toolbar-fields">
             <div class="search-field">
               <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-              <input id="keys-search" type="search" placeholder="搜索来源、模型或 Key" aria-label="搜索 API Key" autocomplete="off">
+              <input id="keys-search" type="search" placeholder="搜索订阅、模型或 Key" aria-label="搜索 API Key" autocomplete="off">
             </div>
             <div class="field field-inline">
               <label for="keys-status" class="sr-only">状态筛选</label>
@@ -239,7 +239,7 @@
           <div class="table-scroll">
             <table class="data-table">
               <caption class="sr-only">API Key 记录</caption>
-              <thead><tr><th scope="col">来源</th><th scope="col">模型</th><th scope="col">Key</th><th scope="col">上报时间</th><th scope="col">状态</th><th scope="col" class="cell-actions">操作</th></tr></thead>
+              <thead><tr><th scope="col">订阅</th><th scope="col">模型</th><th scope="col">Key</th><th scope="col">上报时间</th><th scope="col">状态</th><th scope="col" class="cell-actions">操作</th></tr></thead>
               <tbody id="keys-tbody"><tr><td colspan="6" class="table-placeholder">加载中…</td></tr></tbody>
             </table>
           </div>
@@ -262,7 +262,7 @@
       <section id="view-rules" class="view" data-view-panel="rules" hidden aria-labelledby="page-title">
         <div class="notice notice-info">
           <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-          <p><strong>规则如何工作：</strong>来源和模型都匹配时，Key 进入对应渠道。新增或编辑规则时可一次填写多个模型；保存后每条规则只包含一个模型，多出的模型会创建新规则。逗号或顿号只用于分隔输入，不会存入模型模式。<code>*</code> 可以与文本组合，例如 <code>gpt*</code> 匹配所有以 gpt 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。通配规则会与具体规则同时生效。推送按渠道汇总：任一启用覆盖规则命中 Key 时，整个渠道按覆盖写入，追加命中的 Key 也写入；无覆盖命中时只追加。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。</p>
+          <p><strong>规则如何工作：</strong>订阅和模型都匹配时，Key 进入对应渠道。新增或编辑规则时可一次填写多个模型；保存后每条规则只包含一个模型，多出的模型会创建新规则。逗号或顿号只用于分隔输入，不会存入模型模式。<code>*</code> 可以与文本组合，例如 <code>claude-*</code> 匹配所有以 claude 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。模型只用于匹配 Key；渠道模型由 NewAPI 管理。通配规则会与具体规则同时生效。推送按渠道汇总：任一启用覆盖规则命中 Key 时，整个渠道按覆盖写入，追加命中的 Key 也写入；无覆盖命中时只追加。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。</p>
         </div>
         <div class="toolbar">
           <div class="toolbar-fields"><p class="muted" id="rules-count-label">加载中…</p></div>
@@ -284,7 +284,7 @@
           <div id="rules-empty" class="empty-state" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg>
             <h3>还没有推送规则</h3>
-            <p>添加第一条规则，把来源与模型映射到渠道。</p>
+            <p>添加第一条规则，把订阅与模型映射到渠道。</p>
           </div>
         </section>
       </section>
@@ -460,8 +460,8 @@
             <div class="settings-form">
               <div class="form-row collect-settings-row">
                 <div class="field">
-                  <label for="collect-settings-source-timeout">单来源超时（秒）</label>
-                  <input id="collect-settings-source-timeout" type="number" min="1" max="30" step="1" inputmode="numeric" value="5">
+                  <label for="collect-settings-subscription-timeout">单订阅超时（秒）</label>
+                  <input id="collect-settings-subscription-timeout" type="number" min="1" max="30" step="1" inputmode="numeric" value="5">
                   <p class="field-hint">范围 1 到 30 秒。批次可单独覆盖。</p>
                 </div>
                 <div class="field">
@@ -585,14 +585,14 @@
               <pre id="settings-curl"><code>curl -X POST &lt;origin&gt;/api/v1/keys \
   -H 'Authorization: Bearer &lt;INGEST_TOKEN&gt;' \
   -H 'Content-Type: application/json' \
-  -d '{"key":"sk-...","source":"my-source","model":["gpt-4o","gpt-4o-mini"]}'</code></pre>
+  -d '{"key":"sk-...","subscription":"anthropic/console","model":["claude-sonnet-4-5","claude-opus-4-5"]}'</code></pre>
               <button type="button" class="btn btn-icon btn-ghost code-copy" id="copy-settings-curl-btn" aria-label="复制上报命令">
                 <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
               </button>
             </div>
             <dl class="mini-list">
               <div><dt><code>key</code></dt><dd>必填。API Key。不能包含换行或控制字符。</dd></div>
-              <div><dt><code>source</code></dt><dd>必填。来源名，区分大小写。同一来源只保留最新 Key。</dd></div>
+              <div><dt><code>subscription</code></dt><dd>必填。订阅名。格式：供应商标识/订阅标识。区分大小写。同一订阅只保留最新 Key。</dd></div>
               <div><dt><code>model</code></dt><dd>必填。字符串或字符串数组。任意一个模型匹配规则即可推送。</dd></div>
             </dl>
           </section>

@@ -8,7 +8,7 @@ use crate::model::{ApiKey, ChannelRule, KeyMode, KeyStatus};
 pub struct GroupedKey {
     pub id: i64,
     pub key: String,
-    pub source: String,
+    pub subscription: String,
     pub model: String,
     pub models: Vec<String>,
     pub reported_at_ms: i64,
@@ -36,8 +36,8 @@ impl PushPlan {
     }
 }
 
-pub fn rule_matches<S: AsRef<str>>(rule: &ChannelRule, source: &str, models: &[S]) -> bool {
-    wildcard_match(&rule.source, source)
+pub fn rule_matches<S: AsRef<str>>(rule: &ChannelRule, subscription: &str, models: &[S]) -> bool {
+    wildcard_match(&rule.subscription, subscription)
         && models
             .iter()
             .any(|model| wildcard_match(&rule.model, model.as_ref()))
@@ -109,7 +109,7 @@ pub fn build_plan(keys: &[ApiKey], rules: &[ChannelRule]) -> PushPlan {
         let matches: Vec<&ChannelRule> = enabled
             .iter()
             .copied()
-            .filter(|rule| rule_matches(rule, &key.source, &key.models))
+            .filter(|rule| rule_matches(rule, &key.subscription, &key.models))
             .collect();
         if matches.is_empty() {
             unmatched.push(grouped(key));
@@ -157,7 +157,7 @@ fn grouped(key: &ApiKey) -> GroupedKey {
     GroupedKey {
         id: key.id,
         key: key.key.clone(),
-        source: key.source.clone(),
+        subscription: key.subscription.clone(),
         model: key.model.clone(),
         models: key.models.clone(),
         reported_at_ms: key.reported_at_ms,
@@ -169,10 +169,10 @@ mod tests {
     use super::*;
     use crate::model::{KeyMode, Trigger};
 
-    fn key(id: i64, key: &str, source: &str, model: &str, reported_at_ms: i64) -> ApiKey {
+    fn key(id: i64, key: &str, subscription: &str, model: &str, reported_at_ms: i64) -> ApiKey {
         ApiKey {
             id,
-            source: source.into(),
+            subscription: subscription.into(),
             model: model.into(),
             models: vec![model.into()],
             key: key.into(),
@@ -185,7 +185,7 @@ mod tests {
 
     fn rule_with_mode(
         id: i64,
-        source: &str,
+        subscription: &str,
         model: &str,
         channel_id: i64,
         enabled: bool,
@@ -193,7 +193,7 @@ mod tests {
     ) -> ChannelRule {
         ChannelRule {
             id,
-            source: source.into(),
+            subscription: subscription.into(),
             model: model.into(),
             channel_id,
             enabled,
@@ -203,12 +203,25 @@ mod tests {
         }
     }
 
-    fn rule(id: i64, source: &str, model: &str, channel_id: i64, enabled: bool) -> ChannelRule {
-        rule_with_mode(id, source, model, channel_id, enabled, KeyMode::Replace)
+    fn rule(
+        id: i64,
+        subscription: &str,
+        model: &str,
+        channel_id: i64,
+        enabled: bool,
+    ) -> ChannelRule {
+        rule_with_mode(
+            id,
+            subscription,
+            model,
+            channel_id,
+            enabled,
+            KeyMode::Replace,
+        )
     }
 
     #[test]
-    fn exact_rule_matches_only_same_source_and_model() {
+    fn exact_rule_matches_only_same_subscription_and_model() {
         let r = rule(1, "repo-a", "gpt-4o", 2, true);
         assert!(rule_matches(&r, "repo-a", &["gpt-4o"]));
         assert!(!rule_matches(&r, "repo-b", &["gpt-4o"]));
@@ -351,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn same_key_from_two_sources_appears_once_per_channel() {
+    fn same_key_from_two_subscriptions_appears_once_per_channel() {
         let keys = vec![
             key(1, "sk-shared", "s1", "m1", 1_000),
             key(2, "sk-shared", "s2", "m1", 2_000),
@@ -360,7 +373,7 @@ mod tests {
         let plan = build_plan(&keys, &rules);
         assert_eq!(plan.channels[0].keys.len(), 1);
         // The newest record wins the display metadata.
-        assert_eq!(plan.channels[0].keys[0].source, "s2");
+        assert_eq!(plan.channels[0].keys[0].subscription, "s2");
         assert_eq!(plan.total_active_keys, 2);
     }
 

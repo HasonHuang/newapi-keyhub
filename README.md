@@ -10,10 +10,10 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 
 ## 功能
 
-- 上报接口：接收 API Key、来源、模型。
-- 主动采集：登记客户端，人工或定时创建批次。客户端用长轮询领取任务，执行本地来源脚本并上报结果。结果复用现有上报流程。批次可以单独设置来源超时、总预算和截止时间。
-- 同一来源只保留最新 Key。旧 Key 自动作废，并保留历史。
-- 推送规则：来源 + 模型 → NewAPI 渠道 ID。支持通配符 `*`。
+- 上报接口：接收 API Key、订阅、模型。
+- 主动采集：登记客户端，人工或定时创建批次。客户端用长轮询领取任务，执行本地订阅脚本并上报结果。结果复用现有上报流程。批次可以单独设置订阅超时、总预算和截止时间。
+- 同一订阅只保留最新 Key。旧 Key 自动作废，并保留历史。
+- 推送规则：订阅 + 模型 → NewAPI 渠道 ID。支持通配符 `*`。
 - 每条规则必选写入方式：覆盖（`replace`）或追加（`append`）。
 - 按渠道汇总规则：先计算覆盖 Key 集合 R 和追加 Key 集合 A，再每渠道写入一次。界面显示“覆盖命中 + 追加命中 → 写入”结果账本。
 - 推送前核对：概览和规则页提供只读预览。汇总可推送、待授权、需重新授权、不可推送渠道，并列出未匹配 Key。
@@ -28,7 +28,7 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 
 ## 主动采集
 
-主动采集是客户端拉取模式。KeyHub 不能连接客户端。在“设置 → 主动采集”中打开开关，并设置默认的单来源超时、任务总预算和任务截止。然后在“采集客户端”登记客户端，保存一次性令牌。新增客户端时可以预置来源。创建批次时可以选择来源，也可以单独修改三个时间参数。批次页支持保存定时采集模板，按 Cron 周期自动创建批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端执行本地 `sources.d` 脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
+主动采集是客户端拉取模式。KeyHub 不能连接客户端。在“设置 → 主动采集”中打开开关，并设置默认的单订阅超时、任务总预算和任务截止。然后在“采集客户端”登记客户端，保存一次性令牌。新增客户端时可以预置订阅。创建批次时可以选择订阅，也可以单独修改三个时间参数。批次页支持保存定时采集模板，按 Cron 周期自动创建批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端执行本地 `subscriptions.d` 脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
 
 ## 快速开始
 
@@ -182,9 +182,24 @@ docker build -t newapi-keyhub:local .
 
 ## 从旧版本升级
 
+### 0.7.0：订阅改名（破坏性）
+
+0.7.0 把“来源”改为“订阅”。数据库自动升级到 v6。迁移保留数据，并重命名表、列、索引和设置键。
+
+必须同步升级：
+
+- 上报 API 字段 `source` 改为 `subscription`。
+- 管理 API 字段 `source` 改为 `subscription`。采集接口的 `source_key` 改为 `subscription_key`，`ingest_source` 改为 `ingest_subscription`，`source_keys` 改为 `subscription_keys`，`source_timeout_ms` 改为 `subscription_timeout_ms`。
+- 统计字段 `sources` 改为 `subscriptions`。
+- 客户端协议 `SOURCES` 改为 `SUBSCRIPTIONS`，`SOURCE` 改为 `SUBSCRIPTION`。
+- 客户端环境变量改为 `SUBSCRIPTIONS_DIR`、`ENV_SUBSCRIPTIONS`、`SUBSCRIPTION_TIMEOUT_SECS`、`MAX_SUBSCRIPTIONS_PER_JOB`。
+- 客户端脚本目录改为 `subscriptions.d`。
+
+详见 [ADR 0014](docs/adr/0014-subscription-terminology-and-api-v6.md)。
+
 旧版本从 `.env` 读取令牌。新版本不再读取 `.env`。升级步骤：
 
-1. 启动新版本。数据库自动迁移到版本 3。迁移支持 v1 和 v2 直接升级。
+1. 启动新版本。数据库自动迁移到当前版本。
 2. 读取新的管理员令牌：
    - 本机：可执行文件目录或 `ADMIN_CREDENTIALS_PATH` 的 `admin_initial_credentials.txt`。
    - Docker：`docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt`。
@@ -234,7 +249,7 @@ NewAPI Host、NewAPI 推送令牌、管理员令牌和上报令牌保存在数�
 curl -X POST http://localhost:8080/api/v1/keys \
   -H 'Authorization: Bearer <INGEST_TOKEN>' \
   -H 'Content-Type: application/json' \
-  -d '{"key":"sk-...","source":"my-source","model":["gpt-4o","gpt-4o-mini"]}'
+  -d '{"key":"sk-...","subscription":"anthropic/console","model":["claude-sonnet-4-5","claude-opus-4-5"]}'
 ```
 
 字段：
@@ -242,7 +257,7 @@ curl -X POST http://localhost:8080/api/v1/keys \
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `key` | 是 | API Key。去除首尾空白。不能包含换行或控制字符。最长 4096 字符。 |
-| `source` | 是 | 来源。区分大小写。同一来源只保留一个有效 Key。 |
+| `subscription` | 是 | 完整订阅名。格式：供应商标识/订阅标识。区分大小写。同一订阅只保留一个有效 Key。 |
 | `model` | 是 | 字符串或字符串数组。最多 32 个模型。用于匹配推送规则。 |
 
 `model` 数组会去除首尾空白、去重并保留顺序。空数组、空字符串或控制字符会被拒绝。
@@ -255,9 +270,9 @@ curl -X POST http://localhost:8080/api/v1/keys \
   "data": {
     "record": {
       "id": 12,
-      "source": "my-source",
-      "model": "gpt-4o",
-      "models": ["gpt-4o", "gpt-4o-mini"],
+      "subscription": "anthropic/console",
+      "model": "claude-sonnet-4-5",
+      "models": ["claude-sonnet-4-5", "claude-opus-4-5"],
       "status": "active",
       "reported_at_ms": 1795887895601,
       "invalidated_at_ms": null,
@@ -275,12 +290,12 @@ curl -X POST http://localhost:8080/api/v1/keys \
 
 规则：
 
-- 相同来源上报新 Key：旧记录变为 `invalidated`，新记录变为 `active`。
-- 相同来源重复上报相同 Key：刷新上报时间，不创建新记录。
+- 相同订阅上报新 Key：旧记录变为 `invalidated`，新记录变为 `active`。
+- 相同订阅重复上报相同 Key：刷新上报时间，不创建新记录。
 - 相同 Key 更换模型列表：刷新记录。`models_changed` 返回旧列表，旧主模型变化时 `model_changed` 也返回旧值。
 - 模型列表按集合比较。顺序变化不算变化。
-- `source` 大小写敏感。`GitHub` 与 `github` 是两个来源。
-- 一个来源同一时间只能有一个有效 Key。一个 Key 可以关联多个模型。
+- `subscription` 大小写敏感。`anthropic/console` 与 `anthropic/Console` 是两个订阅。
+- 一个订阅同一时间只能有一个有效 Key。一个 Key 可以关联多个模型。
 
 错误响应：
 
@@ -294,13 +309,13 @@ curl -X POST http://localhost:8080/api/v1/keys \
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `source` | 是 | 来源模式。支持 `*`。区分大小写。 |
+| `subscription` | 是 | 订阅模式。匹配完整订阅名。支持 `*`。区分大小写。 |
 | `model` | 是 | 模型模式。支持 `*`。Key 的任意一个模型匹配即可。 |
 | `channel_id` | 是 | NewAPI 渠道 ID。 |
 | `key_mode` | 是 | `replace`（覆盖）或 `append`（追加）。新建表单默认选中 `replace`，但必须提交。 |
 | `enabled` | 否 | 默认 `true`。停用规则不参与推送。 |
 
-`POST /api/admin/rules/batch` 使用 `models`（字符串数组）代替 `model`。该接口在一个事务中为每个模型创建一条规则。相同 `source`、`model` 和 `channel_id` 的已有规则会被跳过，并在 `skipped` 中返回。管理台的多模型输入使用该接口。每条规则仍只包含一个模型模式。`models` 最多 32 项，按去重前的数组长度计；逐项去除首尾空白并去重。
+`POST /api/admin/rules/batch` 使用 `models`（字符串数组）代替 `model`。该接口在一个事务中为每个模型创建一条规则。相同 `subscription`、`model` 和 `channel_id` 的已有规则会被跳过，并在 `skipped` 中返回。管理台的多模型输入使用该接口。每条规则仍只包含一个模型模式。`models` 最多 32 项，按去重前的数组长度计；逐项去除首尾空白并去重。
 
 `PUT /api/admin/rules/{id}/batch` 把一条规则更新为一组模型。当前规则改为 `models` 的第一项；其余模型在同一事务中创建。已有相同组合的规则会被跳过。如果第一项已被其他规则使用，返回 409 `duplicate_record`，`field` 为 `models`。管理台编辑规则时使用该接口。
 
@@ -309,11 +324,11 @@ curl -X POST http://localhost:8080/api/v1/keys \
 | 规则 | 匹配 |
 | --- | --- |
 | `*` | 任意值。 |
-| `gpt*` | `gpt`、`gpt-4o`、`gpt-4o-mini`。 |
-| `*-mini` | `gpt-4o-mini`。 |
-| `repo-*` / `gpt-4o` | 来源和模型都匹配。 |
+| `claude*` | `claude`、`claude-sonnet-4-5`、`claude-opus-4-5`。 |
+| `*-4-5` | `claude-sonnet-4-5`、`claude-opus-4-5`。 |
+| `anthropic/*` / `claude-*` | 订阅和模型都匹配。 |
 
-规则模型匹配 Key 的任意一个模型。例如 Key 的模型是 `["claude", "gpt-4o"]`，规则 `gpt*` 会匹配。
+规则模型匹配 Key 的任意一个模型。例如 Key 的模型是 `["claude-sonnet-4-5", "qwen-max"]`，规则 `claude-*` 会匹配。
 
 规则编辑器中的渠道列表通过 NewAPI API 实时读取，不使用写死的渠道 ID。没有默认渠道。
 
@@ -500,7 +515,7 @@ final = R ∪ A
 | `GET /api/admin/keys?status=active&q=&limit=50&offset=0` | Key 列表。 |
 | `POST /api/admin/keys` | 管理台添加 Key。 |
 | `POST /api/admin/keys/{id}/invalidate` | 手动作废。 |
-| `PUT /api/admin/keys/{id}` | 修改 active Key 的 Key 值。只读取 `{"key":"..."}`；其他字段忽略。来源、模型、状态与上报时间不变。已作废记录返回 409。 |
+| `PUT /api/admin/keys/{id}` | 修改 active Key 的 Key 值。只读取 `{"key":"..."}`；其他字段忽略。订阅、模型、状态与上报时间不变。已作废记录返回 409。 |
 | `GET/POST /api/admin/rules` | 规则列表/创建。创建和修改必须携带 `key_mode`。 |
 | `POST /api/admin/rules/batch` | 批量创建规则。body 使用 `models` 数组；为每个模型创建一条规则，跳过已存在的组合。 |
 | `PUT /api/admin/rules/{id}/batch` | 批量更新规则。当前规则改为 `models` 第一项；其余模型创建为新规则。 |
@@ -649,7 +664,7 @@ POST /api/v1/keys
 ## 已知限制
 
 - 单实例。不要多个进程共享同一 SQLite 文件。
-- 不支持多用户、角色或 per-source Token。
+- 不支持多用户、角色或 per-subscription Token。
 - 推送历史有自动保留策略。默认保留 90 天和 2000 条，可在设置页修改。Key 历史仍无自动清理。
 - 追加不删除旧 Key、已作废 Key 或人工添加的 Key。需要清理时，请改用覆盖，或在 NewAPI 中手动处理。
 - 有覆盖命中时，整渠道按覆盖写入。追加规则不能保护旧 Key 或未由本服务管理的 Key。

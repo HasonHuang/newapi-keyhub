@@ -102,12 +102,12 @@ assert_last_line() { # name file text
 
 CASE_DIR=
 CAPTURE_DIR=
-SOURCES_DIR=
+SUBSCRIPTIONS_DIR=
 LOCK_DIR=
 TOKEN_FILE=
 CONFIG=
-SOURCE_TIMEOUT=2
-ENV_SOURCES_VALUE=
+SUBSCRIPTION_TIMEOUT=2
+ENV_SUBSCRIPTIONS_VALUE=
 ENV_KEY_VALUE=
 FAKE_POLL_RESPONSE_VALUE=
 FAKE_SEND_RESPONSE_VALUE=
@@ -116,19 +116,19 @@ FAKE_POLL_HTTP_CODE_VALUE=
 FAKE_SEND_HTTP_CODE_VALUE=
 FAKE_CURL_EXIT_VALUE=0
 KEYHUB_URL_VALUE=
-MAX_SOURCES_VALUE=8
+MAX_SUBSCRIPTIONS_VALUE=8
 
 write_config() {
     {
         printf 'KEYHUB_URL=%s\n' "${KEYHUB_URL_VALUE:-http://127.0.0.1:9}"
         printf 'KEYHUB_TOKEN_FILE="%s"\n' "$TOKEN_FILE"
         printf 'LOCK_DIR="%s"\n' "$LOCK_DIR"
-        printf 'SOURCES_DIR="%s"\n' "$SOURCES_DIR"
-        printf 'ENV_SOURCES="%s"\n' "$ENV_SOURCES_VALUE"
+        printf 'SUBSCRIPTIONS_DIR="%s"\n' "$SUBSCRIPTIONS_DIR"
+        printf 'ENV_SUBSCRIPTIONS="%s"\n' "$ENV_SUBSCRIPTIONS_VALUE"
         printf 'POLL_TIMEOUT_MS=10\n'
         printf 'HTTP_TIMEOUT_SECS=1\n'
-        printf 'SOURCE_TIMEOUT_SECS=%s\n' "$SOURCE_TIMEOUT"
-        printf 'MAX_SOURCES_PER_JOB=%s\n' "$MAX_SOURCES_VALUE"
+        printf 'SUBSCRIPTION_TIMEOUT_SECS=%s\n' "$SUBSCRIPTION_TIMEOUT"
+        printf 'MAX_SUBSCRIPTIONS_PER_JOB=%s\n' "$MAX_SUBSCRIPTIONS_VALUE"
         printf 'RUN_BUDGET_SECS=120\n'
     } > "$CONFIG"
 }
@@ -136,15 +136,15 @@ write_config() {
 start_case() {
     CASE_DIR=$(mktemp -d "$TMP_ROOT/case.XXXXXX")
     CAPTURE_DIR="$CASE_DIR/capture"
-    SOURCES_DIR="$CASE_DIR/sources.d"
+    SUBSCRIPTIONS_DIR="$CASE_DIR/subscriptions.d"
     LOCK_DIR="$CASE_DIR/lock"
     TOKEN_FILE="$CASE_DIR/agent.token"
     CONFIG="$CASE_DIR/agent.env"
-    mkdir -p "$CAPTURE_DIR" "$SOURCES_DIR"
+    mkdir -p "$CAPTURE_DIR" "$SUBSCRIPTIONS_DIR"
     printf 'test-token\n' > "$TOKEN_FILE"
     chmod 600 "$TOKEN_FILE"
-    SOURCE_TIMEOUT=2
-    ENV_SOURCES_VALUE=
+    SUBSCRIPTION_TIMEOUT=2
+    ENV_SUBSCRIPTIONS_VALUE=
     ENV_KEY_VALUE=
     FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 IDLE
@@ -159,7 +159,7 @@ END
     FAKE_SEND_HTTP_CODE_VALUE=
     FAKE_CURL_EXIT_VALUE=0
     KEYHUB_URL_VALUE=
-    MAX_SOURCES_VALUE=8
+    MAX_SUBSCRIPTIONS_VALUE=8
     write_config
 }
 
@@ -189,57 +189,57 @@ assert_file_contains "1 IDLE sends POLL" "$CAPTURE_DIR/events.body" "POLL 10"
 
 # 2. COLLECT success -> send has ITEM and KEY.
 start_case
-cat > "$SOURCES_DIR/claude.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/claude.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-test-key\n'
 printf 'model-a,model-b\n'
 EOF
-chmod 700 "$SOURCES_DIR/claude.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/claude.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 7 job_test 5000 9999999999999
-SOURCE claude 5000
+SUBSCRIPTION claude 5000
 END
 '
 run_agent run
 assert_rc "2 COLLECT success" 0 "$RC"
-assert_file_contains "2 poll reports source" "$CAPTURE_DIR/events.body" "SOURCES claude"
+assert_file_contains "2 poll reports subscription" "$CAPTURE_DIR/events.body" "SUBSCRIPTIONS claude"
 assert_file_contains "2 send has RESULT" "$CAPTURE_DIR/send.body" "RESULT job_test"
 assert_file_contains "2 send has ITEM" "$CAPTURE_DIR/send.body" "ITEM claude OK"
 assert_file_contains "2 send has KEY" "$CAPTURE_DIR/send.body" "$(printf 'KEY\tsk-test-key')"
 assert_file_contains "2 send has MODELS" "$CAPTURE_DIR/send.body" "$(printf 'MODELS\tmodel-a,model-b')"
 
-# 3. Source exit 1 -> ITEM ERROR command_failed.
+# 3. Subscription exit 1 -> ITEM ERROR command_failed.
 start_case
-cat > "$SOURCES_DIR/bad.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/bad.sh" <<'EOF'
 #!/bin/sh
 exit 1
 EOF
-chmod 700 "$SOURCES_DIR/bad.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/bad.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 8 job_bad 5000 9999999999999
-SOURCE bad 5000
+SUBSCRIPTION bad 5000
 END
 '
 run_agent
-assert_rc "3 source exit 1" 4 "$RC"
+assert_rc "3 subscription exit 1" 4 "$RC"
 assert_file_contains "3 command_failed" "$CAPTURE_DIR/send.body" "ITEM bad ERROR command_failed"
 
-# 4. Source timeout -> ITEM ERROR timeout.
+# 4. Subscription timeout -> ITEM ERROR timeout.
 start_case
-SOURCE_TIMEOUT=1
+SUBSCRIPTION_TIMEOUT=1
 write_config
-cat > "$SOURCES_DIR/slow.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/slow.sh" <<'EOF'
 #!/bin/sh
 exec sleep 5
 EOF
-chmod 700 "$SOURCES_DIR/slow.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/slow.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 9 job_slow 5000 9999999999999
-SOURCE slow 5000
+SUBSCRIPTION slow 5000
 END
 '
 run_agent
-assert_rc "4 source timeout" 4 "$RC"
+assert_rc "4 subscription timeout" 4 "$RC"
 assert_file_contains "4 timeout item" "$CAPTURE_DIR/send.body" "ITEM slow ERROR timeout"
 
 # 5. HTTP 401 -> exit 3.
@@ -289,14 +289,14 @@ assert_file_missing "7b stale lock without marker is removed" "$LOCK_DIR"
 
 # 8. Non-executable script -> permission_denied.
 start_case
-cat > "$SOURCES_DIR/noexec.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/noexec.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-noexec\n'
 EOF
-chmod 644 "$SOURCES_DIR/noexec.sh"
+chmod 644 "$SUBSCRIPTIONS_DIR/noexec.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 10 job_noexec 5000 9999999999999
-SOURCE noexec 5000
+SUBSCRIPTION noexec 5000
 END
 '
 run_agent
@@ -305,15 +305,15 @@ assert_file_contains "8 permission_denied" "$CAPTURE_DIR/send.body" "ITEM noexec
 
 # 9. 401 on send -> exit 3.
 start_case
-cat > "$SOURCES_DIR/claude.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/claude.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-send-401\n'
 EOF
-chmod 700 "$SOURCES_DIR/claude.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/claude.sh"
 FAKE_SEND_HTTP_CODE_VALUE=401
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 11 job_send 5000 9999999999999
-SOURCE claude 5000
+SUBSCRIPTION claude 5000
 END
 '
 run_agent
@@ -327,41 +327,41 @@ FAKE_HTTP_CODE_VALUE=000
 run_agent
 assert_rc "10 curl timeout" 5 "$RC"
 
-# 11. check success -> exit 0 and prints sources.
+# 11. check success -> exit 0 and prints subscriptions.
 start_case
-cat > "$SOURCES_DIR/claude.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/claude.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-check\n'
 EOF
-chmod 700 "$SOURCES_DIR/claude.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/claude.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 OK cli_test active
-SOURCE claude available
-SOURCE ghost missing
+SUBSCRIPTION claude available
+SUBSCRIPTION ghost missing
 END
 '
 run_agent check
 assert_rc "11 check success" 0 "$RC"
 assert_stdout_contains "11 check client line" "client: cli_test active"
-assert_stdout_contains "11 check script source" "source claude: available (local: script)"
-assert_stdout_contains "11 check missing source" "source ghost: missing (local: missing)"
+assert_stdout_contains "11 check script subscription" "subscription claude: available (local: script)"
+assert_stdout_contains "11 check missing subscription" "subscription ghost: missing (local: missing)"
 assert_stdout_contains "11 check token line" "token file: ok"
 assert_stdout_contains "11 check config line" "config: ok"
 assert_file_missing "11 check sends no result" "$CAPTURE_DIR/send.body"
 assert_file_contains "11 check request" "$CAPTURE_DIR/events.body" "CHECK"
 
-# 12. Env source -> ITEM OK with the env value.
+# 12. Env subscription -> ITEM OK with the env value.
 start_case
-ENV_SOURCES_VALUE="OPENAI_API_KEY"
+ENV_SUBSCRIPTIONS_VALUE="OPENAI_API_KEY"
 ENV_KEY_VALUE="sk-env-key"
 write_config
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 12 job_env 5000 9999999999999
-SOURCE OPENAI_API_KEY 5000
+SUBSCRIPTION OPENAI_API_KEY 5000
 END
 '
 run_agent
-assert_rc "12 env source" 0 "$RC"
+assert_rc "12 env subscription" 0 "$RC"
 assert_file_contains "12 env item" "$CAPTURE_DIR/send.body" "ITEM OPENAI_API_KEY OK"
 assert_file_contains "12 env key" "$CAPTURE_DIR/send.body" "$(printf 'KEY\tsk-env-key')"
 
@@ -384,14 +384,14 @@ assert_rc "14 already_polling 409" 6 "$RC"
 
 # 15. check ignores a live lock and still calls the server.
 start_case
-cat > "$SOURCES_DIR/claude.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/claude.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-check-lock\n'
 EOF
-chmod 700 "$SOURCES_DIR/claude.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/claude.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 OK cli_lock active
-SOURCE claude available
+SUBSCRIPTION claude available
 END
 '
 mkdir "$LOCK_DIR"
@@ -408,14 +408,14 @@ wait "$live_pid" 2>/dev/null || true
 
 # 16. Script mode 755 -> permission_denied, and check reports the error.
 start_case
-cat > "$SOURCES_DIR/wide.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/wide.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-wide\n'
 EOF
-chmod 755 "$SOURCES_DIR/wide.sh"
+chmod 755 "$SUBSCRIPTIONS_DIR/wide.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 20 job_wide 5000 9999999999999
-SOURCE wide 5000
+SUBSCRIPTION wide 5000
 END
 '
 run_agent
@@ -423,23 +423,23 @@ assert_rc "16 mode 755" 4 "$RC"
 assert_file_contains "16 mode 755 permission" "$CAPTURE_DIR/send.body" "ITEM wide ERROR permission_denied"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 OK cli_wide active
-SOURCE wide available
+SUBSCRIPTION wide available
 END
 '
 run_agent check
 assert_rc "16 check mode 755" 0 "$RC"
-assert_stdout_contains "16 check permission error" "source wide: available (local: script (permission error))"
+assert_stdout_contains "16 check permission error" "subscription wide: available (local: script (permission error))"
 
 # 17. Output larger than 4096 bytes -> too_large.
 start_case
-cat > "$SOURCES_DIR/big.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/big.sh" <<'EOF'
 #!/bin/sh
 printf '%5000s\n' '' | tr ' ' 'x'
 EOF
-chmod 700 "$SOURCES_DIR/big.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/big.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 21 job_big 5000 9999999999999
-SOURCE big 5000
+SUBSCRIPTION big 5000
 END
 '
 run_agent
@@ -448,16 +448,16 @@ assert_file_contains "17 too_large item" "$CAPTURE_DIR/send.body" "ITEM big ERRO
 
 # 18. Three non-empty output lines -> multiple_keys.
 start_case
-cat > "$SOURCES_DIR/multi.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/multi.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-multi\n'
 printf 'model-a\n'
 printf 'sk-second\n'
 EOF
-chmod 700 "$SOURCES_DIR/multi.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/multi.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 22 job_multi 5000 9999999999999
-SOURCE multi 5000
+SUBSCRIPTION multi 5000
 END
 '
 run_agent
@@ -466,14 +466,14 @@ assert_file_contains "18 multiple_keys item" "$CAPTURE_DIR/send.body" "ITEM mult
 
 # 19. Script exit 126 -> permission_denied.
 start_case
-cat > "$SOURCES_DIR/e126.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/e126.sh" <<'EOF'
 #!/bin/sh
 exit 126
 EOF
-chmod 700 "$SOURCES_DIR/e126.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/e126.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 23 job_126 5000 9999999999999
-SOURCE e126 5000
+SUBSCRIPTION e126 5000
 END
 '
 run_agent
@@ -482,41 +482,41 @@ assert_file_contains "19 exit 126 item" "$CAPTURE_DIR/send.body" "ITEM e126 ERRO
 
 # 20. Script exit 127 -> not_found.
 start_case
-cat > "$SOURCES_DIR/e127.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/e127.sh" <<'EOF'
 #!/bin/sh
 exit 127
 EOF
-chmod 700 "$SOURCES_DIR/e127.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/e127.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 24 job_127 5000 9999999999999
-SOURCE e127 5000
+SUBSCRIPTION e127 5000
 END
 '
 run_agent
 assert_rc "20 exit 127" 4 "$RC"
 assert_file_contains "20 exit 127 item" "$CAPTURE_DIR/send.body" "ITEM e127 ERROR not_found"
 
-# 21. Full result body keeps SOURCE order.
+# 21. Full result body keeps SUBSCRIPTION order.
 start_case
-cat > "$SOURCES_DIR/alpha.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/alpha.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-alpha\n'
 EOF
-chmod 700 "$SOURCES_DIR/alpha.sh"
-cat > "$SOURCES_DIR/beta.sh" <<'EOF'
+chmod 700 "$SUBSCRIPTIONS_DIR/alpha.sh"
+cat > "$SUBSCRIPTIONS_DIR/beta.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-beta\n'
 printf 'model-b\n'
 EOF
-chmod 700 "$SOURCES_DIR/beta.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/beta.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 30 job_order 5000 9999999999999
-SOURCE beta 5000
-SOURCE alpha 5000
+SUBSCRIPTION beta 5000
+SUBSCRIPTION alpha 5000
 END
 '
 run_agent
-assert_rc "21 source order" 0 "$RC"
+assert_rc "21 subscription order" 0 "$RC"
 expected_body=$(printf 'PROTOCOL 1\nRESULT job_order\nITEM beta OK\nKEY\tsk-beta\nMODELS\tmodel-b\nITEM alpha OK\nKEY\tsk-alpha\nEND')
 assert_file_equals "21 full body" "$CAPTURE_DIR/send.body" "$expected_body"
 assert_first_line "21 body first line" "$CAPTURE_DIR/send.body" "PROTOCOL 1"
@@ -524,22 +524,22 @@ assert_last_line "21 body last line" "$CAPTURE_DIR/send.body" "END"
 
 # 22. Invalid models -> bad_format.
 start_case
-cat > "$SOURCES_DIR/badmodels.sh" <<'EOF'
+cat > "$SUBSCRIPTIONS_DIR/badmodels.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-badmodels\n'
 printf 'model-a,,model-b\n'
 EOF
-chmod 700 "$SOURCES_DIR/badmodels.sh"
-cat > "$SOURCES_DIR/manymodels.sh" <<'EOF'
+chmod 700 "$SUBSCRIPTIONS_DIR/badmodels.sh"
+cat > "$SUBSCRIPTIONS_DIR/manymodels.sh" <<'EOF'
 #!/bin/sh
 printf 'sk-manymodels\n'
 printf 'm0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15,m16,m17,m18,m19,m20,m21,m22,m23,m24,m25,m26,m27,m28,m29,m30,m31,m32\n'
 EOF
-chmod 700 "$SOURCES_DIR/manymodels.sh"
+chmod 700 "$SUBSCRIPTIONS_DIR/manymodels.sh"
 FAKE_POLL_RESPONSE_VALUE='PROTOCOL 1
 COLLECT 31 job_models 5000 9999999999999
-SOURCE badmodels 5000
-SOURCE manymodels 5000
+SUBSCRIPTION badmodels 5000
+SUBSCRIPTION manymodels 5000
 END
 '
 run_agent
@@ -581,13 +581,13 @@ run_agent
 assert_rc "26 https" 0 "$RC"
 assert_file_contains "26 https polls" "$CAPTURE_DIR/events.body" "POLL 10"
 
-# 27. MAX_SOURCES_PER_JOB outside 1..=8 -> exit 2.
+# 27. MAX_SUBSCRIPTIONS_PER_JOB outside 1..=8 -> exit 2.
 start_case
-MAX_SOURCES_VALUE=9
+MAX_SUBSCRIPTIONS_VALUE=9
 write_config
 run_agent
-assert_rc "27 max sources range" 2 "$RC"
-assert_file_missing "27 max sources range does not call server" "$CAPTURE_DIR/events.body"
+assert_rc "27 max subscriptions range" 2 "$RC"
+assert_file_missing "27 max subscriptions range does not call server" "$CAPTURE_DIR/events.body"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

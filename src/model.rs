@@ -34,7 +34,7 @@ impl std::fmt::Display for KeyStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiKey {
     pub id: i64,
-    pub source: String,
+    pub subscription: String,
     /// First model. Kept for compatibility with older clients.
     pub model: String,
     pub models: Vec<String>,
@@ -48,7 +48,7 @@ pub struct ApiKey {
 #[derive(Debug, Clone, Serialize)]
 pub struct KeySummary {
     pub id: i64,
-    pub source: String,
+    pub subscription: String,
     /// First model. Kept for compatibility with older clients.
     pub model: String,
     pub models: Vec<String>,
@@ -62,7 +62,7 @@ impl From<&ApiKey> for KeySummary {
     fn from(value: &ApiKey) -> Self {
         Self {
             id: value.id,
-            source: value.source.clone(),
+            subscription: value.subscription.clone(),
             model: value.model.clone(),
             models: value.models.clone(),
             status: value.status,
@@ -117,7 +117,7 @@ impl std::fmt::Display for KeyMode {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelRule {
     pub id: i64,
-    pub source: String,
+    pub subscription: String,
     pub model: String,
     pub channel_id: i64,
     pub enabled: bool,

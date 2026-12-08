@@ -47,21 +47,21 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 - 版本不匹配返回 `ERROR protocol_unsupported` 和 HTTP 426。
 - 同版本只追加字段。不改变已有字段的含义。
 
-### 4. 来源本地化
+### 4. 订阅本地化
 
-采集来源由客户端决定：
+采集订阅由客户端决定：
 
-- 来源脚本放在客户端本地的 `sources.d/<source_key>.sh`。
-- 默认来源是环境变量。变量名在 `ENV_SOURCES` 白名单中。
-- 客户端只执行白名单来源。服务端不能下发命令、路径或参数。
-- 来源脚本的约定：第一行输出 Key。第二行可选输出模型。退出码 0 表示成功。
-- 客户端不依赖 SQLite、cc-switch、`jq` 或 Node.js。复杂来源由本地脚本处理。脚本可以使用自己的依赖。
+- 订阅脚本放在客户端本地的 `subscriptions.d/<subscription_key>.sh`。
+- 默认订阅是环境变量。变量名在 `ENV_SUBSCRIPTIONS` 白名单中。
+- 客户端只执行白名单订阅。服务端不能下发命令、路径或参数。
+- 订阅脚本的约定：第一行输出 Key。第二行可选输出模型。退出码 0 表示成功。
+- 客户端不依赖 SQLite、cc-switch、`jq` 或 Node.js。复杂订阅由本地脚本处理。脚本可以使用自己的依赖。
 
-服务端强制来源归属：`<client_slug>/<source_key>`。客户端不能上报其他客户端的前缀。
+服务端强制订阅归属：`<client_slug>/<subscription_key>`。客户端不能上报其他客户端的前缀。
 
 ### 5. 服务端模型权威
 
-`collect_sources.models` 是权威值。管理员在管理台设置它。
+`collect_subscriptions.models` 是权威值。管理员在管理台设置它。
 
 客户端结果中的 `MODELS` 行只作提示。服务端用它更新 `reported_models`。服务端不改变 ingest 使用的模型。客户端模型与服务端模型不一致时，服务端写一条 `models_mismatch` 警告事件。
 
@@ -71,7 +71,7 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 - 一个批次可以包含多个客户端。每个客户端一个任务。
 - 创建批次时跳过这些客户端：
   - disabled 或 revoked 的客户端。
-  - 没有启用来源的客户端。
+  - 没有启用订阅的客户端。
   - 已有活动任务的客户端。
 - 跳过不影响其他客户端。有跳过客户端时，批次状态为 `partial`。
 - 批次完成后，管理员可以推送。
@@ -86,7 +86,7 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 - 满足“管理员主动发起”的需求。服务端仍然不能连接客户端。
 - 客户端零常驻进程。cron、launchd 或 systemd timer 负责调度。
 - 行文本协议可以用 `sh` 和 `curl` 实现。客户端不需要 JSON 工具。
-- 采集结果复用现有 ingest 语义。同一来源只保留一个 active Key。
+- 采集结果复用现有 ingest 语义。同一订阅只保留一个 active Key。
 - 推送复用现有授权和预览。没有新增写入路径。
 - 审计记录不含完整 Key 或令牌。任务项只保存 8 字符指纹。
 
@@ -95,7 +95,7 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 - 没有即时投递。任务延迟最多约一个轮询间隔。
 - 客户端离线时，任务等待到截止时间。之后任务过期。
 - 投递语义是至少一次。网络重试可能重复提交结果。结果幂等，重复提交不重复 ingest。
-- 客户端需要自己的调度器和来源脚本。运维必须管理 cron 或 systemd 单元。
+- 客户端需要自己的调度器和订阅脚本。运维必须管理 cron 或 systemd 单元。
 - 反向代理的读超时必须大于 35 秒。否则长轮询会被代理提前断开。
 - 需要 v4 数据库迁移。旧程序不能打开 v4 数据库。
 
@@ -107,8 +107,8 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 
 ## 验证
 
-- Rust 集成测试覆盖完整流程：登记客户端、上报来源、启用来源、创建批次、长轮询领取、上报结果、批次成功、推送、现有 ingest。
-- 安全测试覆盖：错误令牌、吊销令牌、disabled 客户端、跨客户端结果、未启用来源、请求体上限、审计脱敏、`CHECK` 不领取任务、重启恢复。
+- Rust 集成测试覆盖完整流程：登记客户端、上报订阅、启用订阅、创建批次、长轮询领取、上报结果、批次成功、推送、现有 ingest。
+- 安全测试覆盖：错误令牌、吊销令牌、disabled 客户端、跨客户端结果、未启用订阅、请求体上限、审计脱敏、`CHECK` 不领取任务、重启恢复。
 - `sh client/test/run.sh` 覆盖客户端脚本的协议、超时、锁和退出码。
 - `cargo test` 保留 v4 迁移失败回滚的单元测试。
 
@@ -116,17 +116,27 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 
 - 管理台全部可见文字改为中文。API 枚举值保持英文。
 - 采集设置可以在“设置 → 主动采集”中修改，不必只调用管理 API。
-- 批次保存三个参数：单来源超时、任务总预算、任务截止。重试批次继承父批次值。
+- 批次保存三个参数：单订阅超时、任务总预算、任务截止。重试批次继承父批次值。
 - 新增定时批次模板。周期使用 Cron。到点创建新批次。上一次批次未完成时跳过本次。重启不补跑。
-- 新增客户端可以预置来源。预置来源初始为停用且不可用。
+- 新增客户端可以预置订阅。预置订阅初始为停用且不可用。
 - 客户端详情显示令牌哈希前 8 位作为指纹。
 - 项目未上线。新列直接加入 V4 表定义。不保留旧数据回退路径。已有开发库需要删除后重建。
+
+## 2026-12-09 更新：业务术语改为“订阅”
+
+- 采集客户端代表大模型供应商。一个 Key 表示一个订阅。一个订阅可以包含多个模型。
+- 全链路字段改名：`source` 改为 `subscription`，`collect_sources` 改为 `collect_subscriptions`，`source_key` 改为 `subscription_key`，`ingest_source` 改为 `ingest_subscription`。
+- Agent 协议改为 `SUBSCRIPTIONS` 和 `SUBSCRIPTION`。客户端环境变量改为 `SUBSCRIPTIONS_DIR`、`ENV_SUBSCRIPTIONS`、`SUBSCRIPTION_TIMEOUT_SECS`、`MAX_SUBSCRIPTIONS_PER_JOB`。
+- 数据库升级到 v6。v5 数据库自动改名并保留数据。
+- 推送规则仍为“订阅 + 模型 → 渠道”。模型只匹配 Key。渠道模型由 NewAPI 管理。
+- 详细记录见 [ADR 0014：业务术语改为订阅](0014-subscription-terminology-and-api-v6.md)。
 
 ## 相关记录
 
 - [设计规范](../superpowers/specs/2026-12-01-active-key-collection-design.md)
 - [使用说明：主动采集](../usage.md#8-采集客户端)
 - [客户端说明](../../client/README.md)
+- [ADR 0014：业务术语改为订阅](0014-subscription-terminology-and-api-v6.md)
 - [ADR 0005：认证、敏感信息与浏览器安全](0005-security-and-auth.md)
 - [ADR 0006：数据库模式与迁移](0006-database-schema-and-migrations.md)
 - [ADR 0007：测试策略与 Docker 验收](0007-testing-strategy.md)

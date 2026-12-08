@@ -1,4 +1,4 @@
-use crate::collect::source::validate_source_key;
+use crate::collect::subscription::validate_subscription_key;
 use crate::validation::{MAX_KEY_LEN, MAX_MODEL_LEN, MAX_MODELS};
 
 /// One protocol parse error.
@@ -29,7 +29,7 @@ fn error(code: &'static str, message: impl Into<String>) -> ProtocolError {
 const MAX_AGENT_VERSION_LEN: usize = 64;
 const MAX_JOB_UID_LEN: usize = 128;
 const MAX_ITEMS: usize = 8;
-const MAX_SOURCES_PER_POLL: usize = 32;
+const MAX_SUBSCRIPTIONS_PER_POLL: usize = 32;
 
 const ITEM_ERROR_CODES: [&str; 10] = [
     "not_found",
@@ -118,7 +118,7 @@ pub struct PollRequest {
     pub mode: PollMode,
     pub wait_ms: u64,
     pub agent_version: Option<String>,
-    pub sources: Option<Vec<String>>,
+    pub subscriptions: Option<Vec<String>>,
 }
 
 pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
@@ -126,7 +126,7 @@ pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
     let mut mode = None;
     let mut wait_ms = 0_u64;
     let mut agent_version = None;
-    let mut sources = None;
+    let mut subscriptions = None;
 
     for line in body {
         let (verb, rest) = match line.split_once(' ') {
@@ -181,24 +181,27 @@ pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
                 validate_token(value, MAX_AGENT_VERSION_LEN, "AGENT_VERSION")?;
                 agent_version = Some(value.to_string());
             }
-            "SOURCES" => {
-                if sources.is_some() {
-                    return Err(error("bad_request", "SOURCES must appear at most once"));
+            "SUBSCRIPTIONS" => {
+                if subscriptions.is_some() {
+                    return Err(error(
+                        "bad_request",
+                        "SUBSCRIPTIONS must appear at most once",
+                    ));
                 }
                 let keys = match rest {
                     None => Vec::new(),
                     Some(rest) => {
                         let mut keys: Vec<String> = Vec::new();
                         for key in rest.split(' ') {
-                            validate_source_key(key).map_err(|cause| {
-                                error("bad_request", format!("invalid SOURCES key: {cause}"))
+                            validate_subscription_key(key).map_err(|cause| {
+                                error("bad_request", format!("invalid SUBSCRIPTIONS key: {cause}"))
                             })?;
                             if !keys.iter().any(|known| known == key) {
-                                if keys.len() >= MAX_SOURCES_PER_POLL {
+                                if keys.len() >= MAX_SUBSCRIPTIONS_PER_POLL {
                                     return Err(error(
                                         "bad_request",
                                         format!(
-                                            "at most {MAX_SOURCES_PER_POLL} SOURCES keys are allowed"
+                                            "at most {MAX_SUBSCRIPTIONS_PER_POLL} SUBSCRIPTIONS keys are allowed"
                                         ),
                                     ));
                                 }
@@ -208,7 +211,7 @@ pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
                         keys
                     }
                 };
-                sources = Some(keys);
+                subscriptions = Some(keys);
             }
             _ => {
                 return Err(error("bad_request", format!("unknown field line: {line}")));
@@ -224,19 +227,19 @@ pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
         mode,
         wait_ms,
         agent_version,
-        sources,
+        subscriptions,
     })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JobSource {
-    pub source_key: String,
+pub struct JobSubscription {
+    pub subscription_key: String,
     pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckSource {
-    pub source_key: String,
+pub struct CheckSubscription {
+    pub subscription_key: String,
     pub available: bool,
 }
 
@@ -248,12 +251,12 @@ pub enum PollResponse {
         job_uid: String,
         budget_ms: u64,
         deadline_ms: i64,
-        sources: Vec<JobSource>,
+        subscriptions: Vec<JobSubscription>,
     },
     Check {
         client_slug: String,
         status: String,
-        sources: Vec<CheckSource>,
+        subscriptions: Vec<CheckSubscription>,
     },
     Error {
         code: String,
@@ -269,31 +272,34 @@ pub fn render_poll_response(response: &PollResponse) -> String {
             job_uid,
             budget_ms,
             deadline_ms,
-            sources,
+            subscriptions,
         } => {
             output.push_str(&format!(
                 "COLLECT {batch_id} {job_uid} {budget_ms} {deadline_ms}\n"
             ));
-            for source in sources {
+            for subscription in subscriptions {
                 output.push_str(&format!(
-                    "SOURCE {} {}\n",
-                    source.source_key, source.timeout_ms
+                    "SUBSCRIPTION {} {}\n",
+                    subscription.subscription_key, subscription.timeout_ms
                 ));
             }
         }
         PollResponse::Check {
             client_slug,
             status,
-            sources,
+            subscriptions,
         } => {
             output.push_str(&format!("OK {client_slug} {status}\n"));
-            for source in sources {
-                let state = if source.available {
+            for subscription in subscriptions {
+                let state = if subscription.available {
                     "available"
                 } else {
                     "missing"
                 };
-                output.push_str(&format!("SOURCE {} {state}\n", source.source_key));
+                output.push_str(&format!(
+                    "SUBSCRIPTION {} {state}\n",
+                    subscription.subscription_key
+                ));
             }
         }
         PollResponse::Error { code } => output.push_str(&format!("ERROR {code}\n")),
@@ -310,7 +316,7 @@ pub enum ResultItemStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultItem {
-    pub source_key: String,
+    pub subscription_key: String,
     pub status: ResultItemStatus,
     pub key: Option<String>,
     pub models: Vec<String>,
@@ -346,11 +352,11 @@ pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError>
             }
             if items
                 .iter()
-                .any(|known| known.source_key == item.source_key)
+                .any(|known| known.subscription_key == item.subscription_key)
             {
                 return Err(error(
                     "bad_request",
-                    format!("duplicate ITEM {}", item.source_key),
+                    format!("duplicate ITEM {}", item.subscription_key),
                 ));
             }
             current = Some(item);
@@ -425,11 +431,15 @@ fn parse_item_line(line: &str) -> Result<ResultItem, ProtocolError> {
         return Err(error("bad_request", "malformed ITEM line"));
     };
     let parts: Vec<&str> = rest.split(' ').collect();
-    let Some(source_key) = parts.first().copied() else {
-        return Err(error("bad_request", "ITEM needs a source key"));
+    let Some(subscription_key) = parts.first().copied() else {
+        return Err(error("bad_request", "ITEM needs a subscription key"));
     };
-    validate_source_key(source_key)
-        .map_err(|cause| error("bad_request", format!("invalid ITEM source key: {cause}")))?;
+    validate_subscription_key(subscription_key).map_err(|cause| {
+        error(
+            "bad_request",
+            format!("invalid ITEM subscription key: {cause}"),
+        )
+    })?;
 
     let status = match parts.get(1).copied() {
         Some("OK") if parts.len() == 2 => ResultItemStatus::Ok,
@@ -448,13 +458,13 @@ fn parse_item_line(line: &str) -> Result<ResultItem, ProtocolError> {
         _ => {
             return Err(error(
                 "bad_request",
-                "ITEM must be `ITEM <source_key> OK` or `ITEM <source_key> ERROR <code>`",
+                "ITEM must be `ITEM <subscription_key> OK` or `ITEM <subscription_key> ERROR <code>`",
             ));
         }
     };
 
     Ok(ResultItem {
-        source_key: source_key.to_string(),
+        subscription_key: subscription_key.to_string(),
         status,
         key: None,
         models: Vec::new(),
@@ -541,13 +551,14 @@ mod tests {
 
     #[test]
     fn parses_poll_and_check() {
-        let poll =
-            parse_poll_request("PROTOCOL 1\nPOLL 25000\nAGENT_VERSION 0.1.0\nSOURCES a b\nEND\n")
-                .unwrap();
+        let poll = parse_poll_request(
+            "PROTOCOL 1\nPOLL 25000\nAGENT_VERSION 0.1.0\nSUBSCRIPTIONS a b\nEND\n",
+        )
+        .unwrap();
         assert_eq!(poll.mode, PollMode::Poll);
         assert_eq!(poll.wait_ms, 25000);
-        assert_eq!(poll.sources.unwrap(), vec!["a", "b"]);
-        let check = parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES a\nEND\n").unwrap();
+        assert_eq!(poll.subscriptions.unwrap(), vec!["a", "b"]);
+        let check = parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a\nEND\n").unwrap();
         assert_eq!(check.mode, PollMode::Check);
     }
 
@@ -595,35 +606,35 @@ mod tests {
                 job_uid: "job_01J8Z3M9".into(),
                 budget_ms: 54321,
                 deadline_ms: 1795888015601,
-                sources: vec![
-                    JobSource {
-                        source_key: "claude-main".into(),
+                subscriptions: vec![
+                    JobSubscription {
+                        subscription_key: "claude-main".into(),
                         timeout_ms: 5000,
                     },
-                    JobSource {
-                        source_key: "codex-main".into(),
+                    JobSubscription {
+                        subscription_key: "codex-main".into(),
                         timeout_ms: 5000,
                     },
                 ],
             }),
-            "PROTOCOL 1\nCOLLECT 12 job_01J8Z3M9 54321 1795888015601\nSOURCE claude-main 5000\nSOURCE codex-main 5000\nEND\n"
+            "PROTOCOL 1\nCOLLECT 12 job_01J8Z3M9 54321 1795888015601\nSUBSCRIPTION claude-main 5000\nSUBSCRIPTION codex-main 5000\nEND\n"
         );
         assert_eq!(
             render_poll_response(&PollResponse::Check {
                 client_slug: "cli_ab12".into(),
                 status: "active".into(),
-                sources: vec![
-                    CheckSource {
-                        source_key: "claude-main".into(),
+                subscriptions: vec![
+                    CheckSubscription {
+                        subscription_key: "claude-main".into(),
                         available: true,
                     },
-                    CheckSource {
-                        source_key: "codex-main".into(),
+                    CheckSubscription {
+                        subscription_key: "codex-main".into(),
                         available: false,
                     },
                 ],
             }),
-            "PROTOCOL 1\nOK cli_ab12 active\nSOURCE claude-main available\nSOURCE codex-main missing\nEND\n"
+            "PROTOCOL 1\nOK cli_ab12 active\nSUBSCRIPTION claude-main available\nSUBSCRIPTION codex-main missing\nEND\n"
         );
         assert_eq!(
             render_poll_response(&PollResponse::Error {
@@ -648,26 +659,27 @@ mod tests {
     }
 
     #[test]
-    fn sources_are_deduplicated_in_order() {
-        let request = parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES b a b c a\nEND\n").unwrap();
-        assert_eq!(request.sources.unwrap(), vec!["b", "a", "c"]);
+    fn subscriptions_are_deduplicated_in_order() {
+        let request =
+            parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS b a b c a\nEND\n").unwrap();
+        assert_eq!(request.subscriptions.unwrap(), vec!["b", "a", "c"]);
 
-        let empty = parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES\nEND\n").unwrap();
-        assert_eq!(empty.sources.unwrap(), Vec::<String>::new());
+        let empty = parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS\nEND\n").unwrap();
+        assert_eq!(empty.subscriptions.unwrap(), Vec::<String>::new());
     }
 
     #[test]
-    fn sources_with_invalid_key_are_rejected() {
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES a/b\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES ok ../x\nEND\n").is_err());
+    fn subscriptions_with_invalid_key_are_rejected() {
+        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a/b\nEND\n").is_err());
+        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS ok ../x\nEND\n").is_err());
     }
 
     #[test]
-    fn poll_rejects_too_many_sources() {
-        let keys: Vec<String> = (0..=MAX_SOURCES_PER_POLL)
+    fn poll_rejects_too_many_subscriptions() {
+        let keys: Vec<String> = (0..=MAX_SUBSCRIPTIONS_PER_POLL)
             .map(|index| format!("s{index}"))
             .collect();
-        let body = format!("PROTOCOL 1\nCHECK\nSOURCES {}\nEND\n", keys.join(" "));
+        let body = format!("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS {}\nEND\n", keys.join(" "));
 
         let error = parse_poll_request(&body).unwrap_err();
 
@@ -849,7 +861,7 @@ mod tests {
             "bad_request"
         );
         assert_eq!(
-            parse_poll_request("PROTOCOL 1\nCHECK\nSOURCES a\nSOURCES b\nEND\n")
+            parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a\nSUBSCRIPTIONS b\nEND\n")
                 .unwrap_err()
                 .code,
             "bad_request"

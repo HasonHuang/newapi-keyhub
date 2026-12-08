@@ -10,8 +10,8 @@ pub mod rate_limit;
 pub mod runner;
 pub mod scheduler;
 pub mod settings;
-pub mod source;
 mod store;
+pub mod subscription;
 
 pub use auth::*;
 pub use batch::*;
@@ -20,4 +20,4 @@ pub use model::*;
 pub use protocol::*;
 pub use rate_limit::*;
 pub use settings::*;
-pub use source::*;
+pub use subscription::*;

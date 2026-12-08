@@ -30,14 +30,18 @@ async fn create_client(app: &TestApp, slug: &str, name: &str) -> (i64, String) {
     (client_id, token)
 }
 
-async fn report_sources(app: &TestApp, token: &str, sources: &str) {
-    let body = format!("PROTOCOL 1\nPOLL 0\nSOURCES {sources}\nEND\n");
+async fn report_subscriptions(app: &TestApp, token: &str, subscriptions: &str) {
+    let body = format!("PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS {subscriptions}\nEND\n");
     let (status, response) = call_text(app, EVENTS, token, &body).await;
-    assert_eq!(status, StatusCode::OK, "source report failed: {response}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "subscription report failed: {response}"
+    );
 }
 
-async fn enable_source(app: &TestApp, client_id: i64, source: &str, models: &[&str]) {
-    let path = format!("/api/admin/collect/clients/{client_id}/sources/{source}");
+async fn enable_subscription(app: &TestApp, client_id: i64, subscription: &str, models: &[&str]) {
+    let path = format!("/api/admin/collect/clients/{client_id}/subscriptions/{subscription}");
     let (status, body) = call(
         app,
         Method::PUT,
@@ -46,7 +50,7 @@ async fn enable_source(app: &TestApp, client_id: i64, source: &str, models: &[&s
         Some(json!({"enabled": true, "models": models})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "enable source failed: {body}");
+    assert_eq!(status, StatusCode::OK, "enable subscription failed: {body}");
 }
 
 async fn create_batch(app: &TestApp, client_ids: &[i64]) -> i64 {
@@ -68,8 +72,8 @@ async fn create_batch(app: &TestApp, client_ids: &[i64]) -> i64 {
     data["batch"]["id"].as_i64().expect("batch id")
 }
 
-async fn poll_collect(app: &TestApp, token: &str, sources: &str) -> String {
-    let body = format!("PROTOCOL 1\nPOLL 5000\nSOURCES {sources}\nEND\n");
+async fn poll_collect(app: &TestApp, token: &str, subscriptions: &str) -> String {
+    let body = format!("PROTOCOL 1\nPOLL 5000\nSUBSCRIPTIONS {subscriptions}\nEND\n");
     let (status, response) = call_text(app, EVENTS, token, &body).await;
     assert_eq!(status, StatusCode::OK, "poll failed: {response}");
     assert!(
@@ -93,12 +97,12 @@ async fn send_result(
     app: &TestApp,
     token: &str,
     job_uid: &str,
-    source: &str,
+    subscription: &str,
     key: &str,
     models: &str,
 ) -> (StatusCode, String) {
     let body = format!(
-        "PROTOCOL 1\nRESULT {job_uid}\nITEM {source} OK\nKEY\t{key}\nMODELS\t{models}\nEND\n"
+        "PROTOCOL 1\nRESULT {job_uid}\nITEM {subscription} OK\nKEY\t{key}\nMODELS\t{models}\nEND\n"
     );
     call_text(app, SEND, token, &body).await
 }
@@ -117,8 +121,8 @@ fn active_keys(app: &TestApp) -> Vec<ApiKey> {
 
 async fn collect_once(app: &TestApp, slug: &str) -> (i64, i64, String) {
     let (client_id, token) = create_client(app, slug, "Agent").await;
-    report_sources(app, &token, "claude").await;
-    enable_source(app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(app, &token, "claude").await;
+    enable_subscription(app, client_id, "claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(app, &[client_id]).await;
     let poll = poll_collect(app, &token, "claude").await;
     let uid = job_uid(&poll);
@@ -138,23 +142,23 @@ async fn manual_batch_collects_and_pushes() {
     // 2. Create the client and save its token.
     let (client_id, client_token) = create_client(&app, "cli_a", "Agent A").await;
 
-    // 3. Report the local source. The client is idle.
+    // 3. Report the local subscription. The client is idle.
     let (status, body) = call_text(
         &app,
         EVENTS,
         &client_token,
-        "PROTOCOL 1\nPOLL 0\nSOURCES claude\nEND\n",
+        "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS claude\nEND\n",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
 
-    // 4. Enable the source and set the server models.
-    let source_path = format!("/api/admin/collect/clients/{client_id}/sources/claude");
+    // 4. Enable the subscription and set the server models.
+    let subscription_path = format!("/api/admin/collect/clients/{client_id}/subscriptions/claude");
     let (status, response) = call(
         &app,
         Method::PUT,
-        &source_path,
+        &subscription_path,
         Some(admin),
         Some(json!({"enabled": true, "models": ["claude-sonnet"]})),
     )
@@ -180,7 +184,7 @@ async fn manual_batch_collects_and_pushes() {
         &app,
         EVENTS,
         &client_token,
-        "PROTOCOL 1\nPOLL 5000\nSOURCES claude\nEND\n",
+        "PROTOCOL 1\nPOLL 5000\nSUBSCRIPTIONS claude\nEND\n",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -189,8 +193,8 @@ async fn manual_batch_collects_and_pushes() {
         "unexpected poll body: {poll}"
     );
     assert!(
-        poll.contains("\nSOURCE claude 5000\n"),
-        "missing source line: {poll}"
+        poll.contains("\nSUBSCRIPTION claude 5000\n"),
+        "missing subscription line: {poll}"
     );
     let uid = job_uid(&poll);
 
@@ -202,13 +206,13 @@ async fn manual_batch_collects_and_pushes() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, "PROTOCOL 1\nOK\nEND\n");
 
-    // 8. The key is active under the client source.
+    // 8. The key is active under the client subscription.
     let keys = active_keys(&app);
     let key = keys
         .iter()
         .find(|record| record.key == "sk-live-1")
         .expect("collected key must be active");
-    assert_eq!(key.source, "cli_a/claude");
+    assert_eq!(key.subscription, "cli_a/claude");
     assert_eq!(key.models, vec!["claude-sonnet".to_string()]);
 
     // 9. The batch and job are successful.
@@ -226,14 +230,14 @@ async fn manual_batch_collects_and_pushes() {
     assert_eq!(data["jobs"][0]["job"]["status"], "succeeded");
     assert_eq!(data["jobs"][0]["items"][0]["status"], "success");
 
-    // 10. Add a rule for the collected source.
+    // 10. Add a rule for the collected subscription.
     let (status, rule) = call(
         &app,
         Method::POST,
         "/api/admin/rules",
         Some(admin),
         Some(json!({
-            "source": "cli_a/claude",
+            "subscription": "cli_a/claude",
             "model": "claude-sonnet",
             "channel_id": 1,
             "key_mode": "replace",
@@ -300,7 +304,7 @@ async fn manual_batch_collects_and_pushes() {
         Method::POST,
         "/api/v1/keys",
         Some(app.ingest_token),
-        Some(json!({"key": "sk-direct", "source": "direct", "model": ["gpt-4o"]})),
+        Some(json!({"key": "sk-direct", "subscription": "direct", "model": ["gpt-4o"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{ingest}");
@@ -361,8 +365,8 @@ async fn result_for_another_client_is_rejected() {
     let app = spawn_app().await;
     let (client_a, token_a) = create_client(&app, "cli_a", "Agent A").await;
     let (_client_b, token_b) = create_client(&app, "cli_b", "Agent B").await;
-    report_sources(&app, &token_a, "claude").await;
-    enable_source(&app, client_a, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token_a, "claude").await;
+    enable_subscription(&app, client_a, "claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(&app, &[client_a]).await;
     let poll = poll_collect(&app, &token_a, "claude").await;
     let uid = job_uid(&poll);
@@ -377,28 +381,28 @@ async fn result_for_another_client_is_rejected() {
     assert_eq!(jobs[0].status, JobStatus::Delivered);
     let keys = active_keys(&app);
     assert!(
-        !keys.iter().any(|key| key.source == "cli_a/claude"),
-        "a key must not be written for the victim source"
+        !keys.iter().any(|key| key.subscription == "cli_a/claude"),
+        "a key must not be written for the victim subscription"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn disabled_source_is_not_requested() {
+async fn disabled_subscription_is_not_requested() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_sources(&app, &token, "claude codex").await;
-    enable_source(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "claude codex").await;
+    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
     let _batch_id = create_batch(&app, &[client_id]).await;
 
     let poll = poll_collect(&app, &token, "claude codex").await;
 
     assert!(
-        poll.contains("\nSOURCE claude 5000\n"),
-        "enabled source is missing: {poll}"
+        poll.contains("\nSUBSCRIPTION claude 5000\n"),
+        "enabled subscription is missing: {poll}"
     );
     assert!(
-        !poll.contains("SOURCE codex"),
-        "disabled source must not be requested: {poll}"
+        !poll.contains("SUBSCRIPTION codex"),
+        "disabled subscription must not be requested: {poll}"
     );
 }
 
@@ -447,8 +451,8 @@ async fn audit_detail_has_no_key() {
 async fn check_does_not_claim_job() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_sources(&app, &token, "claude").await;
-    enable_source(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "claude").await;
+    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(&app, &[client_id]).await;
 
     let (status, body) = call_text(&app, EVENTS, &token, "PROTOCOL 1\nCHECK\nEND\n").await;
@@ -466,8 +470,8 @@ async fn check_does_not_claim_job() {
 async fn recovery_marks_delivered_failed() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_sources(&app, &token, "claude").await;
-    enable_source(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "claude").await;
+    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(&app, &[client_id]).await;
     let _poll = poll_collect(&app, &token, "claude").await;
 
@@ -492,8 +496,8 @@ async fn recovery_marks_delivered_failed() {
 async fn scheduled_run_now_applies_batch_parameters() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_sources(&app, &token, "claude").await;
-    enable_source(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "claude").await;
+    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
 
     let (status, body) = call(
         &app,
@@ -503,8 +507,8 @@ async fn scheduled_run_now_applies_batch_parameters() {
         Some(json!({
             "label": "每 30 分钟",
             "client_ids": [client_id],
-            "source_keys": ["claude"],
-            "source_timeout_ms": 7000,
+            "subscription_keys": ["claude"],
+            "subscription_timeout_ms": 7000,
             "budget_ms": 50000,
             "job_deadline_secs": 300,
             "expression": "0 */30 * * * *",
@@ -533,5 +537,5 @@ async fn scheduled_run_now_applies_batch_parameters() {
         .find(|line| line.starts_with("COLLECT "))
         .expect("COLLECT line");
     assert_eq!(collect.split(' ').nth(3), Some("50000"));
-    assert!(poll.contains("SOURCE claude 7000"), "{poll}");
+    assert!(poll.contains("SUBSCRIPTION claude 7000"), "{poll}");
 }

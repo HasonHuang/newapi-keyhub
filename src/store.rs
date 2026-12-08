@@ -15,7 +15,7 @@ use crate::model::{
 use crate::validation::{NormalizedIngest, RuleBatchInput, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
 pub const SETTING_PUSH_HISTORY_RETENTION: &str = "push_history_retention";
@@ -56,7 +56,7 @@ pub struct PruneReport {
 const SCHEMA_V1: &str = r#"
 CREATE TABLE api_keys (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    source            TEXT    NOT NULL,
+    subscription            TEXT    NOT NULL,
     model             TEXT    NOT NULL,
     key               TEXT    NOT NULL,
     status            TEXT    NOT NULL DEFAULT 'active'
@@ -65,14 +65,14 @@ CREATE TABLE api_keys (
     invalidated_at_ms INTEGER,
     replaced_by_id    INTEGER REFERENCES api_keys(id)
 );
-CREATE UNIQUE INDEX ux_api_keys_active_source
-    ON api_keys(source) WHERE status = 'active';
+CREATE UNIQUE INDEX ux_api_keys_active_subscription
+    ON api_keys(subscription) WHERE status = 'active';
 CREATE INDEX ix_api_keys_status_reported
     ON api_keys(status, reported_at_ms DESC);
 
 CREATE TABLE channel_rules (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    source        TEXT    NOT NULL,
+    subscription        TEXT    NOT NULL,
     model         TEXT    NOT NULL,
     channel_id    INTEGER NOT NULL CHECK (channel_id > 0),
     enabled       INTEGER NOT NULL DEFAULT 1,
@@ -80,7 +80,7 @@ CREATE TABLE channel_rules (
     updated_at_ms INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX ux_channel_rules_unique
-    ON channel_rules(source, model, channel_id);
+    ON channel_rules(subscription, model, channel_id);
 
 CREATE TABLE settings (
     key   TEXT PRIMARY KEY,
@@ -165,12 +165,12 @@ CREATE TABLE collect_clients (
 CREATE INDEX ix_collect_clients_status_seen
     ON collect_clients(status, last_seen_ms DESC);
 
-CREATE TABLE collect_sources (
+CREATE TABLE collect_subscriptions (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     client_id       INTEGER NOT NULL REFERENCES collect_clients(id) ON DELETE CASCADE,
-    source_key      TEXT    NOT NULL,
+    subscription_key      TEXT    NOT NULL,
     kind            TEXT    NOT NULL DEFAULT 'unknown',
-    ingest_source   TEXT    NOT NULL,
+    ingest_subscription   TEXT    NOT NULL,
     models          TEXT,              -- server authoritative model policy, JSON array
     reported_models TEXT,              -- last client report, advisory only
     enabled         INTEGER NOT NULL DEFAULT 0,
@@ -178,11 +178,11 @@ CREATE TABLE collect_sources (
     last_seen_ms    INTEGER,
     created_at_ms   INTEGER NOT NULL,
     updated_at_ms   INTEGER NOT NULL,
-    UNIQUE (client_id, source_key),
-    UNIQUE (ingest_source)
+    UNIQUE (client_id, subscription_key),
+    UNIQUE (ingest_subscription)
 );
-CREATE INDEX ix_collect_sources_client
-    ON collect_sources(client_id, enabled);
+CREATE INDEX ix_collect_subscriptions_client
+    ON collect_subscriptions(client_id, enabled);
 
 CREATE TABLE collect_batches (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -198,7 +198,7 @@ CREATE TABLE collect_batches (
     clients_ok      INTEGER NOT NULL DEFAULT 0,
     clients_failed  INTEGER NOT NULL DEFAULT 0,
     clients_skipped INTEGER NOT NULL DEFAULT 0,
-    source_timeout_ms INTEGER NOT NULL,
+    subscription_timeout_ms INTEGER NOT NULL,
     budget_ms         INTEGER NOT NULL,
     job_deadline_secs INTEGER NOT NULL,
     created_at_ms   INTEGER NOT NULL,
@@ -220,8 +220,8 @@ CREATE TABLE collect_jobs (
     status             TEXT    NOT NULL DEFAULT 'queued'
                                CHECK (status IN ('queued','delivered','succeeded',
                                                  'partial','failed','expired','canceled')),
-    requested_sources  TEXT    NOT NULL DEFAULT '[]',
-                               -- JSON array; elements hold source_key/ingest_source/models/timeout_ms
+    requested_subscriptions  TEXT    NOT NULL DEFAULT '[]',
+                               -- JSON array; elements hold subscription_key/ingest_subscription/models/timeout_ms
     attempt            INTEGER NOT NULL DEFAULT 1,
     budget_ms          INTEGER NOT NULL,
     created_at_ms      INTEGER NOT NULL,
@@ -244,8 +244,8 @@ CREATE UNIQUE INDEX ux_collect_jobs_active_client
 CREATE TABLE collect_job_items (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id               INTEGER NOT NULL REFERENCES collect_jobs(id) ON DELETE CASCADE,
-    source_key           TEXT    NOT NULL,
-    ingest_source        TEXT,
+    subscription_key           TEXT    NOT NULL,
+    ingest_subscription        TEXT,
     status               TEXT    NOT NULL
                                  CHECK (status IN ('success','failed','skipped')),
     key_fingerprint      TEXT,
@@ -256,7 +256,7 @@ CREATE TABLE collect_job_items (
     error                TEXT,
     duration_ms          INTEGER,
     created_at_ms        INTEGER NOT NULL,
-    UNIQUE (job_id, source_key)
+    UNIQUE (job_id, subscription_key)
 );
 CREATE INDEX ix_collect_job_items_job
     ON collect_job_items(job_id, status);
@@ -293,8 +293,8 @@ CREATE TABLE collect_batch_schedules (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     label              TEXT,
     client_ids         TEXT    NOT NULL,
-    source_keys        TEXT,
-    source_timeout_ms  INTEGER NOT NULL,
+    subscription_keys        TEXT,
+    subscription_timeout_ms  INTEGER NOT NULL,
     budget_ms          INTEGER NOT NULL,
     job_deadline_secs  INTEGER NOT NULL,
     expression         TEXT    NOT NULL,
@@ -460,8 +460,8 @@ pub(crate) fn ingest_key_tx(
 
     let existing = tx
         .query_row(
-            "SELECT * FROM api_keys WHERE source = ?1 AND status = 'active'",
-            params![input.source],
+            "SELECT * FROM api_keys WHERE subscription = ?1 AND status = 'active'",
+            params![input.subscription],
             map_key,
         )
         .optional()?;
@@ -500,10 +500,10 @@ pub(crate) fn ingest_key_tx(
                 params![now_ms, old.id],
             )?;
             tx.execute(
-                "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+                "INSERT INTO api_keys (subscription, model, models, key, status, reported_at_ms)
                      VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
                 params![
-                    input.source,
+                    input.subscription,
                     primary_model,
                     stored_models,
                     input.key,
@@ -529,10 +529,10 @@ pub(crate) fn ingest_key_tx(
         }
         None => {
             tx.execute(
-                "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+                "INSERT INTO api_keys (subscription, model, models, key, status, reported_at_ms)
                      VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
                 params![
-                    input.source,
+                    input.subscription,
                     primary_model,
                     stored_models,
                     input.key,
@@ -580,7 +580,7 @@ impl Db {
         {
             let pattern = format!("%{}%", escape_like(query));
             clauses.push(
-                "(source LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\'
+                "(subscription LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\'
                   OR (models IS NOT NULL AND CASE WHEN json_valid(models)
                       THEN json_type(models) = 'array' AND EXISTS (
                           SELECT 1 FROM json_each(api_keys.models)
@@ -628,7 +628,7 @@ impl Db {
 
     /// Update the key value of one active record in place.
     ///
-    /// The update keeps the id, source, models, status, and timestamps.
+    /// The update keeps the id, subscription, models, status, and timestamps.
     /// Invalidated and missing records return `None`.
     pub fn update_key(&self, id: i64, key: &str) -> Result<Option<ApiKey>> {
         let conn = self.lock();
@@ -669,10 +669,10 @@ impl Db {
         count_where(&self.lock(), "api_keys", "status = 'invalidated'")
     }
 
-    pub fn count_active_sources(&self) -> Result<i64> {
+    pub fn count_active_subscriptions(&self) -> Result<i64> {
         let conn = self.lock();
         Ok(conn.query_row(
-            "SELECT COUNT(DISTINCT source) FROM api_keys WHERE status = 'active'",
+            "SELECT COUNT(DISTINCT subscription) FROM api_keys WHERE status = 'active'",
             [],
             |row| row.get(0),
         )?)
@@ -706,10 +706,10 @@ impl Db {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO channel_rules
-                (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+                (subscription, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
             params![
-                input.source,
+                input.subscription,
                 input.model,
                 input.channel_id,
                 i64::from(input.enabled),
@@ -728,7 +728,7 @@ impl Db {
 
     /// Create one rule for each model in one transaction.
     ///
-    /// A model with an existing rule for the same source and channel is
+    /// A model with an existing rule for the same subscription and channel is
     /// skipped. The result reports the created rules and the skipped models.
     pub fn create_rules(&self, input: RuleBatchInput, now_ms: i64) -> Result<CreateRulesOutcome> {
         let mut conn = self.lock();
@@ -739,8 +739,8 @@ impl Db {
             let exists = tx
                 .query_row(
                     "SELECT 1 FROM channel_rules
-                      WHERE source = ?1 AND model = ?2 AND channel_id = ?3",
-                    params![input.source, model, input.channel_id],
+                      WHERE subscription = ?1 AND model = ?2 AND channel_id = ?3",
+                    params![input.subscription, model, input.channel_id],
                     |_| Ok(()),
                 )
                 .optional()?
@@ -752,10 +752,10 @@ impl Db {
 
             tx.execute(
                 "INSERT INTO channel_rules
-                    (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+                    (subscription, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                 params![
-                    input.source,
+                    input.subscription,
                     model,
                     input.channel_id,
                     i64::from(input.enabled),
@@ -780,7 +780,7 @@ impl Db {
     ///
     /// The current rule becomes the first model. The remaining models become
     /// new rules in the same transaction. A model that already has a rule for
-    /// the same source and channel is skipped. If the first model is used by
+    /// the same subscription and channel is skipped. If the first model is used by
     /// another rule, no write happens and `conflict_model` reports the model.
     pub fn update_rules(
         &self,
@@ -810,8 +810,8 @@ impl Db {
         let conflict = tx
             .query_row(
                 "SELECT 1 FROM channel_rules
-                  WHERE source = ?1 AND model = ?2 AND channel_id = ?3 AND id <> ?4",
-                params![input.source, first, input.channel_id, id],
+                  WHERE subscription = ?1 AND model = ?2 AND channel_id = ?3 AND id <> ?4",
+                params![input.subscription, first, input.channel_id, id],
                 |_| Ok(()),
             )
             .optional()?
@@ -825,11 +825,11 @@ impl Db {
 
         tx.execute(
             "UPDATE channel_rules
-                SET source = ?1, model = ?2, channel_id = ?3, enabled = ?4,
+                SET subscription = ?1, model = ?2, channel_id = ?3, enabled = ?4,
                     key_mode = ?5, updated_at_ms = ?6
               WHERE id = ?7",
             params![
-                input.source,
+                input.subscription,
                 first,
                 input.channel_id,
                 i64::from(input.enabled),
@@ -852,8 +852,8 @@ impl Db {
             let exists = tx
                 .query_row(
                     "SELECT 1 FROM channel_rules
-                      WHERE source = ?1 AND model = ?2 AND channel_id = ?3",
-                    params![input.source, model, input.channel_id],
+                      WHERE subscription = ?1 AND model = ?2 AND channel_id = ?3",
+                    params![input.subscription, model, input.channel_id],
                     |_| Ok(()),
                 )
                 .optional()?
@@ -865,10 +865,10 @@ impl Db {
 
             tx.execute(
                 "INSERT INTO channel_rules
-                    (source, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
+                    (subscription, model, channel_id, enabled, key_mode, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                 params![
-                    input.source,
+                    input.subscription,
                     model,
                     input.channel_id,
                     i64::from(input.enabled),
@@ -898,11 +898,11 @@ impl Db {
         let conn = self.lock();
         let changed = conn.execute(
             "UPDATE channel_rules
-                SET source = ?1, model = ?2, channel_id = ?3, enabled = ?4,
+                SET subscription = ?1, model = ?2, channel_id = ?3, enabled = ?4,
                     key_mode = ?5, updated_at_ms = ?6
               WHERE id = ?7",
             params![
-                input.source,
+                input.subscription,
                 input.model,
                 input.channel_id,
                 i64::from(input.enabled),
@@ -1511,6 +1511,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    let version = read_user_version(conn)?;
+    if version < 6 {
+        let tx = conn.transaction()?;
+        migrate_v6(&tx)?;
+        tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+
     // Repair rows written by an older binary after the v2 migration, or rows
     // with damaged models data. The model column remains the fallback.
     let repaired = conn.execute(
@@ -1534,6 +1542,143 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v6(conn: &Connection) -> Result<()> {
+    if table_exists(conn, "collect_sources")? {
+        conn.execute(
+            "ALTER TABLE collect_sources RENAME TO collect_subscriptions",
+            [],
+        )?;
+    }
+
+    for (table, old, new) in [
+        ("api_keys", "source", "subscription"),
+        ("channel_rules", "source", "subscription"),
+        ("collect_subscriptions", "source_key", "subscription_key"),
+        (
+            "collect_subscriptions",
+            "ingest_source",
+            "ingest_subscription",
+        ),
+        (
+            "collect_batches",
+            "source_timeout_ms",
+            "subscription_timeout_ms",
+        ),
+        (
+            "collect_jobs",
+            "requested_sources",
+            "requested_subscriptions",
+        ),
+        ("collect_job_items", "source_key", "subscription_key"),
+        ("collect_job_items", "ingest_source", "ingest_subscription"),
+        (
+            "collect_batch_schedules",
+            "source_keys",
+            "subscription_keys",
+        ),
+        (
+            "collect_batch_schedules",
+            "source_timeout_ms",
+            "subscription_timeout_ms",
+        ),
+    ] {
+        if column_exists(conn, table, old)? {
+            conn.execute(
+                &format!("ALTER TABLE {table} RENAME COLUMN {old} TO {new}"),
+                [],
+            )?;
+        }
+    }
+
+    if index_exists(conn, "ux_api_keys_active_source")? {
+        conn.execute("DROP INDEX ux_api_keys_active_source", [])?;
+    }
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_api_keys_active_subscription
+             ON api_keys(subscription) WHERE status = 'active'",
+        [],
+    )?;
+
+    if index_exists(conn, "ix_collect_sources_client")? {
+        conn.execute("DROP INDEX ix_collect_sources_client", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_collect_subscriptions_client
+             ON collect_subscriptions(client_id, enabled)",
+        [],
+    )?;
+
+    conn.execute(
+        "UPDATE OR REPLACE settings SET key = 'collect_subscription_timeout_ms'
+          WHERE key = 'collect_source_timeout_ms'",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE OR REPLACE settings SET key = 'collect_max_subscriptions_per_job'
+          WHERE key = 'collect_max_sources_per_job'",
+        [],
+    )?;
+
+    if column_exists(conn, "collect_jobs", "requested_subscriptions")? {
+        conn.execute(
+            "UPDATE collect_jobs
+                SET requested_subscriptions =
+                    replace(replace(requested_subscriptions,
+                                    '\"source_key\"', '\"subscription_key\"'),
+                            '\"ingest_source\"', '\"ingest_subscription\"')
+              WHERE requested_subscriptions LIKE '%\"source_key\"%'
+                 OR requested_subscriptions LIKE '%\"ingest_source\"%'",
+            [],
+        )?;
+    }
+
+    conn.execute(
+        "UPDATE collect_events SET kind = 'subscription_updated'
+          WHERE kind = 'source_updated'",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE collect_events
+            SET detail = replace(detail, 'source=', 'subscription=')
+          WHERE detail LIKE '%source=%'",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE collect_events
+            SET detail = replace(detail, 'code=unexpected_source',
+                                 'code=unexpected_subscription')
+          WHERE detail LIKE '%unexpected_source%'",
+        [],
+    )?;
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                        WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get(0),
+    )?)
+}
+
+fn index_exists(conn: &Connection, index: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                        WHERE type = 'index' AND name = ?1)",
+        [index],
+        |row| row.get(0),
+    )?)
+}
+
 fn read_user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
@@ -1552,7 +1697,7 @@ fn plan_snapshot_conn(conn: &Connection) -> Result<PlanSnapshot> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut rule_stmt =
-        conn.prepare("SELECT * FROM channel_rules ORDER BY source, model, channel_id")?;
+        conn.prepare("SELECT * FROM channel_rules ORDER BY subscription, model, channel_id")?;
     let rules = rule_stmt
         .query_map([], map_rule)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1620,7 +1765,7 @@ fn map_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKey> {
     let models = decode_models(stored_models.as_deref(), &model);
     Ok(ApiKey {
         id: row.get("id")?,
-        source: row.get("source")?,
+        subscription: row.get("subscription")?,
         model,
         models,
         key: row.get("key")?,
@@ -1651,7 +1796,7 @@ fn map_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRule> {
     let key_mode: String = row.get("key_mode")?;
     Ok(ChannelRule {
         id: row.get("id")?,
-        source: row.get("source")?,
+        subscription: row.get("subscription")?,
         model: row.get("model")?,
         channel_id: row.get("channel_id")?,
         enabled: enabled != 0,
@@ -1715,25 +1860,25 @@ mod tests {
         Db::in_memory().unwrap()
     }
 
-    fn input(key: &str, source: &str, model: &str) -> NormalizedIngest {
+    fn input(key: &str, subscription: &str, model: &str) -> NormalizedIngest {
         NormalizedIngest {
             key: key.to_string(),
-            source: source.to_string(),
+            subscription: subscription.to_string(),
             models: vec![model.to_string()],
         }
     }
 
-    fn input_models(key: &str, source: &str, models: &[&str]) -> NormalizedIngest {
+    fn input_models(key: &str, subscription: &str, models: &[&str]) -> NormalizedIngest {
         NormalizedIngest {
             key: key.to_string(),
-            source: source.to_string(),
+            subscription: subscription.to_string(),
             models: models.iter().map(|model| model.to_string()).collect(),
         }
     }
 
-    fn rule(source: &str, model: &str, channel_id: i64) -> RuleInput {
+    fn rule(subscription: &str, model: &str, channel_id: i64) -> RuleInput {
         RuleInput {
-            source: source.to_string(),
+            subscription: subscription.to_string(),
             model: model.to_string(),
             channel_id,
             enabled: true,
@@ -1754,7 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_key_for_same_source_invalidates_old_key() {
+    fn newer_key_for_same_subscription_invalidates_old_key() {
         let db = db();
         let first = db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
         let second = db.ingest_key(input("sk-b", "src", "m1"), 2_000).unwrap();
@@ -1770,11 +1915,11 @@ mod tests {
 
         assert_eq!(db.count_active_keys().unwrap(), 1);
         assert_eq!(db.count_invalidated_keys().unwrap(), 1);
-        assert_eq!(db.count_active_sources().unwrap(), 1);
+        assert_eq!(db.count_active_subscriptions().unwrap(), 1);
     }
 
     #[test]
-    fn same_key_same_source_refreshes_without_invalidating() {
+    fn same_key_same_subscription_refreshes_without_invalidating() {
         let db = db();
         let first = db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
         let second = db.ingest_key(input("sk-a", "src", "m2"), 2_000).unwrap();
@@ -1855,7 +2000,7 @@ mod tests {
             conn.execute_batch(SCHEMA_V1).unwrap();
             conn.pragma_update(None, "user_version", 1).unwrap();
             conn.execute(
-                "INSERT INTO api_keys (source, model, key, status, reported_at_ms)
+                "INSERT INTO api_keys (subscription, model, key, status, reported_at_ms)
                  VALUES ('legacy', 'old-model', 'sk-old', 'active', 1000)",
                 [],
             )
@@ -1883,7 +2028,7 @@ mod tests {
             conn.pragma_update(None, "user_version", 1).unwrap();
             conn.execute(
                 "INSERT INTO channel_rules
-                    (source, model, channel_id, enabled, created_at_ms, updated_at_ms)
+                    (subscription, model, channel_id, enabled, created_at_ms, updated_at_ms)
                  VALUES ('legacy', 'm1', 2, 1, 1000, 1000)",
                 [],
             )
@@ -1934,7 +2079,7 @@ mod tests {
             conn.pragma_update(None, "user_version", 2).unwrap();
             conn.execute(
                 "INSERT INTO channel_rules
-                    (source, model, channel_id, enabled, created_at_ms, updated_at_ms)
+                    (subscription, model, channel_id, enabled, created_at_ms, updated_at_ms)
                  VALUES ('legacy', 'm1', 7, 1, 1000, 1000)",
                 [],
             )
@@ -2004,6 +2149,149 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v5_source_names_to_subscription_names() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE api_keys (
+                id INTEGER PRIMARY KEY, source TEXT NOT NULL,
+                model TEXT NOT NULL, models TEXT, key TEXT NOT NULL,
+                status TEXT NOT NULL, reported_at_ms INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX ux_api_keys_active_source
+                ON api_keys(source) WHERE status = 'active';
+            CREATE TABLE channel_rules (
+                id INTEGER PRIMARY KEY, source TEXT NOT NULL,
+                model TEXT NOT NULL, channel_id INTEGER NOT NULL,
+                enabled INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE collect_sources (
+                id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL,
+                source_key TEXT NOT NULL, kind TEXT NOT NULL,
+                ingest_source TEXT NOT NULL, models TEXT, reported_models TEXT,
+                enabled INTEGER NOT NULL, available INTEGER NOT NULL,
+                last_seen_ms INTEGER, created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                UNIQUE (client_id, source_key), UNIQUE (ingest_source)
+            );
+            CREATE INDEX ix_collect_sources_client
+                ON collect_sources(client_id, enabled);
+            CREATE TABLE collect_batches (
+                id INTEGER PRIMARY KEY, source_timeout_ms INTEGER NOT NULL
+            );
+            CREATE TABLE collect_jobs (
+                id INTEGER PRIMARY KEY, requested_sources TEXT NOT NULL
+            );
+            CREATE TABLE collect_job_items (
+                id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL,
+                source_key TEXT NOT NULL, ingest_source TEXT
+            );
+            CREATE TABLE collect_batch_schedules (
+                id INTEGER PRIMARY KEY, source_keys TEXT,
+                source_timeout_ms INTEGER NOT NULL
+            );
+            CREATE TABLE collect_events (
+                id INTEGER PRIMARY KEY, kind TEXT NOT NULL, detail TEXT NOT NULL
+            );
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+            INSERT INTO api_keys VALUES
+                (1, 'legacy', 'm', '["m"]', 'sk', 'active', 1);
+            INSERT INTO channel_rules VALUES (1, 'legacy', 'm', 2, 1, 1, 1);
+            INSERT INTO collect_sources VALUES
+                (1, 1, 'a', 'unknown', 'cli/a', '["m"]', NULL, 1, 1, NULL, 1, 1);
+            INSERT INTO collect_batches VALUES (1, 5000);
+            INSERT INTO collect_jobs VALUES
+                (1, '[{"source_key":"a","ingest_source":"cli/a","models":["m"],"timeout_ms":5000}]');
+            INSERT INTO collect_job_items VALUES (1, 1, 'a', 'cli/a');
+            INSERT INTO collect_batch_schedules VALUES (1, '["a"]', 5000);
+            INSERT INTO collect_events VALUES
+                (1, 'source_updated', 'client=1 source=a');
+            INSERT INTO settings VALUES ('collect_source_timeout_ms', '5000');
+            INSERT INTO settings VALUES ('collect_max_sources_per_job', '8');
+            PRAGMA user_version = 5;
+            "#,
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        assert!(column_exists(&conn, "api_keys", "subscription").unwrap());
+        assert!(column_exists(&conn, "channel_rules", "subscription").unwrap());
+        assert!(table_exists(&conn, "collect_subscriptions").unwrap());
+        assert!(column_exists(&conn, "collect_subscriptions", "subscription_key").unwrap());
+        assert!(column_exists(&conn, "collect_subscriptions", "ingest_subscription").unwrap());
+        assert!(column_exists(&conn, "collect_batches", "subscription_timeout_ms").unwrap());
+        assert!(column_exists(&conn, "collect_jobs", "requested_subscriptions").unwrap());
+        assert!(column_exists(&conn, "collect_job_items", "subscription_key").unwrap());
+        assert!(column_exists(&conn, "collect_batch_schedules", "subscription_keys").unwrap());
+
+        let key_source: String = conn
+            .query_row("SELECT subscription FROM api_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(key_source, "legacy");
+        let rule_source: String = conn
+            .query_row("SELECT subscription FROM channel_rules", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rule_source, "legacy");
+        let source: (String, String) = conn
+            .query_row(
+                "SELECT subscription_key, ingest_subscription
+                   FROM collect_subscriptions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, ("a".into(), "cli/a".into()));
+        let requested: String = conn
+            .query_row(
+                "SELECT requested_subscriptions FROM collect_jobs",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(requested.contains("\"subscription_key\""));
+        assert!(requested.contains("\"ingest_subscription\""));
+        assert!(!requested.contains("\"source_key\""));
+        let event: (String, String) = conn
+            .query_row("SELECT kind, detail FROM collect_events", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(event.0, "subscription_updated");
+        assert_eq!(event.1, "client=1 subscription=a");
+        let timeout_setting: String = conn
+            .query_row(
+                "SELECT value FROM settings
+                  WHERE key = 'collect_subscription_timeout_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(timeout_setting, "5000");
+        let max_setting: String = conn
+            .query_row(
+                "SELECT value FROM settings
+                  WHERE key = 'collect_max_subscriptions_per_job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(max_setting, "8");
+        assert!(index_exists(&conn, "ux_api_keys_active_subscription").unwrap());
+        assert!(index_exists(&conn, "ix_collect_subscriptions_client").unwrap());
+        assert!(!index_exists(&conn, "ux_api_keys_active_source").unwrap());
+        assert!(!index_exists(&conn, "ix_collect_sources_client").unwrap());
+    }
+
+    #[test]
     fn migrates_v3_to_current_and_preserves_keys() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_V1).unwrap();
@@ -2011,7 +2299,7 @@ mod tests {
         conn.execute_batch(SCHEMA_V3).unwrap();
         conn.pragma_update(None, "user_version", 3).unwrap();
         conn.execute(
-            "INSERT INTO api_keys (source, model, models, key, status, reported_at_ms)
+            "INSERT INTO api_keys (subscription, model, models, key, status, reported_at_ms)
              VALUES ('s','m','[\"m\"]','k','active',1)",
             [],
         )
@@ -2036,7 +2324,7 @@ mod tests {
         assert_eq!(count, 1);
         for table in [
             "collect_clients",
-            "collect_sources",
+            "collect_subscriptions",
             "collect_batches",
             "collect_jobs",
             "collect_job_items",
@@ -2054,7 +2342,7 @@ mod tests {
             assert_eq!(n, 1, "missing table {table}");
         }
         for (table, column) in [
-            ("collect_batches", "source_timeout_ms"),
+            ("collect_batches", "subscription_timeout_ms"),
             ("collect_batches", "budget_ms"),
             ("collect_batches", "job_deadline_secs"),
             ("collect_jobs", "budget_ms"),
@@ -2108,7 +2396,7 @@ mod tests {
             conn.execute_batch(SCHEMA_V1).unwrap();
             conn.pragma_update(None, "user_version", 1).unwrap();
             conn.execute(
-                "INSERT INTO api_keys (source, model, key, status, reported_at_ms)
+                "INSERT INTO api_keys (subscription, model, key, status, reported_at_ms)
                  VALUES ('legacy', 'primary', 'sk-old', 'active', 1000)",
                 [],
             )
@@ -2118,7 +2406,7 @@ mod tests {
             let db = Db::open(&path).unwrap();
             db.lock()
                 .execute(
-                    "UPDATE api_keys SET models = '[\"other\"]' WHERE source = 'legacy'",
+                    "UPDATE api_keys SET models = '[\"other\"]' WHERE subscription = 'legacy'",
                     [],
                 )
                 .unwrap();
@@ -2184,12 +2472,12 @@ mod tests {
     }
 
     #[test]
-    fn same_key_from_different_sources_stays_active_twice() {
+    fn same_key_from_different_subscriptions_stays_active_twice() {
         let db = db();
         db.ingest_key(input("sk-a", "src-1", "m1"), 1_000).unwrap();
         db.ingest_key(input("sk-a", "src-2", "m1"), 2_000).unwrap();
         assert_eq!(db.count_active_keys().unwrap(), 2);
-        assert_eq!(db.count_active_sources().unwrap(), 2);
+        assert_eq!(db.count_active_subscriptions().unwrap(), 2);
     }
 
     #[test]
@@ -2212,7 +2500,7 @@ mod tests {
         let created = db.ingest_key(input("sk-old", "src", "m1"), 1_000).unwrap();
         let updated = db.update_key(created.record.id, "sk-new").unwrap().unwrap();
         assert_eq!(updated.id, created.record.id);
-        assert_eq!(updated.source, "src");
+        assert_eq!(updated.subscription, "src");
         assert_eq!(updated.model, "m1");
         assert_eq!(updated.models, vec!["m1".to_string()]);
         assert_eq!(updated.status, KeyStatus::Active);
@@ -2279,7 +2567,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(found.1, 1);
-        assert_eq!(found.0[0].source, "repo-beta");
+        assert_eq!(found.0[0].subscription, "repo-beta");
 
         let page = db
             .list_keys(&KeyFilter {
@@ -2297,7 +2585,7 @@ mod tests {
     fn rules_crud_and_counts() {
         let db = db();
         let created = db.create_rule(rule("repo", "*", 3), 1_000).unwrap();
-        assert_eq!(created.source, "repo");
+        assert_eq!(created.subscription, "repo");
         assert_eq!(created.model, "*");
         assert!(created.enabled);
         assert_eq!(created.key_mode, KeyMode::Replace);
@@ -2334,7 +2622,7 @@ mod tests {
     fn batch_rules_create_and_skip_existing() {
         let db = db();
         let batch = |models: Vec<String>| RuleBatchInput {
-            source: "repo".into(),
+            subscription: "repo".into(),
             models,
             channel_id: 2,
             enabled: true,
@@ -2376,7 +2664,7 @@ mod tests {
         let created = db
             .create_rules(
                 RuleBatchInput {
-                    source: "repo".into(),
+                    subscription: "repo".into(),
                     models: vec!["m1".into()],
                     channel_id: 2,
                     enabled: true,
@@ -2392,7 +2680,7 @@ mod tests {
             .update_rules(
                 id,
                 RuleBatchInput {
-                    source: "repo".into(),
+                    subscription: "repo".into(),
                     models: vec!["m3".into(), "m1".into(), "m2".into()],
                     channel_id: 2,
                     enabled: false,
@@ -2429,7 +2717,7 @@ mod tests {
         let first = db
             .create_rules(
                 RuleBatchInput {
-                    source: "repo".into(),
+                    subscription: "repo".into(),
                     models: vec!["m1".into()],
                     channel_id: 2,
                     enabled: true,
@@ -2444,7 +2732,7 @@ mod tests {
             .update_rules(
                 second.id,
                 RuleBatchInput {
-                    source: "repo".into(),
+                    subscription: "repo".into(),
                     models: vec!["m1".into(), "m3".into()],
                     channel_id: 2,
                     enabled: true,
@@ -2908,7 +3196,7 @@ mod tests {
         let other = db
             .create_rule(
                 RuleInput {
-                    source: "src".into(),
+                    subscription: "src".into(),
                     model: "m1".into(),
                     channel_id: 3,
                     enabled: true,
@@ -2959,6 +3247,6 @@ mod tests {
         });
         assert_eq!(db.count_active_keys().unwrap(), 1);
         assert_eq!(db.count_invalidated_keys().unwrap(), 7);
-        assert_eq!(db.count_active_sources().unwrap(), 1);
+        assert_eq!(db.count_active_subscriptions().unwrap(), 1);
     }
 }

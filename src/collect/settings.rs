@@ -6,15 +6,15 @@ use crate::validation::ValidationError;
 
 const KEY_ENABLED: &str = "collect_enabled";
 const KEY_POLL_TIMEOUT_MS: &str = "collect_poll_timeout_ms";
-const KEY_SOURCE_TIMEOUT_MS: &str = "collect_source_timeout_ms";
+const KEY_SUBSCRIPTION_TIMEOUT_MS: &str = "collect_subscription_timeout_ms";
 const KEY_BUDGET_MS: &str = "collect_budget_ms";
-const KEY_MAX_SOURCES_PER_JOB: &str = "collect_max_sources_per_job";
+const KEY_MAX_SUBSCRIPTIONS_PER_JOB: &str = "collect_max_subscriptions_per_job";
 const KEY_JOB_DEADLINE_SECS: &str = "collect_job_deadline_secs";
 const KEY_OFFLINE_AFTER_SECS: &str = "collect_offline_after_secs";
 const KEY_REDELIVER_AFTER_SECS: &str = "collect_redeliver_after_secs";
 const KEY_RESULT_GRACE_SECS: &str = "collect_result_grace_secs";
 
-pub const SOURCE_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 1..=30_000;
+pub const SUBSCRIPTION_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 1..=30_000;
 pub const BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 1_000..=300_000;
 pub const JOB_DEADLINE_SECS_RANGE: std::ops::RangeInclusive<u64> = 60..=4_200;
 
@@ -26,9 +26,9 @@ pub const JOB_DEADLINE_SECS_RANGE: std::ops::RangeInclusive<u64> = 60..=4_200;
 pub struct CollectSettings {
     pub enabled: bool,
     pub poll_timeout_ms: u64,
-    pub source_timeout_ms: u64,
+    pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
-    pub max_sources_per_job: u32,
+    pub max_subscriptions_per_job: u32,
     pub job_deadline_secs: u64,
     pub offline_after_secs: u64,
     pub redeliver_after_secs: u64,
@@ -40,9 +40,9 @@ impl Default for CollectSettings {
         Self {
             enabled: false,
             poll_timeout_ms: 25_000,
-            source_timeout_ms: 5_000,
+            subscription_timeout_ms: 5_000,
             budget_ms: 60_000,
-            max_sources_per_job: 8,
+            max_subscriptions_per_job: 8,
             job_deadline_secs: 180,
             offline_after_secs: 180,
             redeliver_after_secs: 120,
@@ -65,17 +65,17 @@ impl CollectSettings {
                 defaults.poll_timeout_ms,
                 0..=25_000,
             ),
-            source_timeout_ms: read_u64(
+            subscription_timeout_ms: read_u64(
                 db,
-                KEY_SOURCE_TIMEOUT_MS,
-                defaults.source_timeout_ms,
+                KEY_SUBSCRIPTION_TIMEOUT_MS,
+                defaults.subscription_timeout_ms,
                 1..=30_000,
             ),
             budget_ms: read_u64(db, KEY_BUDGET_MS, defaults.budget_ms, 1_000..=300_000),
-            max_sources_per_job: read_u32(
+            max_subscriptions_per_job: read_u32(
                 db,
-                KEY_MAX_SOURCES_PER_JOB,
-                defaults.max_sources_per_job,
+                KEY_MAX_SUBSCRIPTIONS_PER_JOB,
+                defaults.max_subscriptions_per_job,
                 1..=8,
             ),
             job_deadline_secs: read_u64(
@@ -111,11 +111,14 @@ impl CollectSettings {
         let values = [
             (KEY_ENABLED, self.enabled.to_string()),
             (KEY_POLL_TIMEOUT_MS, self.poll_timeout_ms.to_string()),
-            (KEY_SOURCE_TIMEOUT_MS, self.source_timeout_ms.to_string()),
+            (
+                KEY_SUBSCRIPTION_TIMEOUT_MS,
+                self.subscription_timeout_ms.to_string(),
+            ),
             (KEY_BUDGET_MS, self.budget_ms.to_string()),
             (
-                KEY_MAX_SOURCES_PER_JOB,
-                self.max_sources_per_job.to_string(),
+                KEY_MAX_SUBSCRIPTIONS_PER_JOB,
+                self.max_subscriptions_per_job.to_string(),
             ),
             (KEY_JOB_DEADLINE_SECS, self.job_deadline_secs.to_string()),
             (KEY_OFFLINE_AFTER_SECS, self.offline_after_secs.to_string()),
@@ -147,9 +150,9 @@ impl CollectSettings {
                 "must be in 0..=25000",
             ));
         }
-        if !SOURCE_TIMEOUT_MS_RANGE.contains(&self.source_timeout_ms) {
+        if !SUBSCRIPTION_TIMEOUT_MS_RANGE.contains(&self.subscription_timeout_ms) {
             return Err(ValidationError::new(
-                KEY_SOURCE_TIMEOUT_MS,
+                KEY_SUBSCRIPTION_TIMEOUT_MS,
                 "must be in 1..=30000",
             ));
         }
@@ -159,9 +162,9 @@ impl CollectSettings {
                 "must be in 1000..=300000",
             ));
         }
-        if !(1..=8).contains(&self.max_sources_per_job) {
+        if !(1..=8).contains(&self.max_subscriptions_per_job) {
             return Err(ValidationError::new(
-                KEY_MAX_SOURCES_PER_JOB,
+                KEY_MAX_SUBSCRIPTIONS_PER_JOB,
                 "must be in 1..=8",
             ));
         }
@@ -231,9 +234,9 @@ mod tests {
         let settings = CollectSettings::default();
         assert!(!settings.enabled);
         assert_eq!(settings.poll_timeout_ms, 25_000);
-        assert_eq!(settings.source_timeout_ms, 5_000);
+        assert_eq!(settings.subscription_timeout_ms, 5_000);
         assert_eq!(settings.budget_ms, 60_000);
-        assert_eq!(settings.max_sources_per_job, 8);
+        assert_eq!(settings.max_subscriptions_per_job, 8);
         assert_eq!(settings.job_deadline_secs, 180);
         assert_eq!(settings.offline_after_secs, 180);
         assert_eq!(settings.redeliver_after_secs, 120);
@@ -254,9 +257,11 @@ mod tests {
         let db = Db::in_memory().unwrap();
         db.set_setting("collect_enabled", "yes").unwrap();
         db.set_setting("collect_poll_timeout_ms", "abc").unwrap();
-        db.set_setting("collect_source_timeout_ms", "0").unwrap();
+        db.set_setting("collect_subscription_timeout_ms", "0")
+            .unwrap();
         db.set_setting("collect_budget_ms", "999").unwrap();
-        db.set_setting("collect_max_sources_per_job", "33").unwrap();
+        db.set_setting("collect_max_subscriptions_per_job", "33")
+            .unwrap();
         db.set_setting("collect_job_deadline_secs", "59").unwrap();
         db.set_setting("collect_offline_after_secs", "3601")
             .unwrap();
@@ -275,9 +280,9 @@ mod tests {
         let settings = CollectSettings {
             enabled: true,
             poll_timeout_ms: 1_000,
-            source_timeout_ms: 2_000,
+            subscription_timeout_ms: 2_000,
             budget_ms: 3_000,
-            max_sources_per_job: 4,
+            max_subscriptions_per_job: 4,
             job_deadline_secs: 600,
             offline_after_secs: 300,
             redeliver_after_secs: 240,
@@ -297,13 +302,13 @@ mod tests {
             (0, 1, 1_000, 1, 60, 60, 30, 0),
             (25_000, 30_000, 300_000, 8, 4_200, 3_600, 600, 120),
         ];
-        for (poll, source, budget, max, deadline, offline, redeliver, grace) in cases {
+        for (poll, subscription, budget, max, deadline, offline, redeliver, grace) in cases {
             let settings = CollectSettings {
                 enabled: true,
                 poll_timeout_ms: poll,
-                source_timeout_ms: source,
+                subscription_timeout_ms: subscription,
                 budget_ms: budget,
-                max_sources_per_job: max,
+                max_subscriptions_per_job: max,
                 job_deadline_secs: deadline,
                 offline_after_secs: offline,
                 redeliver_after_secs: redeliver,
@@ -314,15 +319,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_more_sources_than_the_protocol_accepts() {
+    fn validate_rejects_more_subscriptions_than_the_protocol_accepts() {
         let settings = CollectSettings {
-            max_sources_per_job: 9,
+            max_subscriptions_per_job: 9,
             ..Default::default()
         };
 
         assert_eq!(
             settings.validate().unwrap_err().field,
-            "collect_max_sources_per_job"
+            "collect_max_subscriptions_per_job"
         );
     }
 
@@ -334,10 +339,10 @@ mod tests {
         assert_eq!(bad.validate().unwrap_err().field, "collect_poll_timeout_ms");
 
         let mut bad = valid.clone();
-        bad.source_timeout_ms = 0;
+        bad.subscription_timeout_ms = 0;
         assert_eq!(
             bad.validate().unwrap_err().field,
-            "collect_source_timeout_ms"
+            "collect_subscription_timeout_ms"
         );
 
         let mut bad = valid.clone();
@@ -345,10 +350,10 @@ mod tests {
         assert_eq!(bad.validate().unwrap_err().field, "collect_budget_ms");
 
         let mut bad = valid.clone();
-        bad.max_sources_per_job = 9;
+        bad.max_subscriptions_per_job = 9;
         assert_eq!(
             bad.validate().unwrap_err().field,
-            "collect_max_sources_per_job"
+            "collect_max_subscriptions_per_job"
         );
 
         let mut bad = valid.clone();

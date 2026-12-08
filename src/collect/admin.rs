@@ -12,18 +12,20 @@ use serde_json::json;
 
 use crate::api::{ApiError, ApiResult, ok};
 use crate::collect::auth::{
-    NewCollectClient, create_client_with_sources as create_client_record,
+    NewCollectClient, create_client_with_subscriptions as create_client_record,
     revoke_client as revoke_client_record, rotate_token as rotate_token_record,
 };
 use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
 use crate::collect::model::{
     BatchStatus, ClientStatus, CollectBatch, CollectBatchSchedule, CollectClient, CollectJob,
-    CollectJobItem, CollectSource, CollectTrigger, JobStatus, NewCollectEvent,
+    CollectJobItem, CollectSubscription, CollectTrigger, JobStatus, NewCollectEvent,
 };
 use crate::collect::scheduler::{FireError, fire_schedule, next_run};
 use crate::collect::settings::CollectSettings;
-use crate::collect::source::{CollectSourcePatch, validate_client_slug, validate_source_key};
 use crate::collect::store::NewCollectBatchSchedule;
+use crate::collect::subscription::{
+    CollectSubscriptionPatch, validate_client_slug, validate_subscription_key,
+};
 use crate::push::PushSummary;
 use crate::state::AppState;
 
@@ -34,9 +36,9 @@ const TOKEN_NOTICE: &str = "此令牌只显示一次。请立即保存。";
 pub struct CollectSettingsView {
     pub enabled: bool,
     pub poll_timeout_ms: u64,
-    pub source_timeout_ms: u64,
+    pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
-    pub max_sources_per_job: u32,
+    pub max_subscriptions_per_job: u32,
     pub job_deadline_secs: u64,
     pub offline_after_secs: u64,
     pub redeliver_after_secs: u64,
@@ -48,9 +50,9 @@ impl From<CollectSettings> for CollectSettingsView {
         Self {
             enabled: value.enabled,
             poll_timeout_ms: value.poll_timeout_ms,
-            source_timeout_ms: value.source_timeout_ms,
+            subscription_timeout_ms: value.subscription_timeout_ms,
             budget_ms: value.budget_ms,
-            max_sources_per_job: value.max_sources_per_job,
+            max_subscriptions_per_job: value.max_subscriptions_per_job,
             job_deadline_secs: value.job_deadline_secs,
             offline_after_secs: value.offline_after_secs,
             redeliver_after_secs: value.redeliver_after_secs,
@@ -64,9 +66,9 @@ impl From<CollectSettingsView> for CollectSettings {
         Self {
             enabled: value.enabled,
             poll_timeout_ms: value.poll_timeout_ms,
-            source_timeout_ms: value.source_timeout_ms,
+            subscription_timeout_ms: value.subscription_timeout_ms,
             budget_ms: value.budget_ms,
-            max_sources_per_job: value.max_sources_per_job,
+            max_subscriptions_per_job: value.max_subscriptions_per_job,
             job_deadline_secs: value.job_deadline_secs,
             offline_after_secs: value.offline_after_secs,
             redeliver_after_secs: value.redeliver_after_secs,
@@ -80,7 +82,7 @@ pub struct CreateClientRequest {
     pub slug: String,
     pub name: String,
     #[serde(default)]
-    pub source_keys: Vec<String>,
+    pub subscription_keys: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -112,9 +114,9 @@ pub struct UpdateClientRequest {
 }
 
 #[derive(Deserialize)]
-pub struct UpdateSourceRequest {
+pub struct UpdateSubscriptionRequest {
     pub enabled: Option<bool>,
-    pub ingest_source: Option<String>,
+    pub ingest_subscription: Option<String>,
     pub models: Option<Vec<String>>,
 }
 
@@ -122,8 +124,8 @@ pub struct UpdateSourceRequest {
 pub struct CreateBatchRequest {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub source_keys: Option<Vec<String>>,
-    pub source_timeout_ms: Option<u64>,
+    pub subscription_keys: Option<Vec<String>>,
+    pub subscription_timeout_ms: Option<u64>,
     pub budget_ms: Option<u64>,
     pub job_deadline_secs: Option<u64>,
 }
@@ -132,8 +134,8 @@ pub struct CreateBatchRequest {
 pub struct ScheduleRequest {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub source_keys: Option<Vec<String>>,
-    pub source_timeout_ms: u64,
+    pub subscription_keys: Option<Vec<String>>,
+    pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
     pub job_deadline_secs: u64,
     pub expression: String,
@@ -215,12 +217,12 @@ pub fn admin_router(_state: AppState) -> Router<AppState> {
         )
         .route("/collect/clients/{id}/revoke", post(revoke_collect_client))
         .route(
-            "/collect/clients/{id}/sources",
-            get(list_collect_client_sources),
+            "/collect/clients/{id}/subscriptions",
+            get(list_collect_client_subscriptions),
         )
         .route(
-            "/collect/clients/{id}/sources/{source_key}",
-            put(update_collect_client_source),
+            "/collect/clients/{id}/subscriptions/{subscription_key}",
+            put(update_collect_client_subscription),
         )
         .route(
             "/collect/batches",
@@ -301,22 +303,23 @@ async fn create_collect_client(
     validate_client_slug(&request.slug)
         .map_err(|error| ApiError::bad_request(error.to_string()).with_field("slug"))?;
     let name = validate_client_name(&request.name)?;
-    let mut source_keys = Vec::new();
-    for key in &request.source_keys {
+    let mut subscription_keys = Vec::new();
+    for key in &request.subscription_keys {
         let key = key.trim();
         if key.is_empty() {
             continue;
         }
-        validate_source_key(key)
-            .map_err(|error| ApiError::bad_request(error.to_string()).with_field("source_keys"))?;
-        if !source_keys.iter().any(|known| known == key) {
-            source_keys.push(key.to_string());
+        validate_subscription_key(key).map_err(|error| {
+            ApiError::bad_request(error.to_string()).with_field("subscription_keys")
+        })?;
+        if !subscription_keys.iter().any(|known| known == key) {
+            subscription_keys.push(key.to_string());
         }
     }
-    if source_keys.len() > 32 {
+    if subscription_keys.len() > 32 {
         return Err(
-            ApiError::bad_request("At most 32 pre-declared sources are allowed.")
-                .with_field("source_keys"),
+            ApiError::bad_request("At most 32 pre-declared subscriptions are allowed.")
+                .with_field("subscription_keys"),
         );
     }
     let (client, token) = create_client_record(
@@ -325,7 +328,7 @@ async fn create_collect_client(
             slug: request.slug,
             name,
         },
-        &source_keys,
+        &subscription_keys,
         crate::now_ms(),
     )
     .map_err(store_error)?;
@@ -463,10 +466,10 @@ async fn revoke_collect_client(
     Ok(ok(client))
 }
 
-async fn list_collect_client_sources(
+async fn list_collect_client_subscriptions(
     State(state): State<AppState>,
     Path(client_id): Path<i64>,
-) -> ApiResult<Vec<CollectSource>> {
+) -> ApiResult<Vec<CollectSubscription>> {
     let client = state
         .db
         .collect_client(client_id)
@@ -474,39 +477,39 @@ async fn list_collect_client_sources(
     if client.is_none() {
         return Err(ApiError::not_found("Client not found."));
     }
-    let sources = state
+    let subscriptions = state
         .db
-        .list_collect_sources(client_id)
+        .list_collect_subscriptions(client_id)
         .map_err(ApiError::internal)?;
-    Ok(ok(sources))
+    Ok(ok(subscriptions))
 }
 
-async fn update_collect_client_source(
+async fn update_collect_client_subscription(
     State(state): State<AppState>,
-    Path((client_id, source_key)): Path<(i64, String)>,
-    body: Result<Json<UpdateSourceRequest>, JsonRejection>,
-) -> ApiResult<Vec<CollectSource>> {
+    Path((client_id, subscription_key)): Path<(i64, String)>,
+    body: Result<Json<UpdateSubscriptionRequest>, JsonRejection>,
+) -> ApiResult<Vec<CollectSubscription>> {
     let request = json_body(body)?;
-    let patch = CollectSourcePatch {
+    let patch = CollectSubscriptionPatch {
         enabled: request.enabled,
-        ingest_source: request.ingest_source,
+        ingest_subscription: request.ingest_subscription,
         models: request.models,
     };
     state
         .db
-        .update_collect_source(client_id, &source_key, &patch, crate::now_ms())
-        .map_err(source_error)?;
+        .update_collect_subscription(client_id, &subscription_key, &patch, crate::now_ms())
+        .map_err(subscription_error)?;
     insert_event(
         &state,
-        "source_updated",
+        "subscription_updated",
         Some(client_id),
-        format!("client={client_id} source={source_key}"),
+        format!("client={client_id} subscription={subscription_key}"),
     )?;
-    let sources = state
+    let subscriptions = state
         .db
-        .list_collect_sources(client_id)
+        .list_collect_subscriptions(client_id)
         .map_err(ApiError::internal)?;
-    Ok(ok(sources))
+    Ok(ok(subscriptions))
 }
 
 async fn create_collect_batch(
@@ -531,7 +534,7 @@ async fn create_collect_batch(
         &NewBatch {
             label,
             client_ids: request.client_ids,
-            source_keys: request.source_keys,
+            subscription_keys: request.subscription_keys,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             schedule_id: None,
@@ -635,13 +638,13 @@ async fn retry_collect_batch(
         &NewBatch {
             label: parent.label.clone(),
             client_ids,
-            source_keys: None,
+            subscription_keys: None,
             trigger: CollectTrigger::Retry,
             parent_batch_id: Some(parent.id),
             schedule_id: parent.schedule_id,
             requested_by: Some("admin".to_string()),
             overrides: BatchOverrides {
-                source_timeout_ms: Some(parent.source_timeout_ms),
+                subscription_timeout_ms: Some(parent.subscription_timeout_ms),
                 budget_ms: Some(parent.budget_ms),
                 job_deadline_secs: Some(parent.job_deadline_secs),
             },
@@ -873,7 +876,7 @@ fn validate_schedule_request(
     enabled: bool,
 ) -> Result<NewCollectBatchSchedule, ApiError> {
     use crate::collect::settings::{
-        BUDGET_MS_RANGE, JOB_DEADLINE_SECS_RANGE, SOURCE_TIMEOUT_MS_RANGE,
+        BUDGET_MS_RANGE, JOB_DEADLINE_SECS_RANGE, SUBSCRIPTION_TIMEOUT_MS_RANGE,
     };
 
     let label = validate_batch_label(request.label.clone())?;
@@ -899,27 +902,27 @@ fn validate_schedule_request(
         }
     }
 
-    let mut source_keys = Vec::new();
-    if let Some(keys) = &request.source_keys {
+    let mut subscription_keys = Vec::new();
+    if let Some(keys) = &request.subscription_keys {
         for key in keys {
             let key = key.trim();
             if key.is_empty() {
                 continue;
             }
-            validate_source_key(key).map_err(|error| {
-                ApiError::bad_request(error.to_string()).with_field("source_keys")
+            validate_subscription_key(key).map_err(|error| {
+                ApiError::bad_request(error.to_string()).with_field("subscription_keys")
             })?;
-            if !source_keys.iter().any(|known| known == key) {
-                source_keys.push(key.to_string());
+            if !subscription_keys.iter().any(|known| known == key) {
+                subscription_keys.push(key.to_string());
             }
         }
     }
-    let source_keys = (!source_keys.is_empty()).then_some(source_keys);
+    let subscription_keys = (!subscription_keys.is_empty()).then_some(subscription_keys);
 
-    if !SOURCE_TIMEOUT_MS_RANGE.contains(&request.source_timeout_ms) {
+    if !SUBSCRIPTION_TIMEOUT_MS_RANGE.contains(&request.subscription_timeout_ms) {
         return Err(
-            ApiError::bad_request("source_timeout_ms must be in 1..=30000.")
-                .with_field("source_timeout_ms"),
+            ApiError::bad_request("subscription_timeout_ms must be in 1..=30000.")
+                .with_field("subscription_timeout_ms"),
         );
     }
     if !BUDGET_MS_RANGE.contains(&request.budget_ms) {
@@ -943,8 +946,8 @@ fn validate_schedule_request(
     Ok(NewCollectBatchSchedule {
         label,
         client_ids: request.client_ids.clone(),
-        source_keys,
-        source_timeout_ms: request.source_timeout_ms,
+        subscription_keys,
+        subscription_timeout_ms: request.subscription_timeout_ms,
         budget_ms: request.budget_ms,
         job_deadline_secs: request.job_deadline_secs,
         expression: request.expression.trim().to_string(),
@@ -1009,15 +1012,15 @@ fn check_batch_rate_limit(state: &AppState) -> Result<(), ApiError> {
 
 fn validate_batch_overrides(request: &CreateBatchRequest) -> Result<BatchOverrides, ApiError> {
     use crate::collect::settings::{
-        BUDGET_MS_RANGE, JOB_DEADLINE_SECS_RANGE, SOURCE_TIMEOUT_MS_RANGE,
+        BUDGET_MS_RANGE, JOB_DEADLINE_SECS_RANGE, SUBSCRIPTION_TIMEOUT_MS_RANGE,
     };
 
-    if let Some(value) = request.source_timeout_ms
-        && !SOURCE_TIMEOUT_MS_RANGE.contains(&value)
+    if let Some(value) = request.subscription_timeout_ms
+        && !SUBSCRIPTION_TIMEOUT_MS_RANGE.contains(&value)
     {
         return Err(
-            ApiError::bad_request("source_timeout_ms must be in 1..=30000.")
-                .with_field("source_timeout_ms"),
+            ApiError::bad_request("subscription_timeout_ms must be in 1..=30000.")
+                .with_field("subscription_timeout_ms"),
         );
     }
     if let Some(value) = request.budget_ms
@@ -1036,7 +1039,7 @@ fn validate_batch_overrides(request: &CreateBatchRequest) -> Result<BatchOverrid
         );
     }
     Ok(BatchOverrides {
-        source_timeout_ms: request.source_timeout_ms,
+        subscription_timeout_ms: request.subscription_timeout_ms,
         budget_ms: request.budget_ms,
         job_deadline_secs: request.job_deadline_secs,
     })
@@ -1189,7 +1192,7 @@ fn missing_client_error(error: anyhow::Error) -> ApiError {
     }
 }
 
-fn source_error(error: anyhow::Error) -> ApiError {
+fn subscription_error(error: anyhow::Error) -> ApiError {
     let text = error.to_string();
     if text.contains("不存在") {
         ApiError::not_found(text)
@@ -1221,10 +1224,10 @@ mod tests {
         BatchCreation, BatchOverrides, NewBatch, create_batch, recompute_batch,
     };
     use crate::collect::model::{
-        BatchStatus, CollectTrigger, JobStatus, NewCollectEvent, RequestedSource,
+        BatchStatus, CollectTrigger, JobStatus, NewCollectEvent, RequestedSubscription,
     };
     use crate::collect::settings::CollectSettings;
-    use crate::collect::source::CollectSourcePatch;
+    use crate::collect::subscription::CollectSubscriptionPatch;
     use crate::config::Config;
     use crate::credentials;
     use crate::state::AppState;
@@ -1282,15 +1285,15 @@ mod tests {
         state.db.set_setting(SETTING_NEWAPI_TOKEN, "token").unwrap();
     }
 
-    fn enable_source(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_sources(client_id, &[key.into()], 2_000)
+    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
+        db.upsert_collect_subscriptions(client_id, &[key.into()], 2_000)
             .unwrap();
-        db.update_collect_source(
+        db.update_collect_subscription(
             client_id,
             key,
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             2_000,
@@ -1302,7 +1305,7 @@ mod tests {
         NewBatch {
             label: None,
             client_ids,
-            source_keys: None,
+            subscription_keys: None,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             schedule_id: None,
@@ -1381,9 +1384,9 @@ mod tests {
         json!({
             "enabled": enabled,
             "poll_timeout_ms": 25_000,
-            "source_timeout_ms": 5_000,
+            "subscription_timeout_ms": 5_000,
             "budget_ms": 60_000,
-            "max_sources_per_job": 8,
+            "max_subscriptions_per_job": 8,
             "job_deadline_secs": 180,
             "offline_after_secs": 180,
             "redeliver_after_secs": 120,
@@ -1434,7 +1437,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_client_predeclares_sources() {
+    async fn create_client_predeclares_subscriptions() {
         let state = test_state();
         let db = state.db.clone();
         let app = crate::api::router(state);
@@ -1446,7 +1449,7 @@ mod tests {
             Some(json!({
                 "slug": "cli_a",
                 "name": "A",
-                "source_keys": ["claude", "codex"],
+                "subscription_keys": ["claude", "codex"],
             })),
         )
         .await;
@@ -1456,23 +1459,39 @@ mod tests {
         let (status, body, _) = call(
             &app,
             Method::GET,
-            &format!("{CLIENTS}/{client_id}/sources"),
+            &format!("{CLIENTS}/{client_id}/subscriptions"),
             None,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let sources = body["data"].as_array().unwrap();
-        assert_eq!(sources.len(), 2);
-        assert!(sources.iter().all(|source| source["enabled"] == false));
-        assert!(sources.iter().all(|source| source["available"] == false));
-        assert_eq!(sources[0]["ingest_source"], "cli_a/claude");
-        assert_eq!(sources[1]["ingest_source"], "cli_a/codex");
+        let subscriptions = body["data"].as_array().unwrap();
+        assert_eq!(subscriptions.len(), 2);
+        assert!(
+            subscriptions
+                .iter()
+                .all(|subscription| subscription["enabled"] == false)
+        );
+        assert!(
+            subscriptions
+                .iter()
+                .all(|subscription| subscription["available"] == false)
+        );
+        assert_eq!(subscriptions[0]["ingest_subscription"], "cli_a/claude");
+        assert_eq!(subscriptions[1]["ingest_subscription"], "cli_a/codex");
 
-        db.upsert_collect_sources(client_id, &["claude".into(), "codex".into()], 10)
+        db.upsert_collect_subscriptions(client_id, &["claude".into(), "codex".into()], 10)
             .unwrap();
-        let sources = db.list_collect_sources(client_id).unwrap();
-        assert!(sources.iter().all(|source| source.available));
-        assert!(sources.iter().all(|source| !source.enabled));
+        let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
+        assert!(
+            subscriptions
+                .iter()
+                .all(|subscription| subscription.available)
+        );
+        assert!(
+            subscriptions
+                .iter()
+                .all(|subscription| !subscription.enabled)
+        );
     }
 
     #[tokio::test]
@@ -1551,38 +1570,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enable_source_requires_models() {
+    async fn enable_subscription_requires_models() {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_sources(client_id, &["a".into()], 2_000)
+        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
             .unwrap();
         let app = crate::api::router(state);
 
-        let path = format!("{CLIENTS}/{client_id}/sources/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
         let (status, body, _) =
             call(&app, Method::PUT, &path, Some(json!({"enabled": true}))).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let row = db
-            .list_collect_sources(client_id)
+            .list_collect_subscriptions(client_id)
             .unwrap()
             .into_iter()
-            .find(|row| row.source_key == "a")
+            .find(|row| row.subscription_key == "a")
             .unwrap();
         assert!(!row.enabled);
     }
 
     #[tokio::test]
-    async fn ingest_source_must_keep_prefix() {
+    async fn ingest_subscription_must_keep_prefix() {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_sources(client_id, &["a".into()], 2_000)
+        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
             .unwrap();
         let app = crate::api::router(state);
 
-        let path = format!("{CLIENTS}/{client_id}/sources/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
         let (status, body, _) = call(
             &app,
             Method::PUT,
@@ -1590,7 +1609,7 @@ mod tests {
             Some(json!({
                 "enabled": true,
                 "models": ["m"],
-                "ingest_source": "other/a",
+                "ingest_subscription": "other/a",
             })),
         )
         .await;
@@ -1599,47 +1618,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_ingest_outside_slug_prefix_does_not_change_row() {
+    async fn subscription_ingest_outside_slug_prefix_does_not_change_row() {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_sources(client_id, &["a".into()], 2_000)
+        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
             .unwrap();
         let app = crate::api::router(state);
 
-        let path = format!("{CLIENTS}/{client_id}/sources/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
         let (status, _, _) = call(
             &app,
             Method::PUT,
             &path,
             Some(json!({
                 "enabled": false,
-                "ingest_source": "cli_b/a",
+                "ingest_subscription": "cli_b/a",
             })),
         )
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let row = db
-            .list_collect_sources(client_id)
+            .list_collect_subscriptions(client_id)
             .unwrap()
             .into_iter()
-            .find(|row| row.source_key == "a")
+            .find(|row| row.subscription_key == "a")
             .unwrap();
-        assert_eq!(row.ingest_source, "cli_a/a");
+        assert_eq!(row.ingest_subscription, "cli_a/a");
         assert!(!row.enabled);
     }
 
     #[tokio::test]
-    async fn source_enable_with_empty_models_returns_400() {
+    async fn subscription_enable_with_empty_models_returns_400() {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_sources(client_id, &["a".into()], 2_000)
+        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
             .unwrap();
         let app = crate::api::router(state);
 
-        let path = format!("{CLIENTS}/{client_id}/sources/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
         let (status, body, _) = call(
             &app,
             Method::PUT,
@@ -1650,23 +1669,23 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let row = db
-            .list_collect_sources(client_id)
+            .list_collect_subscriptions(client_id)
             .unwrap()
             .into_iter()
-            .find(|row| row.source_key == "a")
+            .find(|row| row.subscription_key == "a")
             .unwrap();
         assert!(!row.enabled);
     }
 
     #[tokio::test]
-    async fn source_models_are_validated_and_deduplicated() {
+    async fn subscription_models_are_validated_and_deduplicated() {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_sources(client_id, &["a".into()], 2_000)
+        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
             .unwrap();
         let app = crate::api::router(state);
-        let path = format!("{CLIENTS}/{client_id}/sources/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
 
         let too_many: Vec<String> = (0..33).map(|index| format!("m{index}")).collect();
         let (status, _, body) = call(
@@ -1708,10 +1727,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let row = db
-            .list_collect_sources(client_id)
+            .list_collect_subscriptions(client_id)
             .unwrap()
             .into_iter()
-            .find(|row| row.source_key == "a")
+            .find(|row| row.subscription_key == "a")
             .unwrap();
         assert_eq!(row.models, vec!["m1".to_string(), "m2".to_string()]);
     }
@@ -1740,9 +1759,9 @@ mod tests {
         let data = &body["data"];
         assert_eq!(data["enabled"], false);
         assert_eq!(data["poll_timeout_ms"], 25_000);
-        assert_eq!(data["source_timeout_ms"], 5_000);
+        assert_eq!(data["subscription_timeout_ms"], 5_000);
         assert_eq!(data["budget_ms"], 60_000);
-        assert_eq!(data["max_sources_per_job"], 8);
+        assert_eq!(data["max_subscriptions_per_job"], 8);
         assert_eq!(data["job_deadline_secs"], 180);
         assert_eq!(data["offline_after_secs"], 180);
         assert_eq!(data["redeliver_after_secs"], 120);
@@ -1881,13 +1900,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(count(), before + 1);
 
-        db.upsert_collect_sources(client_id, &["a".into()], 3_000)
+        db.upsert_collect_subscriptions(client_id, &["a".into()], 3_000)
             .unwrap();
         let before = count();
         let (status, _, _) = call(
             &app,
             Method::PUT,
-            &format!("{CLIENTS}/{client_id}/sources/a"),
+            &format!("{CLIENTS}/{client_id}/subscriptions/a"),
             Some(json!({"enabled": true, "models": ["m"]})),
         )
         .await;
@@ -1921,7 +1940,7 @@ mod tests {
             "settings_updated",
             "client_created",
             "client_updated",
-            "source_updated",
+            "subscription_updated",
             "client_token_rotated",
             "client_revoked",
         ] {
@@ -1942,8 +1961,8 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (eligible, _) = seed_client(&db, "cli_a", "A");
-        let (no_sources, _) = seed_client(&db, "cli_b", "B");
-        enable_source(&db, eligible, "a");
+        let (no_subscriptions, _) = seed_client(&db, "cli_b", "B");
+        enable_subscription(&db, eligible, "a");
         let app = crate::api::router(state);
 
         let (status, body, _) = call(
@@ -1952,7 +1971,7 @@ mod tests {
             BATCHES,
             Some(json!({
                 "label": " incident ",
-                "client_ids": [eligible, no_sources],
+                "client_ids": [eligible, no_subscriptions],
             })),
         )
         .await;
@@ -1964,8 +1983,8 @@ mod tests {
         assert_eq!(body["data"]["jobs"][0]["client_id"], eligible);
         let skipped = body["data"]["skipped"].as_array().unwrap();
         assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0]["client_id"], no_sources);
-        assert_eq!(skipped[0]["reason"], "no_sources");
+        assert_eq!(skipped[0]["client_id"], no_subscriptions);
+        assert_eq!(skipped[0]["reason"], "no_subscriptions");
 
         let events = db.list_collect_events(10).unwrap();
         let created = events
@@ -1987,8 +2006,8 @@ mod tests {
         let db = state.db.clone();
         let (first, _) = seed_client(&db, "cli_a", "A");
         let (second, _) = seed_client(&db, "cli_b", "B");
-        enable_source(&db, first, "x");
-        enable_source(&db, second, "x");
+        enable_subscription(&db, first, "x");
+        enable_subscription(&db, second, "x");
         let creation = partial_batch(&db, first, second);
         assert_eq!(creation.batch.status, BatchStatus::Partial);
         let app = crate::api::router(state);
@@ -2029,8 +2048,8 @@ mod tests {
         let db = state.db.clone();
         let (first, _) = seed_client(&db, "cli_a", "A");
         let (second, _) = seed_client(&db, "cli_b", "B");
-        enable_source(&db, first, "x");
-        enable_source(&db, second, "x");
+        enable_subscription(&db, first, "x");
+        enable_subscription(&db, second, "x");
         let creation = partial_batch(&db, first, second);
         let app = crate::api::router(state);
 
@@ -2066,11 +2085,11 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let app = crate::api::router(state);
 
         for (field, value) in [
-            ("source_timeout_ms", json!(0)),
+            ("subscription_timeout_ms", json!(0)),
             ("budget_ms", json!(999)),
             ("job_deadline_secs", json!(59)),
         ] {
@@ -2088,11 +2107,11 @@ mod tests {
         let db = state.db.clone();
         let (first, _) = seed_client(&db, "cli_a", "A");
         let (second, _) = seed_client(&db, "cli_b", "B");
-        enable_source(&db, first, "x");
-        enable_source(&db, second, "x");
+        enable_subscription(&db, first, "x");
+        enable_subscription(&db, second, "x");
         let mut input = manual_batch(vec![first, second]);
         input.overrides = BatchOverrides {
-            source_timeout_ms: Some(7_000),
+            subscription_timeout_ms: Some(7_000),
             budget_ms: Some(50_000),
             job_deadline_secs: Some(300),
         };
@@ -2114,7 +2133,7 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK, "{body}");
         let child = &body["data"]["batch"];
-        assert_eq!(child["source_timeout_ms"], 7_000);
+        assert_eq!(child["subscription_timeout_ms"], 7_000);
         assert_eq!(child["budget_ms"], 50_000);
         assert_eq!(child["job_deadline_secs"], 300);
         let jobs = body["data"]["jobs"].as_array().unwrap();
@@ -2126,7 +2145,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let app = crate::api::router(state);
 
         let (status, body, _) = call(
@@ -2136,8 +2155,8 @@ mod tests {
             Some(json!({
                 "label": "每 30 分钟",
                 "client_ids": [client_id],
-                "source_keys": ["x"],
-                "source_timeout_ms": 7000,
+                "subscription_keys": ["x"],
+                "subscription_timeout_ms": 7000,
                 "budget_ms": 50000,
                 "job_deadline_secs": 300,
                 "expression": "0 */30 * * * *",
@@ -2160,8 +2179,8 @@ mod tests {
             Some(json!({
                 "label": "每 10 分钟",
                 "client_ids": [client_id],
-                "source_keys": ["x"],
-                "source_timeout_ms": 7000,
+                "subscription_keys": ["x"],
+                "subscription_timeout_ms": 7000,
                 "budget_ms": 50000,
                 "job_deadline_secs": 300,
                 "expression": "0 */10 * * * *",
@@ -2182,7 +2201,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["batch"]["trigger"], "schedule");
-        assert_eq!(body["data"]["batch"]["source_timeout_ms"], 7000);
+        assert_eq!(body["data"]["batch"]["subscription_timeout_ms"], 7000);
         assert_eq!(body["data"]["batch"]["budget_ms"], 50000);
         assert_eq!(body["data"]["batch"]["job_deadline_secs"], 300);
 
@@ -2206,7 +2225,7 @@ mod tests {
         let app = crate::api::router(state);
         let base = json!({
             "client_ids": [client_id],
-            "source_timeout_ms": 5000,
+            "subscription_timeout_ms": 5000,
             "budget_ms": 60000,
             "job_deadline_secs": 180,
             "expression": "not a cron",
@@ -2222,7 +2241,7 @@ mod tests {
             SCHEDULES,
             Some(json!({
                 "client_ids": [999],
-                "source_timeout_ms": 5000,
+                "subscription_timeout_ms": 5000,
                 "budget_ms": 60000,
                 "job_deadline_secs": 180,
                 "expression": "0 */30 * * * *",
@@ -2238,13 +2257,13 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let app = crate::api::router(state);
         let payload = json!({
             "label": "每 30 分钟",
             "client_ids": [client_id],
-            "source_keys": ["x"],
-            "source_timeout_ms": 7000,
+            "subscription_keys": ["x"],
+            "subscription_timeout_ms": 7000,
             "budget_ms": 50000,
             "job_deadline_secs": 300,
             "expression": "0 */30 * * * *",
@@ -2261,8 +2280,8 @@ mod tests {
             Some(json!({
                 "label": "每 30 分钟",
                 "client_ids": [client_id],
-                "source_keys": ["x"],
-                "source_timeout_ms": 7000,
+                "subscription_keys": ["x"],
+                "subscription_timeout_ms": 7000,
                 "budget_ms": 50000,
                 "job_deadline_secs": 300,
                 "expression": "0 */30 * * * *",
@@ -2278,11 +2297,11 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let app = crate::api::router(state);
         let payload = json!({
             "client_ids": [client_id],
-            "source_timeout_ms": 5000,
+            "subscription_timeout_ms": 5000,
             "budget_ms": 60000,
             "job_deadline_secs": 180,
             "expression": "0 */30 * * * *",
@@ -2315,11 +2334,11 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let app = crate::api::router(state);
         let payload = json!({
             "client_ids": [client_id],
-            "source_timeout_ms": 5000,
+            "subscription_timeout_ms": 5000,
             "budget_ms": 60000,
             "job_deadline_secs": 180,
             "expression": "0 */30 * * * *",
@@ -2345,7 +2364,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client_id]),
@@ -2379,7 +2398,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let app = crate::api::router(state);
         let body = json!({"client_ids": [client_id]});
 
@@ -2428,7 +2447,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client_id]),
@@ -2437,8 +2456,8 @@ mod tests {
         )
         .unwrap();
         let job = &creation.jobs[0];
-        let source: RequestedSource = job.requested_sources[0].clone();
-        db.ingest_collect_item(job.id, "x", &source, "sk-secret-key", &[], 9_000)
+        let subscription: RequestedSubscription = job.requested_subscriptions[0].clone();
+        db.ingest_collect_item(job.id, "x", &subscription, "sk-secret-key", &[], 9_000)
             .unwrap();
         let app = crate::api::router(state);
 
@@ -2455,7 +2474,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         let items = jobs[0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["source_key"], "x");
+        assert_eq!(items[0]["subscription_key"], "x");
         assert!(items[0]["key_fingerprint"].is_string());
         assert!(
             !raw.contains("sk-secret-key"),
@@ -2468,7 +2487,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client_id]),
@@ -2495,7 +2514,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client_id]),
@@ -2523,7 +2542,7 @@ mod tests {
         configure_newapi(&state);
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client_id]),
@@ -2565,7 +2584,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "x");
+        enable_subscription(&db, client_id, "x");
         let creation = create_batch(
             &db,
             &manual_batch(vec![client_id]),
@@ -2630,7 +2649,7 @@ mod tests {
         let state = test_state_collect();
         let db = state.db.clone();
         let (client_id, token) = seed_client(&db, "cli_a", "A");
-        enable_source(&db, client_id, "a");
+        enable_subscription(&db, client_id, "a");
         let app = crate::api::router(state.clone());
 
         let poll_app = app.clone();

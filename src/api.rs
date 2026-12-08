@@ -324,7 +324,7 @@ async fn not_found() -> ApiError {
 struct IngestRequest {
     #[serde(alias = "api_key")]
     key: String,
-    source: String,
+    subscription: String,
     #[serde(default)]
     model: Option<ModelInput>,
 }
@@ -339,11 +339,11 @@ async fn ingest_key(
 
 fn ingest_impl(db: &Db, request: IngestRequest) -> Result<IngestOutcome, ApiError> {
     let models = request.model.map(ModelInput::into_vec).unwrap_or_default();
-    let input = validate_ingest(&request.key, &request.source, models)
+    let input = validate_ingest(&request.key, &request.subscription, models)
         .map_err(|error| ApiError::bad_request(error.message.clone()).with_field(error.field))?;
     let outcome = db.ingest_key(input, crate::now_ms()).map_err(store_error)?;
     tracing::info!(
-        source = %outcome.record.source,
+        subscription = %outcome.record.subscription,
         models = ?outcome.record.models,
         refreshed = outcome.refreshed,
         replaced = outcome.replaced.is_some(),
@@ -800,7 +800,7 @@ async fn rotate_ingest_token(State(state): State<AppState>) -> ApiResult<serde_j
 
 #[derive(Debug, Deserialize)]
 struct RuleRequest {
-    source: String,
+    subscription: String,
     model: String,
     channel_id: i64,
     #[serde(default = "default_true")]
@@ -818,7 +818,7 @@ async fn create_rule(
 ) -> ApiResult<crate::model::ChannelRule> {
     let request = json_body(body)?;
     let input = validate_rule(
-        &request.source,
+        &request.subscription,
         &request.model,
         request.channel_id,
         request.enabled,
@@ -834,7 +834,7 @@ async fn create_rule(
 
 #[derive(Debug, Deserialize)]
 struct RuleBatchRequest {
-    source: String,
+    subscription: String,
     models: Vec<String>,
     channel_id: i64,
     #[serde(default = "default_true")]
@@ -848,7 +848,7 @@ async fn create_rules(
 ) -> ApiResult<serde_json::Value> {
     let request = json_body(body)?;
     let input = validate_rule_batch(
-        &request.source,
+        &request.subscription,
         request.models,
         request.channel_id,
         request.enabled,
@@ -874,7 +874,7 @@ async fn update_rules(
 ) -> ApiResult<serde_json::Value> {
     let request = json_body(body)?;
     let input = validate_rule_batch(
-        &request.source,
+        &request.subscription,
         request.models,
         request.channel_id,
         request.enabled,
@@ -891,7 +891,9 @@ async fn update_rules(
     if let Some(model) = outcome.conflict_model {
         return Err(ApiError::conflict(
             "duplicate_record",
-            format!("A rule with model \"{model}\" already exists for this source and channel."),
+            format!(
+                "A rule with model \"{model}\" already exists for this subscription and channel."
+            ),
         )
         .with_field("models"));
     }
@@ -914,7 +916,7 @@ async fn update_rule(
 ) -> ApiResult<crate::model::ChannelRule> {
     let request = json_body(body)?;
     let input = validate_rule(
-        &request.source,
+        &request.subscription,
         &request.model,
         request.channel_id,
         request.enabled,
@@ -1272,9 +1274,9 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
         .db
         .count_invalidated_keys()
         .map_err(ApiError::internal)?;
-    let sources = state
+    let subscriptions = state
         .db
-        .count_active_sources()
+        .count_active_subscriptions()
         .map_err(ApiError::internal)?;
     let rules_total = state.db.count_rules().map_err(ApiError::internal)?;
     let rules_enabled = state.db.count_enabled_rules().map_err(ApiError::internal)?;
@@ -1300,7 +1302,7 @@ async fn stats(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
     Ok(ok(json!({
         "active_keys": active_keys,
         "invalidated_keys": invalidated_keys,
-        "sources": sources,
+        "subscriptions": subscriptions,
         "rules_total": rules_total,
         "rules_enabled": rules_enabled,
         "push_runs_total": push_runs_total,
@@ -1439,12 +1441,12 @@ mod tests {
         (status, json)
     }
 
-    fn key_body(key: &str, source: &str, model: &str) -> Value {
-        json!({"key": key, "source": source, "model": model})
+    fn key_body(key: &str, subscription: &str, model: &str) -> Value {
+        json!({"key": key, "subscription": subscription, "model": model})
     }
 
-    fn multi_model_body(key: &str, source: &str, models: Value) -> Value {
-        json!({"key": key, "source": source, "model": models})
+    fn multi_model_body(key: &str, subscription: &str, models: Value) -> Value {
+        json!({"key": key, "subscription": subscription, "model": models})
     }
 
     fn item_by_channel(body: &Value, channel_id: i64) -> &Value {
@@ -1456,11 +1458,11 @@ mod tests {
             .unwrap_or_else(|| panic!("channel #{channel_id} missing from authorizations: {body}"))
     }
 
-    fn ingest_for_authorization(db: &Db, key: &str, source: &str, model: &str) {
+    fn ingest_for_authorization(db: &Db, key: &str, subscription: &str, model: &str) {
         db.ingest_key(
             crate::validation::NormalizedIngest {
                 key: key.into(),
-                source: source.into(),
+                subscription: subscription.into(),
                 models: vec![model.into()],
             },
             1_000,
@@ -1470,7 +1472,7 @@ mod tests {
 
     fn create_rule_for_authorization(
         db: &Db,
-        source: &str,
+        subscription: &str,
         model: &str,
         channel_id: i64,
         enabled: bool,
@@ -1478,7 +1480,7 @@ mod tests {
     ) -> crate::model::ChannelRule {
         db.create_rule(
             crate::validation::RuleInput {
-                source: source.into(),
+                subscription: subscription.into(),
                 model: model.into(),
                 channel_id,
                 enabled,
@@ -1533,7 +1535,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], true);
-        assert_eq!(body["data"]["record"]["source"], "src");
+        assert_eq!(body["data"]["record"]["subscription"], "src");
         let text = body.to_string();
         assert!(
             !text.contains("sk-a"),
@@ -1626,7 +1628,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["id"], id);
         assert_eq!(body["data"]["key"], "sk-new");
-        assert_eq!(body["data"]["source"], "src");
+        assert_eq!(body["data"]["subscription"], "src");
         assert_eq!(body["data"]["model"], "m1");
         assert_eq!(body["data"]["models"][0], "m1");
         assert_eq!(body["data"]["status"], "active");
@@ -1639,14 +1641,14 @@ mod tests {
             Some(ADMIN),
             Some(json!({
                 "key": "sk-new",
-                "source": "ignored",
+                "subscription": "ignored",
                 "status": "invalidated"
             })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["key"], "sk-new");
-        assert_eq!(body["data"]["source"], "src");
+        assert_eq!(body["data"]["subscription"], "src");
         assert_eq!(body["data"]["status"], "active");
     }
 
@@ -1743,7 +1745,7 @@ mod tests {
     async fn rules_crud_and_duplicate_conflict() {
         let mock = MockNewApi::start().await;
         let app = router(test_state(&mock));
-        let rule = json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"});
+        let rule = json!({"subscription": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"});
         let (status, body) = call(
             &app,
             Method::POST,
@@ -1779,7 +1781,7 @@ mod tests {
         let mock = MockNewApi::start().await;
         let app = router(test_state(&mock));
         let request = json!({
-            "source": "n101",
+            "subscription": "n101",
             "models": ["plus", "pro", "plus"],
             "channel_id": 1,
             "enabled": true,
@@ -1838,7 +1840,7 @@ mod tests {
             "/api/admin/rules/batch",
             Some(ADMIN),
             Some(json!({
-                "source": "n101",
+                "subscription": "n101",
                 "models": [],
                 "channel_id": 1,
                 "enabled": true,
@@ -1860,7 +1862,7 @@ mod tests {
             "/api/admin/rules/batch",
             Some(ADMIN),
             Some(json!({
-                "source": "n101",
+                "subscription": "n101",
                 "models": ["plus"],
                 "channel_id": 1,
                 "enabled": true,
@@ -1876,7 +1878,7 @@ mod tests {
             &format!("/api/admin/rules/{id}/batch"),
             Some(ADMIN),
             Some(json!({
-                "source": "n101",
+                "subscription": "n101",
                 "models": ["pro", "plus"],
                 "channel_id": 1,
                 "enabled": true,
@@ -1895,7 +1897,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let items = body["data"]["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| item["source"] == "n101"));
+        assert!(items.iter().all(|item| item["subscription"] == "n101"));
     }
 
     #[tokio::test]
@@ -1903,7 +1905,7 @@ mod tests {
         let mock = MockNewApi::start().await;
         let app = router(test_state(&mock));
         let request = json!({
-            "source": "n101",
+            "subscription": "n101",
             "models": ["plus", "pro"],
             "channel_id": 1,
             "enabled": true,
@@ -1926,7 +1928,7 @@ mod tests {
             &format!("/api/admin/rules/{pro_id}/batch"),
             Some(ADMIN),
             Some(json!({
-                "source": "n101",
+                "subscription": "n101",
                 "models": ["plus", "base"],
                 "channel_id": 1,
                 "enabled": true,
@@ -2006,7 +2008,7 @@ mod tests {
             "/api/admin/rules",
             Some(ADMIN),
             Some(
-                json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"}),
+                json!({"subscription": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"}),
             ),
         )
         .await;
@@ -2119,7 +2121,7 @@ mod tests {
             "/api/admin/rules",
             Some(ADMIN),
             Some(
-                json!({"source": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"}),
+                json!({"subscription": "*", "model": "*", "channel_id": 2, "enabled": true, "key_mode": "replace"}),
             ),
         )
         .await;
@@ -2266,7 +2268,7 @@ mod tests {
         let rules = ready["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 1);
         assert!(rules[0]["id"].is_number());
-        assert_eq!(rules[0]["source"], "src-a");
+        assert_eq!(rules[0]["subscription"], "src-a");
         assert_eq!(rules[0]["model"], "m1");
         assert_eq!(rules[0]["enabled"], true);
         assert_eq!(rules[0]["key_mode"], "replace");
@@ -2475,7 +2477,7 @@ mod tests {
             &format!("/api/admin/rules/{}", replace_rule.id),
             Some(ADMIN),
             Some(json!({
-                "source": "src",
+                "subscription": "src",
                 "model": "m1",
                 "channel_id": 2,
                 "enabled": true,
@@ -2533,7 +2535,7 @@ mod tests {
             &format!("/api/admin/rules/{}", append_rule.id),
             Some(ADMIN),
             Some(json!({
-                "source": "src",
+                "subscription": "src",
                 "model": "m1",
                 "channel_id": 3,
                 "enabled": true,
@@ -2583,7 +2585,7 @@ mod tests {
             Method::POST,
             "/api/admin/rules",
             Some(ADMIN),
-            Some(json!({"source": "src", "model": "*", "channel_id": 3})),
+            Some(json!({"subscription": "src", "model": "*", "channel_id": 3})),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2600,7 +2602,7 @@ mod tests {
             &format!("/api/admin/rules/{}", existing.id),
             Some(ADMIN),
             Some(json!({
-                "source": "src",
+                "subscription": "src",
                 "model": "m1",
                 "channel_id": 2,
                 "enabled": true,
@@ -2615,7 +2617,7 @@ mod tests {
             "/api/admin/rules",
             Some(ADMIN),
             Some(json!({
-                "source": "src",
+                "subscription": "src",
                 "model": "m3",
                 "channel_id": 4,
                 "enabled": true,
@@ -2631,7 +2633,7 @@ mod tests {
             "/api/admin/rules",
             Some(ADMIN),
             Some(json!({
-                "source": "src",
+                "subscription": "src",
                 "model": "m2",
                 "channel_id": 3,
                 "enabled": true,
@@ -2657,7 +2659,7 @@ mod tests {
             &format!("/api/admin/rules/{}", existing.id),
             Some(ADMIN),
             Some(json!({
-                "source": "src",
+                "subscription": "src",
                 "model": "m1",
                 "channel_id": 2,
                 "enabled": true,
@@ -2701,7 +2703,7 @@ mod tests {
             .db
             .create_rule(
                 crate::validation::RuleInput {
-                    source: "*".into(),
+                    subscription: "*".into(),
                     model: "*".into(),
                     channel_id: 2,
                     enabled: true,

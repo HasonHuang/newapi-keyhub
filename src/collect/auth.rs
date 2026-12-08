@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 
 use crate::collect::model::{ClientStatus, CollectClient};
-use crate::collect::source::validate_client_slug;
+use crate::collect::subscription::validate_client_slug;
 use crate::credentials::{generate_token, hash_token, verify_token};
 use crate::store::Db;
 
@@ -18,27 +18,27 @@ pub fn create_client(
     input: &NewCollectClient,
     now_ms: i64,
 ) -> Result<(CollectClient, String)> {
-    create_client_with_sources(db, input, &[], now_ms)
+    create_client_with_subscriptions(db, input, &[], now_ms)
 }
 
-/// Create one client with optional pre-declared sources.
+/// Create one client with optional pre-declared subscriptions.
 ///
-/// Pre-declared sources are disabled and unavailable until the client reports
+/// Pre-declared subscriptions are disabled and unavailable until the client reports
 /// them for the first time.
-pub fn create_client_with_sources(
+pub fn create_client_with_subscriptions(
     db: &Db,
     input: &NewCollectClient,
-    source_keys: &[String],
+    subscription_keys: &[String],
     now_ms: i64,
 ) -> Result<(CollectClient, String)> {
     validate_client_slug(&input.slug)?;
     let token = generate_token();
     let token_hash = hash_token(&token);
-    let client = db.create_collect_client_with_sources(
+    let client = db.create_collect_client_with_subscriptions(
         &input.slug,
         &input.name,
         &token_hash,
-        source_keys,
+        subscription_keys,
         now_ms,
     )?;
     Ok((client, token))
@@ -190,16 +190,16 @@ mod tests {
     }
 
     #[test]
-    fn invalid_predeclared_source_rolls_back_client() {
+    fn invalid_predeclared_subscription_rolls_back_client() {
         let db = Db::in_memory().unwrap();
-        let error = create_client_with_sources(
+        let error = create_client_with_subscriptions(
             &db,
             &new_client("cli_bad", "Bad"),
             &["bad/key".into()],
             100,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("来源 key"));
+        assert!(error.to_string().contains("订阅标识"));
         assert!(db.collect_client_by_slug("cli_bad").unwrap().is_none());
     }
 

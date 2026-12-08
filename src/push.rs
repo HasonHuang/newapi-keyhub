@@ -150,7 +150,7 @@ pub enum AuthorizationState {
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthorizationRuleView {
     pub id: i64,
-    pub source: String,
+    pub subscription: String,
     pub model: String,
     pub enabled: bool,
     pub key_mode: KeyMode,
@@ -317,7 +317,7 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
                 .iter()
                 .map(|rule| AuthorizationRuleView {
                     id: rule.id,
-                    source: rule.source.clone(),
+                    subscription: rule.subscription.clone(),
                     model: rule.model.clone(),
                     enabled: rule.enabled,
                     key_mode: rule.key_mode,
@@ -770,11 +770,11 @@ mod tests {
         Db::in_memory().unwrap()
     }
 
-    fn ingest(db: &Db, key: &str, source: &str, model: &str, at: i64) {
+    fn ingest(db: &Db, key: &str, subscription: &str, model: &str, at: i64) {
         db.ingest_key(
             NormalizedIngest {
                 key: key.into(),
-                source: source.into(),
+                subscription: subscription.into(),
                 models: vec![model.into()],
             },
             at,
@@ -782,14 +782,20 @@ mod tests {
         .unwrap();
     }
 
-    fn rule(db: &Db, source: &str, model: &str, channel_id: i64) {
-        rule_with_mode(db, source, model, channel_id, KeyMode::Replace);
+    fn rule(db: &Db, subscription: &str, model: &str, channel_id: i64) {
+        rule_with_mode(db, subscription, model, channel_id, KeyMode::Replace);
     }
 
-    fn rule_with_mode(db: &Db, source: &str, model: &str, channel_id: i64, key_mode: KeyMode) {
+    fn rule_with_mode(
+        db: &Db,
+        subscription: &str,
+        model: &str,
+        channel_id: i64,
+        key_mode: KeyMode,
+    ) {
         db.create_rule(
             RuleInput {
-                source: source.into(),
+                subscription: subscription.into(),
                 model: model.into(),
                 channel_id,
                 enabled: true,

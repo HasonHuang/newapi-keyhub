@@ -126,7 +126,7 @@ impl std::fmt::Display for JobStatus {
     }
 }
 
-/// Result state of one source inside a collect job.
+/// Result state of one subscription inside a collect job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ItemStatus {
@@ -194,11 +194,13 @@ impl std::fmt::Display for CollectTrigger {
     }
 }
 
-/// One source snapshot that a job asks the client to collect.
+/// One subscription snapshot that a job asks the client to collect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RequestedSource {
-    pub source_key: String,
-    pub ingest_source: String,
+pub struct RequestedSubscription {
+    #[serde(alias = "source_key")]
+    pub subscription_key: String,
+    #[serde(alias = "ingest_source")]
+    pub ingest_subscription: String,
     #[serde(default)]
     pub models: Vec<String>,
     pub timeout_ms: u64,
@@ -230,14 +232,14 @@ pub struct CollectClientAuth {
     pub token_hash: String,
 }
 
-/// One source mirror row for a collect client.
+/// One subscription mirror row for a collect client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CollectSource {
+pub struct CollectSubscription {
     pub id: i64,
     pub client_id: i64,
-    pub source_key: String,
+    pub subscription_key: String,
     pub kind: String,
-    pub ingest_source: String,
+    pub ingest_subscription: String,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
@@ -263,7 +265,7 @@ pub struct CollectBatch {
     pub clients_ok: i64,
     pub clients_failed: i64,
     pub clients_skipped: i64,
-    pub source_timeout_ms: u64,
+    pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
     pub job_deadline_secs: u64,
     pub created_at_ms: i64,
@@ -279,8 +281,8 @@ pub struct CollectBatchSchedule {
     pub id: i64,
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub source_keys: Option<Vec<String>>,
-    pub source_timeout_ms: u64,
+    pub subscription_keys: Option<Vec<String>>,
+    pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
     pub job_deadline_secs: u64,
     pub expression: String,
@@ -293,7 +295,7 @@ pub struct CollectBatchSchedule {
     pub updated_at_ms: i64,
 }
 
-/// One job that asks one client to collect sources.
+/// One job that asks one client to collect subscriptions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectJob {
     pub id: i64,
@@ -303,7 +305,7 @@ pub struct CollectJob {
     pub trigger: CollectTrigger,
     pub status: JobStatus,
     #[serde(default)]
-    pub requested_sources: Vec<RequestedSource>,
+    pub requested_subscriptions: Vec<RequestedSubscription>,
     pub attempt: i64,
     pub budget_ms: u64,
     pub created_at_ms: i64,
@@ -314,13 +316,13 @@ pub struct CollectJob {
     pub error: Option<String>,
 }
 
-/// One source result inside a collect job.
+/// One subscription result inside a collect job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectJobItem {
     pub id: i64,
     pub job_id: i64,
-    pub source_key: String,
-    pub ingest_source: Option<String>,
+    pub subscription_key: String,
+    pub ingest_subscription: Option<String>,
     pub status: ItemStatus,
     pub key_fingerprint: Option<String>,
     pub api_key_id: Option<i64>,
@@ -365,16 +367,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requested_source_roundtrips() {
-        let value = RequestedSource {
-            source_key: "claude-main".into(),
-            ingest_source: "cli_ab12/claude-main".into(),
+    fn requested_subscription_roundtrips() {
+        let value = RequestedSubscription {
+            subscription_key: "claude-main".into(),
+            ingest_subscription: "cli_ab12/claude-main".into(),
             models: vec!["claude-sonnet-4-5".into()],
             timeout_ms: 5000,
         };
         let json = serde_json::to_string(&value).unwrap();
         assert_eq!(
-            serde_json::from_str::<RequestedSource>(&json).unwrap(),
+            serde_json::from_str::<RequestedSubscription>(&json).unwrap(),
             value
         );
     }
@@ -443,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn job_serializes_requested_sources_as_array() {
+    fn job_serializes_requested_subscriptions_as_array() {
         let job = CollectJob {
             id: 1,
             job_uid: "job_1".into(),
@@ -451,9 +453,9 @@ mod tests {
             client_id: 3,
             trigger: CollectTrigger::Manual,
             status: JobStatus::Queued,
-            requested_sources: vec![RequestedSource {
-                source_key: "claude-main".into(),
-                ingest_source: "cli_a/claude-main".into(),
+            requested_subscriptions: vec![RequestedSubscription {
+                subscription_key: "claude-main".into(),
+                ingest_subscription: "cli_a/claude-main".into(),
                 models: vec!["m1".into()],
                 timeout_ms: 5000,
             }],
@@ -467,8 +469,11 @@ mod tests {
             error: None,
         };
         let json = serde_json::to_value(&job).unwrap();
-        assert!(json["requested_sources"].is_array());
-        assert_eq!(json["requested_sources"][0]["source_key"], "claude-main");
+        assert!(json["requested_subscriptions"].is_array());
+        assert_eq!(
+            json["requested_subscriptions"][0]["subscription_key"],
+            "claude-main"
+        );
         assert!(!json.to_string().contains("token_hash"));
     }
 }

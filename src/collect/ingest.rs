@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::collect::batch::recompute_batch;
 use crate::collect::model::{
     BatchStatus, CollectClient, CollectJob, CollectJobItem, ItemStatus, JobStatus, NewCollectEvent,
-    RequestedSource,
+    RequestedSubscription,
 };
 use crate::collect::protocol::{ResultItemStatus, ResultRequest};
 use crate::collect::settings::CollectSettings;
@@ -83,21 +83,21 @@ pub fn apply_result(
     }
 
     // Check the whole result before any write.
-    let snapshot: HashMap<&str, &RequestedSource> = job
-        .requested_sources
+    let snapshot: HashMap<&str, &RequestedSubscription> = job
+        .requested_subscriptions
         .iter()
-        .map(|source| (source.source_key.as_str(), source))
+        .map(|subscription| (subscription.subscription_key.as_str(), subscription))
         .collect();
     let mut seen: HashSet<&str> = HashSet::new();
     for item in &request.items {
-        if !snapshot.contains_key(item.source_key.as_str()) {
-            write_rejection(db, client, &job, now_ms, "unexpected_source")?;
+        if !snapshot.contains_key(item.subscription_key.as_str()) {
+            write_rejection(db, client, &job, now_ms, "unexpected_subscription")?;
             return Err(ApplyError {
-                code: "unexpected_source",
+                code: "unexpected_subscription",
             }
             .into());
         }
-        if !seen.insert(item.source_key.as_str()) {
+        if !seen.insert(item.subscription_key.as_str()) {
             write_rejection(db, client, &job, now_ms, "bad_request")?;
             return Err(ApplyError {
                 code: "bad_request",
@@ -106,15 +106,15 @@ pub fn apply_result(
         }
     }
 
-    // Fill the snapshot sources that the result does not hold.
-    for source in &job.requested_sources {
-        if !seen.contains(source.source_key.as_str()) {
+    // Fill the snapshot subscriptions that the result does not hold.
+    for subscription in &job.requested_subscriptions {
+        if !seen.contains(subscription.subscription_key.as_str()) {
             db.insert_collect_job_item_if_absent(
                 job.id,
-                &source.source_key,
-                Some(&source.ingest_source),
+                &subscription.subscription_key,
+                Some(&subscription.ingest_subscription),
                 ItemStatus::Skipped,
-                &source.models,
+                &subscription.models,
                 Some("missing_item"),
                 now_ms,
             )?;
@@ -123,19 +123,23 @@ pub fn apply_result(
 
     // Store the provided items in request order.
     for item in &request.items {
-        let source = snapshot[item.source_key.as_str()];
-        // A source can be unavailable at delivery and available at
+        let subscription = snapshot[item.subscription_key.as_str()];
+        // A subscription can be unavailable at delivery and available at
         // redelivery. The delivery-filter skip must not hide the later result.
-        db.remove_unavailable_collect_item(job.id, &item.source_key)?;
+        db.remove_unavailable_collect_item(job.id, &item.subscription_key)?;
         match &item.status {
             ResultItemStatus::Ok => match item.key.as_deref() {
                 Some(key) => {
-                    match validate_ingest(key, &source.ingest_source, source.models.clone()) {
+                    match validate_ingest(
+                        key,
+                        &subscription.ingest_subscription,
+                        subscription.models.clone(),
+                    ) {
                         Ok(normalized) => {
                             db.ingest_collect_item(
                                 job.id,
-                                &item.source_key,
-                                source,
+                                &item.subscription_key,
+                                subscription,
                                 &normalized.key,
                                 &item.models,
                                 now_ms,
@@ -144,8 +148,8 @@ pub fn apply_result(
                         Err(_) => {
                             db.insert_collect_job_item_if_absent(
                                 job.id,
-                                &item.source_key,
-                                Some(&source.ingest_source),
+                                &item.subscription_key,
+                                Some(&subscription.ingest_subscription),
                                 ItemStatus::Failed,
                                 &[],
                                 Some("bad_format"),
@@ -157,8 +161,8 @@ pub fn apply_result(
                 None => {
                     db.insert_collect_job_item_if_absent(
                         job.id,
-                        &item.source_key,
-                        Some(&source.ingest_source),
+                        &item.subscription_key,
+                        Some(&subscription.ingest_subscription),
                         ItemStatus::Failed,
                         &[],
                         Some("bad_format"),
@@ -169,8 +173,8 @@ pub fn apply_result(
             ResultItemStatus::Error { code } => {
                 db.insert_collect_job_item_if_absent(
                     job.id,
-                    &item.source_key,
-                    Some(&source.ingest_source),
+                    &item.subscription_key,
+                    Some(&subscription.ingest_subscription),
                     ItemStatus::Failed,
                     &[],
                     Some(code),
@@ -185,14 +189,14 @@ pub fn apply_result(
         if item.models.is_empty() {
             continue;
         }
-        db.update_collect_source_reported_models(
+        db.update_collect_subscription_reported_models(
             client.id,
-            &item.source_key,
+            &item.subscription_key,
             &item.models,
             now_ms,
         )?;
-        let source = snapshot[item.source_key.as_str()];
-        if !same_models(&item.models, &source.models) {
+        let subscription = snapshot[item.subscription_key.as_str()];
+        if !same_models(&item.models, &subscription.models) {
             db.insert_collect_event(&NewCollectEvent {
                 at_ms: now_ms,
                 actor: "agent".into(),
@@ -203,7 +207,7 @@ pub fn apply_result(
                 job_id: Some(job.id),
                 detail: format!(
                     "{}: client models differ from server models",
-                    item.source_key
+                    item.subscription_key
                 ),
             })?;
         }
@@ -315,7 +319,7 @@ mod tests {
     use crate::collect::protocol::{ResultItem, ResultItemStatus, ResultRequest};
     use crate::collect::runner::take_next_job;
     use crate::collect::settings::CollectSettings;
-    use crate::collect::source::CollectSourcePatch;
+    use crate::collect::subscription::CollectSubscriptionPatch;
     use crate::config::Config;
     use crate::model::KeyStatus;
     use crate::store::{Db, KeyFilter};
@@ -344,15 +348,15 @@ mod tests {
         (state, db, client)
     }
 
-    fn enable_source(db: &Db, client_id: i64, key: &str, models: &[&str]) {
-        db.upsert_collect_sources(client_id, &[key.into()], 2_000)
+    fn enable_subscription(db: &Db, client_id: i64, key: &str, models: &[&str]) {
+        db.upsert_collect_subscriptions(client_id, &[key.into()], 2_000)
             .unwrap();
-        db.update_collect_source(
+        db.update_collect_subscription(
             client_id,
             key,
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(models.iter().map(|model| model.to_string()).collect()),
             },
             2_000,
@@ -370,7 +374,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids,
-                source_keys: None,
+                subscription_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -390,16 +394,22 @@ mod tests {
         available: &[&str],
         now_ms: i64,
     ) -> CollectJob {
-        let sources: Vec<String> = available.iter().map(|key| key.to_string()).collect();
+        let subscriptions: Vec<String> = available.iter().map(|key| key.to_string()).collect();
         let job = db
             .collect_batch_jobs(batch_id)
             .unwrap()
             .into_iter()
             .find(|job| job.client_id == client_id)
             .unwrap();
-        take_next_job(db, client_id, &sources, &CollectSettings::default(), now_ms)
-            .unwrap()
-            .expect("the job must be deliverable");
+        take_next_job(
+            db,
+            client_id,
+            &subscriptions,
+            &CollectSettings::default(),
+            now_ms,
+        )
+        .unwrap()
+        .expect("the job must be deliverable");
         db.collect_batch_jobs(batch_id)
             .unwrap()
             .into_iter()
@@ -407,18 +417,18 @@ mod tests {
             .unwrap()
     }
 
-    fn ok_item(source_key: &str, key: &str, models: &[&str]) -> ResultItem {
+    fn ok_item(subscription_key: &str, key: &str, models: &[&str]) -> ResultItem {
         ResultItem {
-            source_key: source_key.into(),
+            subscription_key: subscription_key.into(),
             status: ResultItemStatus::Ok,
             key: Some(key.into()),
             models: models.iter().map(|model| model.to_string()).collect(),
         }
     }
 
-    fn error_item(source_key: &str, code: &str) -> ResultItem {
+    fn error_item(subscription_key: &str, code: &str) -> ResultItem {
         ResultItem {
-            source_key: source_key.into(),
+            subscription_key: subscription_key.into(),
             status: ResultItemStatus::Error { code: code.into() },
             key: None,
             models: Vec::new(),
@@ -442,11 +452,11 @@ mod tests {
         .0
     }
 
-    fn item_for<'a>(items: &'a [CollectJobItem], source_key: &str) -> &'a CollectJobItem {
+    fn item_for<'a>(items: &'a [CollectJobItem], subscription_key: &str) -> &'a CollectJobItem {
         items
             .iter()
-            .find(|item| item.source_key == source_key)
-            .unwrap_or_else(|| panic!("item {source_key} must exist"))
+            .find(|item| item.subscription_key == subscription_key)
+            .unwrap_or_else(|| panic!("item {subscription_key} must exist"))
     }
 
     fn apply_error_code(result: anyhow::Result<AppliedResult>) -> &'static str {
@@ -460,7 +470,7 @@ mod tests {
     #[test]
     fn result_ingests_key_and_finishes_job() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["server-m"]);
+        enable_subscription(&db, client.id, "a", &["server-m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
 
@@ -489,8 +499,8 @@ mod tests {
     #[test]
     fn missing_item_is_skipped_and_job_is_partial() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
-        enable_source(&db, client.id, "b", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "b", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a", "b"], 3_001);
 
@@ -508,10 +518,10 @@ mod tests {
     #[test]
     fn unavailable_item_is_not_overwritten_by_missing_item() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
-        enable_source(&db, client.id, "b", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "b", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
-        // Deliver only source a. The store marks b skipped/unavailable.
+        // Deliver only subscription a. The store marks b skipped/unavailable.
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
 
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
@@ -525,10 +535,10 @@ mod tests {
     }
 
     #[test]
-    fn redelivery_ingests_a_source_that_was_unavailable_at_first_delivery() {
+    fn redelivery_ingests_a_subscription_that_was_unavailable_at_first_delivery() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
-        enable_source(&db, client.id, "b", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "b", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         // The first delivery marks b skipped/unavailable because the client
         // did not report it. The result upload then fails.
@@ -550,9 +560,9 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_source_rejects_whole_result() {
+    fn unexpected_subscription_rejects_whole_result() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
 
@@ -563,7 +573,7 @@ mod tests {
 
         assert_eq!(
             apply_error_code(apply_result(&state, &client, &request, 4_000)),
-            "unexpected_source"
+            "unexpected_subscription"
         );
         assert!(active_keys(&db).is_empty());
         assert!(db.collect_job_items(job.id).unwrap().is_empty());
@@ -575,13 +585,13 @@ mod tests {
             .collect();
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].severity, "warning");
-        assert_eq!(rejected[0].detail, "code=unexpected_source");
+        assert_eq!(rejected[0].detail, "code=unexpected_subscription");
     }
 
     #[test]
     fn duplicate_result_does_not_ingest_twice() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
@@ -604,7 +614,7 @@ mod tests {
     #[test]
     fn server_models_win_and_reported_models_is_stored() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["server-m"]);
+        enable_subscription(&db, client.id, "a", &["server-m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &["client-m"])]);
@@ -612,20 +622,20 @@ mod tests {
         apply_result(&state, &client, &request, 4_000).unwrap();
 
         assert_eq!(active_keys(&db)[0].models, vec!["server-m"]);
-        let source = db
-            .list_collect_sources(client.id)
+        let subscription = db
+            .list_collect_subscriptions(client.id)
             .unwrap()
             .into_iter()
-            .find(|source| source.source_key == "a")
+            .find(|subscription| subscription.subscription_key == "a")
             .unwrap();
-        assert_eq!(source.reported_models, vec!["client-m"]);
-        assert_eq!(source.models, vec!["server-m"]);
+        assert_eq!(subscription.reported_models, vec!["client-m"]);
+        assert_eq!(subscription.models, vec!["server-m"]);
     }
 
     #[test]
     fn model_mismatch_writes_warning_event() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["server-m"]);
+        enable_subscription(&db, client.id, "a", &["server-m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &["client-m"])]);
@@ -648,7 +658,7 @@ mod tests {
     #[test]
     fn late_result_within_grace_is_accepted_after_deadline() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         // Deadline is 3_000 + 180_000. Grace is 60_000.
@@ -663,7 +673,7 @@ mod tests {
     #[test]
     fn job_expired_after_deadline_and_grace_writes_no_key() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
@@ -679,7 +689,7 @@ mod tests {
     #[test]
     fn audit_event_does_not_contain_key() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-secret-1", &[])]);
@@ -696,7 +706,7 @@ mod tests {
     #[test]
     fn bad_format_key_writes_a_failed_item_and_no_key() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk\u{1}bad", &[])]);
@@ -722,9 +732,9 @@ mod tests {
             1_000,
         )
         .unwrap();
-        enable_source(&db, client.id, "x", &["m"]);
-        enable_source(&db, client.id, "y", &["m"]);
-        enable_source(&db, other.id, "x", &["m"]);
+        enable_subscription(&db, client.id, "x", &["m"]);
+        enable_subscription(&db, client.id, "y", &["m"]);
+        enable_subscription(&db, other.id, "x", &["m"]);
         let batch = new_batch(&db, vec![client.id, other.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["x", "y"], 3_001);
         let other_job = deliver_job(&db, batch.batch.id, other.id, &["x"], 3_001);
@@ -747,7 +757,7 @@ mod tests {
     #[test]
     fn canceled_batch_does_not_change_status_after_a_late_result() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         db.with_conn(|conn| {
@@ -770,7 +780,7 @@ mod tests {
     #[test]
     fn client_result_is_recorded_on_success_and_failure() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![error_item("a", "timeout")]);
@@ -796,7 +806,7 @@ mod tests {
     #[test]
     fn queued_job_result_is_rejected() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = batch.jobs[0].clone();
         assert_eq!(job.status, JobStatus::Queued);
@@ -822,7 +832,7 @@ mod tests {
     #[test]
     fn padded_key_is_trimmed_before_ingest() {
         let (state, db, client) = new_state();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "  sk-1  ", &[])]);
@@ -852,7 +862,7 @@ mod tests {
             1_000,
         )
         .unwrap();
-        enable_source(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);

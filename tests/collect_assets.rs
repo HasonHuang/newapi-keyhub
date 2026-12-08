@@ -146,9 +146,8 @@ fn collect_js_uses_chinese_labels() {
     for label in [
         "客户端标识",
         "客户端版本",
-        "来源标识",
-        "类型",
-        "入库来源",
+        "订阅标识",
+        "完整订阅名",
         "上报模型",
         "任务编号",
         "部分完成",
@@ -170,7 +169,7 @@ fn collect_css_fixes_spacing_and_checkboxes() {
 
 #[test]
 fn collect_js_has_batch_parameter_fields() {
-    for label in ["单来源超时（秒）", "任务总预算（秒）", "任务截止（秒）"] {
+    for label in ["单订阅超时（秒）", "任务总预算（秒）", "任务截止（秒）"] {
         assert!(assets::COLLECT_JS.contains(label), "missing {label}");
     }
     assert!(assets::COLLECT_JS.contains("collectBatchParamFields"));
@@ -195,10 +194,20 @@ fn settings_page_has_collect_panel() {
 }
 
 #[test]
-fn collect_js_has_predeclared_sources_and_fingerprint() {
-    assert!(assets::COLLECT_JS.contains("预置来源"));
+fn collect_js_renders_subscription_cards() {
+    assert!(assets::COLLECT_JS.contains("subscription-card"));
+    assert!(assets::COLLECT_JS.contains("一个订阅对应一个 Key"));
+    assert!(assets::COLLECT_JS.contains("完整订阅名"));
+    assert!(assets::COLLECT_JS.contains("客户端上报模型："));
+    assert!(assets::STYLE_CSS.contains(".subscription-card"));
+    assert!(assets::STYLE_CSS.contains(".subscription-toggle"));
+}
+
+#[test]
+fn collect_js_has_predeclared_subscriptions_and_fingerprint() {
+    assert!(assets::COLLECT_JS.contains("预置订阅"));
     assert!(assets::COLLECT_JS.contains("令牌指纹"));
-    assert!(assets::COLLECT_JS.contains("source_keys"));
+    assert!(assets::COLLECT_JS.contains("subscription_keys"));
 }
 
 #[test]

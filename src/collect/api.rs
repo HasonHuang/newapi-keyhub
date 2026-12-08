@@ -15,7 +15,7 @@ use crate::collect::hub::{CollectHub, WaitError};
 use crate::collect::ingest::{ApplyError, apply_result};
 use crate::collect::model::{ClientStatus, CollectClient};
 use crate::collect::protocol::{
-    CheckSource, JobSource, PollMode, PollResponse, ResultResponse, parse_poll_request,
+    CheckSubscription, JobSubscription, PollMode, PollResponse, ResultResponse, parse_poll_request,
     parse_result_request, render_poll_response, render_result_response,
 };
 use crate::collect::runner::{DeliverableJob, take_next_job};
@@ -118,36 +118,38 @@ async fn handle_events(
             .set_collect_client_agent_version(client.id, version, now)?;
     }
 
-    let reported = request.sources.clone();
-    if let Some(sources) = &reported {
-        if sources.is_empty() {
+    let reported = request.subscriptions.clone();
+    if let Some(subscriptions) = &reported {
+        if subscriptions.is_empty() {
             state
                 .db
-                .mark_all_collect_sources_unavailable(client.id, now)?;
+                .mark_all_collect_subscriptions_unavailable(client.id, now)?;
         } else {
-            state.db.upsert_collect_sources(client.id, sources, now)?;
             state
                 .db
-                .mark_collect_sources_missing(client.id, sources, now)?;
+                .upsert_collect_subscriptions(client.id, subscriptions, now)?;
+            state
+                .db
+                .mark_collect_subscriptions_missing(client.id, subscriptions, now)?;
         }
     }
 
     state.db.touch_collect_client_seen(client.id, now)?;
     match request.mode {
         PollMode::Check => {
-            let sources = state
+            let subscriptions = state
                 .db
-                .list_collect_sources(client.id)?
+                .list_collect_subscriptions(client.id)?
                 .into_iter()
-                .map(|source| CheckSource {
-                    source_key: source.source_key,
-                    available: source.available,
+                .map(|subscription| CheckSubscription {
+                    subscription_key: subscription.subscription_key,
+                    available: subscription.available,
                 })
                 .collect();
             let response = PollResponse::Check {
                 client_slug: client.slug.clone(),
                 status: client.status.to_string(),
-                sources,
+                subscriptions,
             };
             Ok(protocol_response(
                 StatusCode::OK,
@@ -155,14 +157,14 @@ async fn handle_events(
             ))
         }
         PollMode::Poll => {
-            let current_sources: Vec<String> = match &reported {
-                Some(sources) => sources.clone(),
+            let current_subscriptions: Vec<String> = match &reported {
+                Some(subscriptions) => subscriptions.clone(),
                 None => state
                     .db
-                    .list_collect_sources(client.id)?
+                    .list_collect_subscriptions(client.id)?
                     .into_iter()
-                    .filter(|source| source.available)
-                    .map(|source| source.source_key)
+                    .filter(|subscription| subscription.available)
+                    .map(|subscription| subscription.subscription_key)
                     .collect(),
             };
             let guard = match state.collect_hub.begin_wait(client.id) {
@@ -172,7 +174,8 @@ async fn handle_events(
                 }
             };
 
-            let first = take_next_job(&state.db, client.id, &current_sources, &settings, now)?;
+            let first =
+                take_next_job(&state.db, client.id, &current_subscriptions, &settings, now)?;
             if let Some(deliverable) = first {
                 let response = collect_response(&deliverable);
                 drop(guard);
@@ -191,7 +194,7 @@ async fn handle_events(
                 take_next_job(
                     &state.db,
                     client.id,
-                    &current_sources,
+                    &current_subscriptions,
                     &settings,
                     crate::now_ms(),
                 )
@@ -289,7 +292,9 @@ async fn send(
                 );
             };
             let status = match apply_error.code {
-                "bad_request" | "unexpected_source" | "job_expired" => StatusCode::BAD_REQUEST,
+                "bad_request" | "unexpected_subscription" | "job_expired" => {
+                    StatusCode::BAD_REQUEST
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             result_response(
@@ -311,12 +316,12 @@ fn idle_response() -> Response {
 }
 
 fn collect_response(deliverable: &DeliverableJob) -> Response {
-    let sources = deliverable
-        .sources
+    let subscriptions = deliverable
+        .subscriptions
         .iter()
-        .map(|source| JobSource {
-            source_key: source.source_key.clone(),
-            timeout_ms: source.timeout_ms,
+        .map(|subscription| JobSubscription {
+            subscription_key: subscription.subscription_key.clone(),
+            timeout_ms: subscription.timeout_ms,
         })
         .collect();
     let response = PollResponse::Collect {
@@ -324,7 +329,7 @@ fn collect_response(deliverable: &DeliverableJob) -> Response {
         job_uid: deliverable.job.job_uid.clone(),
         budget_ms: deliverable.budget_ms,
         deadline_ms: deliverable.job.deadline_at_ms,
-        sources,
+        subscriptions,
     };
     protocol_response(StatusCode::OK, render_poll_response(&response))
 }
@@ -370,7 +375,7 @@ mod tests {
     use crate::collect::auth::{NewCollectClient, create_client};
     use crate::collect::batch::{BatchOverrides, NewBatch, create_batch};
     use crate::collect::model::{ClientStatus, CollectTrigger, JobStatus};
-    use crate::collect::source::CollectSourcePatch;
+    use crate::collect::subscription::CollectSubscriptionPatch;
     use crate::config::Config;
     use crate::store::{Db, KeyFilter};
 
@@ -402,15 +407,15 @@ mod tests {
         (state, token, client.id)
     }
 
-    fn enable_source(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_sources(client_id, &[key.into()], 2_000)
+    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
+        db.upsert_collect_subscriptions(client_id, &[key.into()], 2_000)
             .unwrap();
-        db.update_collect_source(
+        db.update_collect_subscription(
             client_id,
             key,
-            &CollectSourcePatch {
+            &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_source: None,
+                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             2_000,
@@ -424,7 +429,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids: vec![client_id],
-                source_keys: None,
+                subscription_keys: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -448,11 +453,11 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        let sources: Vec<String> = available.iter().map(|key| key.to_string()).collect();
+        let subscriptions: Vec<String> = available.iter().map(|key| key.to_string()).collect();
         crate::collect::runner::take_next_job(
             db,
             client_id,
-            &sources,
+            &subscriptions,
             &CollectSettings::default(),
             crate::now_ms(),
         )
@@ -498,10 +503,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_returns_sources_without_claiming_job() {
+    async fn check_returns_subscriptions_without_claiming_job() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
-        enable_source(&db, client_id, "a");
+        enable_subscription(&db, client_id, "a");
         let batch_id = queue_job(&db, client_id);
         let app = crate::api::router(state);
 
@@ -509,7 +514,7 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nCHECK\nSOURCES a b\nEND\n",
+            "PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a b\nEND\n",
         )
         .await;
 
@@ -517,11 +522,19 @@ mod tests {
         assert_text_no_store(&headers);
         assert_eq!(
             body,
-            "PROTOCOL 1\nOK cli_a active\nSOURCE a available\nSOURCE b available\nEND\n"
+            "PROTOCOL 1\nOK cli_a active\nSUBSCRIPTION a available\nSUBSCRIPTION b available\nEND\n"
         );
-        let sources = db.list_collect_sources(client_id).unwrap();
-        assert!(sources.iter().any(|source| source.source_key == "a"));
-        assert!(sources.iter().any(|source| source.source_key == "b"));
+        let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
+        assert!(
+            subscriptions
+                .iter()
+                .any(|subscription| subscription.subscription_key == "a")
+        );
+        assert!(
+            subscriptions
+                .iter()
+                .any(|subscription| subscription.subscription_key == "b")
+        );
         let jobs = db.collect_batch_jobs(batch_id).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Queued);
     }
@@ -554,11 +567,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poll_filters_sources_from_the_job() {
+    async fn poll_filters_subscriptions_from_the_job() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
-        enable_source(&db, client_id, "a");
-        enable_source(&db, client_id, "b");
+        enable_subscription(&db, client_id, "a");
+        enable_subscription(&db, client_id, "b");
         let batch_id = queue_job(&db, client_id);
         let job_id = db.collect_batch_jobs(batch_id).unwrap()[0].id;
         let app = crate::api::router(state);
@@ -567,23 +580,23 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nPOLL 0\nSOURCES a\nEND\n",
+            "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS a\nEND\n",
         )
         .await;
 
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains("\nSOURCE a 5000\n"),
+            body.contains("\nSUBSCRIPTION a 5000\n"),
             "unexpected body: {body}"
         );
         assert!(
-            !body.contains("\nSOURCE b "),
+            !body.contains("\nSUBSCRIPTION b "),
             "b must not be delivered: {body}"
         );
         let items = db.collect_job_items(job_id).unwrap();
         let b = items
             .iter()
-            .find(|item| item.source_key == "b")
+            .find(|item| item.subscription_key == "b")
             .expect("b item must exist");
         assert_eq!(b.status, crate::collect::model::ItemStatus::Skipped);
         assert_eq!(b.error_code.as_deref(), Some("unavailable"));
@@ -645,7 +658,7 @@ mod tests {
     async fn poll_wakes_immediately_when_job_is_created() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
-        enable_source(&db, client_id, "a");
+        enable_subscription(&db, client_id, "a");
         let app = crate::api::router(state.clone());
 
         let poll_app = app.clone();
@@ -847,13 +860,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poll_without_sources_keeps_availability() {
+    async fn poll_without_subscriptions_keeps_availability() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
-        enable_source(&db, client_id, "a");
-        db.upsert_collect_sources(client_id, &["b".into()], 2_000)
+        enable_subscription(&db, client_id, "a");
+        db.upsert_collect_subscriptions(client_id, &["b".into()], 2_000)
             .unwrap();
-        db.mark_collect_sources_missing(client_id, &["a".into()], 3_000)
+        db.mark_collect_subscriptions_missing(client_id, &["a".into()], 3_000)
             .unwrap();
         let app = crate::api::router(state);
 
@@ -861,14 +874,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
 
-        let sources = db.list_collect_sources(client_id).unwrap();
-        let a = sources
+        let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
+        let a = subscriptions
             .iter()
-            .find(|source| source.source_key == "a")
+            .find(|subscription| subscription.subscription_key == "a")
             .unwrap();
-        let b = sources
+        let b = subscriptions
             .iter()
-            .find(|source| source.source_key == "b")
+            .find(|subscription| subscription.subscription_key == "b")
             .unwrap();
         assert!(a.available);
         assert!(!b.available);
@@ -897,7 +910,7 @@ mod tests {
     async fn send_result_ingests_key_and_returns_ok() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
-        enable_source(&db, client_id, "a");
+        enable_subscription(&db, client_id, "a");
         let uid = delivered_job_uid(&db, client_id, &["a"]);
         let app = crate::api::router(state);
 
@@ -919,10 +932,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_unexpected_source_returns_400_and_writes_nothing() {
+    async fn send_unexpected_subscription_returns_400_and_writes_nothing() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
-        enable_source(&db, client_id, "a");
+        enable_subscription(&db, client_id, "a");
         let uid = delivered_job_uid(&db, client_id, &["a"]);
         let app = crate::api::router(state);
 
@@ -931,7 +944,7 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nERROR unexpected_source\nEND\n");
+        assert_eq!(body, "PROTOCOL 1\nERROR unexpected_subscription\nEND\n");
         assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
     }
 
@@ -987,7 +1000,7 @@ mod tests {
     async fn send_expired_job_returns_400_and_writes_no_key() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
-        enable_source(&db, client_id, "a");
+        enable_subscription(&db, client_id, "a");
         let uid = delivered_job_uid(&db, client_id, &["a"]);
         db.with_conn(|conn| {
             conn.execute(

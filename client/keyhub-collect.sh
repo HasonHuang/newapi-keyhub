@@ -2,7 +2,7 @@
 # KeyHub collect agent.
 #
 # The agent runs once per cron invocation. It polls the server, runs local
-# source scripts, and sends one result. It uses POSIX sh only.
+# subscription scripts, and sends one result. It uses POSIX sh only.
 set -eu
 
 AGENT_VERSION=0.1.0
@@ -13,11 +13,11 @@ KEYHUB_URL=
 KEYHUB_TOKEN_FILE=
 POLL_TIMEOUT_MS=25000
 HTTP_TIMEOUT_SECS=35
-SOURCE_TIMEOUT_SECS=5
-MAX_SOURCES_PER_JOB=8
+SUBSCRIPTION_TIMEOUT_SECS=5
+MAX_SUBSCRIPTIONS_PER_JOB=8
 LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}/keyhub-agent-$(id -u).lock"
-SOURCES_DIR=/etc/keyhub/sources.d
-ENV_SOURCES="ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY"
+SUBSCRIPTIONS_DIR=/etc/keyhub/subscriptions.d
+ENV_SUBSCRIPTIONS="ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY"
 RUN_BUDGET_SECS=120
 
 LOCK_OWNED=0
@@ -140,7 +140,7 @@ models_valid() {
 }
 
 env_has() {
-    for candidate in $ENV_SOURCES; do
+    for candidate in $ENV_SUBSCRIPTIONS; do
         if [ "$candidate" = "$1" ]; then
             return 0
         fi
@@ -215,8 +215,8 @@ load_config() {
 
     check_range POLL_TIMEOUT_MS "$POLL_TIMEOUT_MS" 0 25000
     check_range HTTP_TIMEOUT_SECS "$HTTP_TIMEOUT_SECS" 1 120
-    check_range SOURCE_TIMEOUT_SECS "$SOURCE_TIMEOUT_SECS" 1 30
-    check_range MAX_SOURCES_PER_JOB "$MAX_SOURCES_PER_JOB" 1 8
+    check_range SUBSCRIPTION_TIMEOUT_SECS "$SUBSCRIPTION_TIMEOUT_SECS" 1 30
+    check_range MAX_SUBSCRIPTIONS_PER_JOB "$MAX_SUBSCRIPTIONS_PER_JOB" 1 8
     check_range RUN_BUDGET_SECS "$RUN_BUDGET_SECS" 1 3600
 }
 
@@ -244,10 +244,10 @@ read_token() {
     fi
 }
 
-discover_sources() {
+discover_subscriptions() {
     {
-        if [ -d "$SOURCES_DIR" ]; then
-            for path in "$SOURCES_DIR"/*.sh; do
+        if [ -d "$SUBSCRIPTIONS_DIR" ]; then
+            for path in "$SUBSCRIPTIONS_DIR"/*.sh; do
                 if [ ! -f "$path" ]; then
                     continue
                 fi
@@ -258,12 +258,12 @@ discover_sources() {
                 fi
             done
         fi
-        for key in $ENV_SOURCES; do
+        for key in $ENV_SUBSCRIPTIONS; do
             if valid_key "$key"; then
                 printf '%s\n' "$key"
             fi
         done
-    } | LC_ALL=C sort -u | head -n "$MAX_SOURCES_PER_JOB" > "$WORK_DIR/sources"
+    } | LC_ALL=C sort -u | head -n "$MAX_SUBSCRIPTIONS_PER_JOB" > "$WORK_DIR/subscriptions"
 }
 
 acquire_lock() {
@@ -308,10 +308,10 @@ own_lock() {
 }
 
 build_request() {
-    sources_line="SOURCES"
+    subscriptions_line="SUBSCRIPTIONS"
     while IFS= read -r key; do
-        sources_line="$sources_line $key"
-    done < "$WORK_DIR/sources"
+        subscriptions_line="$subscriptions_line $key"
+    done < "$WORK_DIR/subscriptions"
 
     {
         printf 'PROTOCOL 1\n'
@@ -321,7 +321,7 @@ build_request() {
             printf 'POLL %s\n' "$POLL_TIMEOUT_MS"
         fi
         printf 'AGENT_VERSION %s\n' "$AGENT_VERSION"
-        printf '%s\n' "$sources_line"
+        printf '%s\n' "$subscriptions_line"
         printf 'END\n'
     } > "$WORK_DIR/request.body"
 }
@@ -368,9 +368,9 @@ parse_poll_response() { # response_file mode
     job_uid=
     budget_ms=
     deadline_ms=
-    source_count=0
-    : > "$WORK_DIR/job_sources"
-    : > "$WORK_DIR/check_sources"
+    subscription_count=0
+    : > "$WORK_DIR/job_subscriptions"
+    : > "$WORK_DIR/check_subscriptions"
 
     while IFS= read -r raw_line || [ -n "$raw_line" ]; do
         line=$(drop_cr "$raw_line")
@@ -440,8 +440,8 @@ parse_poll_response() { # response_file mode
                 budget_ms=$3
                 deadline_ms=$4
                 ;;
-            SOURCE\ *)
-                rest=${line#SOURCE }
+            SUBSCRIPTION\ *)
+                rest=${line#SUBSCRIPTION }
                 set -- $rest
                 if [ "$#" -ne 2 ]; then
                     exit 5
@@ -453,14 +453,14 @@ parse_poll_response() { # response_file mode
                     if ! is_uint "$2"; then
                         exit 5
                     fi
-                    printf '%s %s\n' "$1" "$2" >> "$WORK_DIR/job_sources"
-                    source_count=$((source_count + 1))
+                    printf '%s %s\n' "$1" "$2" >> "$WORK_DIR/job_subscriptions"
+                    subscription_count=$((subscription_count + 1))
                 elif [ "$action" = "check" ]; then
                     case "$2" in
                         available | missing) ;;
                         *) exit 5 ;;
                     esac
-                    printf '%s %s\n' "$1" "$2" >> "$WORK_DIR/check_sources"
+                    printf '%s %s\n' "$1" "$2" >> "$WORK_DIR/check_subscriptions"
                 else
                     exit 5
                 fi
@@ -482,7 +482,7 @@ parse_poll_response() { # response_file mode
             fi
             ;;
         collect)
-            if [ "$want_mode" != "run" ] || [ "$source_count" -eq 0 ]; then
+            if [ "$want_mode" != "run" ] || [ "$subscription_count" -eq 0 ]; then
                 exit 5
             fi
             ;;
@@ -513,7 +513,7 @@ run_with_timeout() {
     return "$rc"
 }
 
-parse_source_output() { # output_file
+parse_subscription_output() { # output_file
     out_file=$1
     ITEM_OK=0
     ITEM_KEY=
@@ -586,7 +586,7 @@ parse_source_output() { # output_file
     return 0
 }
 
-process_source() { # source_key timeout_ms
+process_subscription() { # subscription_key timeout_ms
     src_key=$1
     src_timeout_ms=$2
     ITEM_OK=0
@@ -614,17 +614,17 @@ process_source() { # source_key timeout_ms
     if [ "$src_secs" -gt "$remaining" ]; then
         src_secs=$remaining
     fi
-    if [ "$src_secs" -gt "$SOURCE_TIMEOUT_SECS" ]; then
-        src_secs=$SOURCE_TIMEOUT_SECS
+    if [ "$src_secs" -gt "$SUBSCRIPTION_TIMEOUT_SECS" ]; then
+        src_secs=$SUBSCRIPTION_TIMEOUT_SECS
     fi
     if [ "$src_secs" -le 0 ]; then
         ITEM_ERROR=unavailable
         return 0
     fi
 
-    src_script="$SOURCES_DIR/$src_key.sh"
-    src_out="$WORK_DIR/source.out"
-    src_err="$WORK_DIR/source.err"
+    src_script="$SUBSCRIPTIONS_DIR/$src_key.sh"
+    src_out="$WORK_DIR/subscription.out"
+    src_err="$WORK_DIR/subscription.err"
     if [ -f "$src_script" ]; then
         if ! script_is_runnable "$src_script"; then
             ITEM_ERROR=permission_denied
@@ -656,7 +656,7 @@ process_source() { # source_key timeout_ms
     fi
 
     case "$rc" in
-        0) parse_source_output "$src_out" ;;
+        0) parse_subscription_output "$src_out" ;;
         1) ITEM_ERROR=command_failed ;;
         2) ITEM_ERROR=bad_format ;;
         124) ITEM_ERROR=timeout ;;
@@ -778,10 +778,10 @@ collect_and_send() {
     start=$(date +%s)
     failed=0
 
-    while IFS= read -r source_line; do
-        key=${source_line%% *}
-        source_timeout=${source_line#* }
-        process_source "$key" "$source_timeout"
+    while IFS= read -r subscription_line; do
+        key=${subscription_line%% *}
+        subscription_timeout=${subscription_line#* }
+        process_subscription "$key" "$subscription_timeout"
         if [ "$ITEM_OK" -eq 1 ]; then
             printf 'ITEM %s OK\nKEY\t%s\n' "$key" "$ITEM_KEY" >> "$result_file"
             if [ -n "$ITEM_MODELS" ]; then
@@ -791,15 +791,15 @@ collect_and_send() {
             printf 'ITEM %s ERROR %s\n' "$key" "$ITEM_ERROR" >> "$result_file"
             failed=$((failed + 1))
         fi
-    done < "$WORK_DIR/job_sources"
+    done < "$WORK_DIR/job_subscriptions"
     printf 'END\n' >> "$result_file"
 
     send_result
 }
 
-source_local_kind() {
-    if [ -f "$SOURCES_DIR/$1.sh" ]; then
-        if script_is_runnable "$SOURCES_DIR/$1.sh"; then
+subscription_local_kind() {
+    if [ -f "$SUBSCRIPTIONS_DIR/$1.sh" ]; then
+        if script_is_runnable "$SUBSCRIPTIONS_DIR/$1.sh"; then
             printf 'script'
         else
             printf 'script (permission error)'
@@ -816,8 +816,8 @@ print_check_result() {
     while IFS= read -r check_line; do
         key=${check_line%% *}
         state=${check_line#* }
-        printf 'source %s: %s (local: %s)\n' "$key" "$state" "$(source_local_kind "$key")"
-    done < "$WORK_DIR/check_sources"
+        printf 'subscription %s: %s (local: %s)\n' "$key" "$state" "$(subscription_local_kind "$key")"
+    done < "$WORK_DIR/check_subscriptions"
     printf 'token file: ok\n'
     printf 'config: ok\n'
     exit 0
@@ -864,7 +864,7 @@ trap 'cleanup; exit 5' INT TERM HUP
 
 load_config
 read_token
-discover_sources
+discover_subscriptions
 if [ "$MODE" = "run" ]; then
     acquire_lock
 fi

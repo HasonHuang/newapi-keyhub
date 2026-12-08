@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{ChannelRule, KeyMode};
 
 pub const MAX_KEY_LEN: usize = 4096;
-pub const MAX_SOURCE_LEN: usize = 256;
+pub const MAX_SUBSCRIPTION_LEN: usize = 256;
 pub const MAX_MODEL_LEN: usize = 256;
 pub const MAX_MODELS: usize = 32;
 
@@ -49,13 +49,13 @@ impl std::error::Error for ValidationError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedIngest {
     pub key: String,
-    pub source: String,
+    pub subscription: String,
     pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleInput {
-    pub source: String,
+    pub subscription: String,
     pub model: String,
     pub channel_id: i64,
     pub enabled: bool,
@@ -68,7 +68,7 @@ pub struct RuleInput {
 /// "one rule, one model pattern" invariant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleBatchInput {
-    pub source: String,
+    pub subscription: String,
     pub models: Vec<String>,
     pub channel_id: i64,
     pub enabled: bool,
@@ -77,15 +77,15 @@ pub struct RuleBatchInput {
 
 pub fn validate_ingest(
     key: &str,
-    source: &str,
+    subscription: &str,
     models: Vec<String>,
 ) -> Result<NormalizedIngest, ValidationError> {
     let key = clean_text("key", key, MAX_KEY_LEN)?;
-    let source = clean_text("source", source, MAX_SOURCE_LEN)?;
+    let subscription = clean_text("subscription", subscription, MAX_SUBSCRIPTION_LEN)?;
     let models = clean_models(models, "model")?;
     Ok(NormalizedIngest {
         key,
-        source,
+        subscription,
         models,
     })
 }
@@ -123,13 +123,13 @@ fn clean_models(models: Vec<String>, field: &'static str) -> Result<Vec<String>,
 }
 
 pub fn validate_rule(
-    source: &str,
+    subscription: &str,
     model: &str,
     channel_id: i64,
     enabled: bool,
     key_mode: KeyMode,
 ) -> Result<RuleInput, ValidationError> {
-    let source = clean_text("source", source, MAX_SOURCE_LEN)?;
+    let subscription = clean_text("subscription", subscription, MAX_SUBSCRIPTION_LEN)?;
     let model = clean_text("model", model, MAX_MODEL_LEN)?;
     if channel_id <= 0 {
         return Err(ValidationError::new(
@@ -138,7 +138,7 @@ pub fn validate_rule(
         ));
     }
     Ok(RuleInput {
-        source,
+        subscription,
         model,
         channel_id,
         enabled,
@@ -148,14 +148,14 @@ pub fn validate_rule(
 
 pub fn validate_rule_edit(
     rule: &ChannelRule,
-    source: &str,
+    subscription: &str,
     model: &str,
     channel_id: i64,
     enabled: bool,
     key_mode: KeyMode,
 ) -> Result<RuleInput, ValidationError> {
     let _ = rule;
-    validate_rule(source, model, channel_id, enabled, key_mode)
+    validate_rule(subscription, model, channel_id, enabled, key_mode)
 }
 
 /// Validate a batch rule create.
@@ -163,13 +163,13 @@ pub fn validate_rule_edit(
 /// The function cleans and deduplicates the model patterns. It keeps the
 /// request order.
 pub fn validate_rule_batch(
-    source: &str,
+    subscription: &str,
     models: Vec<String>,
     channel_id: i64,
     enabled: bool,
     key_mode: KeyMode,
 ) -> Result<RuleBatchInput, ValidationError> {
-    let source = clean_text("source", source, MAX_SOURCE_LEN)?;
+    let subscription = clean_text("subscription", subscription, MAX_SUBSCRIPTION_LEN)?;
     let models = clean_models(models, "models")?;
     if channel_id <= 0 {
         return Err(ValidationError::new(
@@ -178,7 +178,7 @@ pub fn validate_rule_batch(
         ));
     }
     Ok(RuleBatchInput {
-        source,
+        subscription,
         models,
         channel_id,
         enabled,
@@ -215,7 +215,7 @@ mod tests {
         let got =
             validate_ingest("  sk-abc  ", "  github  ", vec!["  claude-sonnet  ".into()]).unwrap();
         assert_eq!(got.key, "sk-abc");
-        assert_eq!(got.source, "github");
+        assert_eq!(got.subscription, "github");
         assert_eq!(got.models, vec!["claude-sonnet"]);
     }
 
@@ -242,12 +242,12 @@ mod tests {
 
     #[test]
     fn ingest_rejects_empty_fields() {
-        for (key, source, models, field) in [
+        for (key, subscription, models, field) in [
             (" ", "src", vec!["model".into()], "key"),
-            ("k", "", vec!["model".into()], "source"),
+            ("k", "", vec!["model".into()], "subscription"),
             ("k", "src", vec!["\t".into()], "model"),
         ] {
-            let err = validate_ingest(key, source, models).unwrap_err();
+            let err = validate_ingest(key, subscription, models).unwrap_err();
             assert_eq!(err.field, field);
         }
     }
@@ -268,12 +268,12 @@ mod tests {
                 .field,
             "key"
         );
-        let source = "s".repeat(MAX_SOURCE_LEN + 1);
+        let subscription = "s".repeat(MAX_SUBSCRIPTION_LEN + 1);
         assert_eq!(
-            validate_ingest("k", &source, vec!["model".into()])
+            validate_ingest("k", &subscription, vec!["model".into()])
                 .unwrap_err()
                 .field,
-            "source"
+            "subscription"
         );
         let model = "m".repeat(MAX_MODEL_LEN + 1);
         assert_eq!(
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn rule_accepts_wildcards_and_positive_channel() {
         let rule = validate_rule(" * ", "*", 2, true, KeyMode::Replace).unwrap();
-        assert_eq!(rule.source, "*");
+        assert_eq!(rule.subscription, "*");
         assert_eq!(rule.model, "*");
         assert_eq!(rule.channel_id, 2);
         assert!(rule.enabled);
@@ -327,7 +327,7 @@ mod tests {
             KeyMode::Append,
         )
         .unwrap();
-        assert_eq!(batch.source, "n101");
+        assert_eq!(batch.subscription, "n101");
         assert_eq!(batch.models, vec!["plus", "pro"]);
         assert_eq!(batch.channel_id, 1);
         assert!(batch.enabled);
