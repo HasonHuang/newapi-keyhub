@@ -125,7 +125,7 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 ## 相关记录
 
 - [设计规范](../superpowers/specs/2026-12-01-active-key-collection-design.md)
-- [使用说明：主动采集](../usage.md#13-主动采集)
+- [使用说明：主动采集](../usage.md#8-采集客户端)
 - [客户端说明](../../client/README.md)
 - [ADR 0005：认证、敏感信息与浏览器安全](0005-security-and-auth.md)
 - [ADR 0006：数据库模式与迁移](0006-database-schema-and-migrations.md)
