@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use reqwest::redirect::Policy;
@@ -42,12 +43,26 @@ pub struct ChannelRuntimeInfo {
     pub multi_key_size: Option<i64>,
     #[serde(default)]
     pub multi_key_mode: Option<String>,
+    /// NewAPI stores only non-default key statuses here. Each entry is a
+    /// disabled key. The map key is the key index.
+    #[serde(default)]
+    pub multi_key_status_list: Option<BTreeMap<String, i64>>,
 }
 
 impl ChannelInfo {
     /// Returns `None` when NewAPI did not return channel runtime metadata.
     pub fn multi_key_state(&self) -> Option<bool> {
         self.channel_info.as_ref().map(|info| info.is_multi_key)
+    }
+
+    /// Number of keys with a stored non-enabled status.
+    ///
+    /// Returns `None` when NewAPI did not return the status list.
+    pub fn disabled_key_count(&self) -> Option<i64> {
+        self.channel_info
+            .as_ref()
+            .and_then(|info| info.multi_key_status_list.as_ref())
+            .map(|list| list.values().filter(|status| **status != 1).count() as i64)
     }
 }
 
@@ -162,6 +177,38 @@ impl NewApiClient {
         Ok(UpdateOutcome {
             http_status: status.as_u16(),
             response_snippet: snippet(&redact(&body, &keys)),
+        })
+    }
+
+    /// Clear every stored multi-key status on one channel.
+    ///
+    /// This enables manual and automatic disabled keys. NewAPI also restores
+    /// the channel when all keys were disabled.
+    pub async fn enable_all_keys(&self, channel_id: i64) -> Result<UpdateOutcome, NewApiError> {
+        let payload = serde_json::json!({
+            "channel_id": channel_id,
+            "action": "enable_all_keys",
+        });
+        let response = self
+            .http
+            .post(format!("{}/api/channel/multi_key/manage", self.base_url))
+            .header(reqwest::header::ACCEPT, ACCEPT_HEADER)
+            .bearer_auth(&self.token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| NewApiError::Network(error.to_string()))?;
+        let status = response.status();
+        let retry_after = retry_after_secs(response.headers());
+        let body = response
+            .text()
+            .await
+            .map_err(|error| NewApiError::Network(error.to_string()))?;
+
+        ensure_success(status.as_u16(), &body, retry_after, &[], None)?;
+        Ok(UpdateOutcome {
+            http_status: status.as_u16(),
+            response_snippet: snippet(&redact(&body, &[])),
         })
     }
 
@@ -784,5 +831,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, NewApiError::InvalidResponse(_)));
+    }
+
+    #[tokio::test]
+    async fn enables_all_keys_through_multi_key_manage() {
+        let body = r#"{"success":true,"data":null,"message":"Enabled 1 keys"}"#;
+        let (host, requests) = mock_server(vec![(StatusCode::OK, body)]).await;
+
+        let outcome = client(&host).enable_all_keys(46).await.unwrap();
+
+        assert_eq!(outcome.http_status, 200);
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::POST);
+        assert_eq!(captured[0].uri.path(), "/api/channel/multi_key/manage");
+        assert_eq!(
+            captured[0].body,
+            json!({"channel_id": 46, "action": "enable_all_keys"})
+        );
+    }
+
+    #[test]
+    fn counts_disabled_multi_keys() {
+        let info: ChannelInfo = serde_json::from_value(json!({
+            "id": 46,
+            "name": "multi",
+            "channel_info": {
+                "is_multi_key": true,
+                "multi_key_size": 3,
+                "multi_key_status_list": {"0": 3, "2": 2}
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(info.disabled_key_count(), Some(2));
     }
 }

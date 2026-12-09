@@ -21,6 +21,7 @@ pub struct PreviewChannel {
     pub channel_id: i64,
     pub approved: bool,
     pub approved_key_mode: Option<KeyMode>,
+    pub enable_all_after_push: bool,
     pub key_mode: KeyMode,
     pub requires_reauthorization: bool,
     pub keys: Vec<GroupedKey>,
@@ -77,18 +78,18 @@ fn push_authorization_state(
     }
 }
 
-fn approval_modes(snapshot: &PlanSnapshot) -> HashMap<i64, KeyMode> {
+fn approvals_by_channel(snapshot: &PlanSnapshot) -> HashMap<i64, ChannelApproval> {
     snapshot
         .approvals
         .iter()
-        .map(|approval| (approval.channel_id, approval.approved_key_mode))
+        .map(|approval| (approval.channel_id, approval.clone()))
         .collect()
 }
 
 pub fn preview(db: &Db) -> Result<PushPreview> {
     let snapshot = db.plan_snapshot()?;
     let plan = build_plan(&snapshot.keys, &snapshot.rules);
-    let approvals = approval_modes(&snapshot);
+    let approvals = approvals_by_channel(&snapshot);
     let host = db
         .get_setting(SETTING_NEWAPI_HOST)?
         .map(|host| host.trim().to_string())
@@ -100,7 +101,8 @@ pub fn preview(db: &Db) -> Result<PushPreview> {
         .channels
         .into_iter()
         .map(|channel| {
-            let approved_key_mode = approvals.get(&channel.channel_id).copied();
+            let approval = approvals.get(&channel.channel_id);
+            let approved_key_mode = approval.map(|approval| approval.approved_key_mode);
             let state = push_authorization_state(approved_key_mode, channel.key_mode);
             match state {
                 PushAuthorizationState::Approved => {}
@@ -115,6 +117,9 @@ pub fn preview(db: &Db) -> Result<PushPreview> {
                 channel_id: channel.channel_id,
                 approved: approved_key_mode.is_some(),
                 approved_key_mode,
+                enable_all_after_push: approval
+                    .map(|approval| approval.enable_all_for(channel.key_mode))
+                    .unwrap_or(channel.key_mode == KeyMode::Replace),
                 key_mode: channel.key_mode,
                 requires_reauthorization: state == PushAuthorizationState::RequiresReauthorization,
                 matching_key_count: channel.keys.len() as i64,
@@ -162,6 +167,7 @@ pub struct AuthorizationItem {
     pub approved: bool,
     pub approved_at_ms: Option<i64>,
     pub approved_key_mode: Option<KeyMode>,
+    pub enable_all_after_push: bool,
     pub key_mode: Option<KeyMode>,
     pub preauthorize_key_mode: Option<KeyMode>,
     pub matching_key_count: i64,
@@ -289,6 +295,12 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
         let approved = approval.is_some();
         let approved_key_mode = approval.map(|approval| approval.approved_key_mode);
         let approved_at_ms = approval.map(|approval| approval.approved_at_ms);
+        let enable_all_after_push = match (approval, key_mode.or(preauthorize_key_mode)) {
+            (Some(approval), Some(mode)) => approval.enable_all_for(mode),
+            (Some(approval), None) => approval.enable_all_after_push,
+            (None, Some(mode)) => mode == KeyMode::Replace,
+            (None, None) => true,
+        };
         let state =
             classify_authorization(approved, approved_key_mode, key_mode, enabled_rule_count);
         match state {
@@ -305,6 +317,7 @@ pub fn authorization_overview(db: &Db) -> Result<AuthorizationOverview> {
             approved,
             approved_at_ms,
             approved_key_mode,
+            enable_all_after_push,
             key_mode,
             preauthorize_key_mode,
             matching_key_count,
@@ -350,7 +363,7 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
     let now = crate::now_ms();
     let snapshot = db.plan_snapshot()?;
     let plan = build_plan(&snapshot.keys, &snapshot.rules);
-    let approvals = approval_modes(&snapshot);
+    let approvals = approvals_by_channel(&snapshot);
 
     if !snapshot.rules.iter().any(|rule| rule.enabled) {
         return skipped(db, options, "no enabled rules", Vec::new(), Vec::new(), 0);
@@ -364,7 +377,9 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
     let mut unapproved_channel_ids = Vec::new();
     let mut requires_reauthorization_channel_ids = Vec::new();
     for channel in &plan.channels {
-        let approved_key_mode = approvals.get(&channel.channel_id).copied();
+        let approved_key_mode = approvals
+            .get(&channel.channel_id)
+            .map(|approval| approval.approved_key_mode);
         let state = push_authorization_state(approved_key_mode, channel.key_mode);
         match state {
             PushAuthorizationState::Approved => approved_count += 1,
@@ -419,6 +434,12 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
                     success: false,
                     response: None,
                     error: Some(&error),
+                    enable_all_attempted: false,
+                    enable_all_success: None,
+                    enable_all_http_status: None,
+                    enable_all_count: None,
+                    enable_all_attempts: 0,
+                    enable_all_error: None,
                     duration_ms: 0,
                     created_at_ms: crate::now_ms(),
                 })?;
@@ -432,6 +453,7 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
                 let mut response = None;
                 let mut success = false;
                 let mut error = None;
+                let mut fetched: Option<ChannelInfo> = None;
 
                 match fetch_channel(client, channel.channel_id, options).await {
                     Ok(channel_info) => {
@@ -439,6 +461,7 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
                             attempts = 1;
                             error = Some(message);
                         }
+                        fetched = Some(channel_info);
                     }
                     Err((failure, get_attempts)) => {
                         attempts = get_attempts;
@@ -470,6 +493,52 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
                     }
                 }
 
+                let mut enable_all_attempted = false;
+                let mut enable_all_success = None;
+                let mut enable_all_http_status = None;
+                let mut enable_all_count = None;
+                let mut enable_all_attempts = 0u32;
+                let mut enable_all_error = None;
+
+                if success
+                    && approvals
+                        .get(&channel.channel_id)
+                        .map(|approval| approval.enable_all_for(channel.key_mode))
+                        .unwrap_or(channel.key_mode == KeyMode::Replace)
+                    && let Some(channel_info) = &fetched
+                {
+                    let disabled = channel_info.disabled_key_count();
+                    enable_all_count = disabled;
+                    let is_multi_key = channel_info.multi_key_state() == Some(true);
+                    if is_multi_key && disabled.is_none_or(|count| count > 0) {
+                        enable_all_attempted = true;
+                        match enable_all_with_retry(
+                            client,
+                            channel.channel_id,
+                            options,
+                            &mut enable_all_attempts,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                enable_all_success = Some(true);
+                                enable_all_http_status = Some(outcome.http_status);
+                            }
+                            Err(failure) => {
+                                enable_all_success = Some(false);
+                                enable_all_http_status = failure.http_status();
+                                let message = format!(
+                                    "Key 已写入，但启用全部密钥失败：{}",
+                                    truncate(&failure.to_string())
+                                );
+                                enable_all_error = Some(message.clone());
+                                error = Some(message);
+                                success = false;
+                            }
+                        }
+                    }
+                }
+
                 if success {
                     channels_ok += 1;
                     keys_pushed += key_values.len() as i64;
@@ -486,6 +555,12 @@ pub async fn run(db: &Db, client: &NewApiClient, options: &PushOptions<'_>) -> R
                     success,
                     response: response.as_deref(),
                     error: error.as_deref(),
+                    enable_all_attempted,
+                    enable_all_success,
+                    enable_all_http_status: enable_all_http_status.map(i64::from),
+                    enable_all_count,
+                    enable_all_attempts: i64::from(enable_all_attempts),
+                    enable_all_error: enable_all_error.as_deref(),
                     duration_ms: started.elapsed().as_millis() as i64,
                     created_at_ms: crate::now_ms(),
                 })?;
@@ -729,6 +804,33 @@ async fn push_with_retry(
     }
 }
 
+async fn enable_all_with_retry(
+    client: &NewApiClient,
+    channel_id: i64,
+    options: &PushOptions<'_>,
+    attempts: &mut u32,
+) -> Result<UpdateOutcome, NewApiError> {
+    let max_attempts = options.max_attempts.max(1);
+    let mut used = 0u32;
+    loop {
+        used += 1;
+        *attempts += 1;
+        match client.enable_all_keys(channel_id).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                if error.retryable()
+                    && used < max_attempts
+                    && let Some(delay) = retry_delay(&error, used, options.retry_delay_ms)
+                {
+                    sleep(Duration::from_millis(delay)).await;
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
 fn retry_delay(error: &NewApiError, attempt: u32, base_ms: u64) -> Option<u64> {
     let backoff = base_ms.saturating_mul(1u64 << attempt.saturating_sub(1).min(5));
     let retry_after = error.retry_after_secs().map(|seconds| seconds * 1_000);
@@ -757,6 +859,7 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
     use serde_json::json;
 
     use crate::model::KeyStatus;
@@ -829,6 +932,19 @@ mod tests {
         db.approve_channels(&[channel_id], mode, 1_000).unwrap();
     }
 
+    fn approve_checked(db: &Db, channel_id: i64, mode: KeyMode, enable_all_after_push: bool) {
+        db.set_setting(SETTING_NEWAPI_HOST, "https://newapi.example")
+            .unwrap();
+        db.approve_channel_checked(
+            channel_id,
+            "https://newapi.example",
+            mode,
+            enable_all_after_push,
+            1_000,
+        )
+        .unwrap();
+    }
+
     fn put_bodies(mock: &MockNewApi) -> Vec<serde_json::Value> {
         mock.put_requests()
             .into_iter()
@@ -867,6 +983,191 @@ mod tests {
         assert!(attempts[0].success);
         assert_eq!(attempts[0].key_count, 2);
         assert_eq!(attempts[0].attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn replace_push_enables_all_keys_after_a_successful_write() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule(&db, "*", "m1", 2);
+        approve_checked(&db, 2, KeyMode::Replace, true);
+        let mock = MockNewApi::start().await;
+        mock.set_multi_key_status(json!({"1": 2}));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Success);
+        let manage = mock.manage_requests();
+        assert_eq!(manage.len(), 1);
+        assert_eq!(
+            manage[0].body,
+            json!({"channel_id": 2, "action": "enable_all_keys"})
+        );
+
+        let attempt = db
+            .list_push_attempts(summary.run.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(attempt.success);
+        assert!(attempt.enable_all_attempted);
+        assert_eq!(attempt.enable_all_success, Some(true));
+        assert_eq!(attempt.enable_all_count, Some(1));
+        assert_eq!(attempt.enable_all_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn replace_push_skips_enable_all_when_no_key_is_disabled() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule(&db, "*", "m1", 2);
+        approve_checked(&db, 2, KeyMode::Replace, true);
+        let mock = MockNewApi::start().await;
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert!(mock.manage_requests().is_empty());
+        let attempt = db
+            .list_push_attempts(summary.run.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!attempt.enable_all_attempted);
+        assert_eq!(attempt.enable_all_success, None);
+        assert_eq!(attempt.enable_all_count, Some(0));
+    }
+
+    #[tokio::test]
+    async fn replace_push_respects_an_explicit_opt_out() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule(&db, "*", "m1", 2);
+        approve_checked(&db, 2, KeyMode::Replace, false);
+        let mock = MockNewApi::start().await;
+        mock.set_multi_key_status(json!({"1": 2}));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Success);
+        assert!(mock.manage_requests().is_empty());
+        let attempt = db
+            .list_push_attempts(summary.run.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!attempt.enable_all_attempted);
+        assert_eq!(attempt.enable_all_count, None);
+    }
+
+    #[tokio::test]
+    async fn append_push_enables_all_keys_when_requested() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule_with_mode(&db, "*", "m1", 2, KeyMode::Append);
+        approve_checked(&db, 2, KeyMode::Append, true);
+        let mock = MockNewApi::start().await;
+        mock.set_multi_key_status(json!({"0": 2}));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Success);
+        assert_eq!(mock.manage_requests().len(), 1);
+        let attempt = db
+            .list_push_attempts(summary.run.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(attempt.enable_all_success, Some(true));
+    }
+
+    #[tokio::test]
+    async fn append_push_does_not_enable_all_by_default() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule_with_mode(&db, "*", "m1", 2, KeyMode::Append);
+        approve(&db, 2, KeyMode::Append);
+        let mock = MockNewApi::start().await;
+        mock.set_multi_key_status(json!({"0": 2}));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Success);
+        assert!(mock.manage_requests().is_empty());
+        let attempt = db
+            .list_push_attempts(summary.run.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!attempt.enable_all_attempted);
+    }
+
+    #[tokio::test]
+    async fn single_key_channel_skips_enable_all() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule(&db, "*", "m1", 2);
+        approve_checked(&db, 2, KeyMode::Replace, true);
+        let mock = MockNewApi::start().await;
+        mock.set_multi_key(false);
+        mock.set_multi_key_status(json!({"0": 2}));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+
+        let summary = run(&db, &client, &options(Trigger::Manual)).await.unwrap();
+
+        assert!(mock.manage_requests().is_empty());
+        let attempt = db
+            .list_push_attempts(summary.run.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!attempt.enable_all_attempted);
+    }
+
+    #[tokio::test]
+    async fn enable_all_failure_marks_the_channel_failed() {
+        let db = db();
+        ingest(&db, "sk-a", "src-a", "m1", 1_000);
+        rule(&db, "*", "m1", 2);
+        approve_checked(&db, 2, KeyMode::Replace, true);
+        let mock = MockNewApi::start().await;
+        mock.set_multi_key_status(json!({"1": 2}));
+        mock.queue_manage(MockReply::status(StatusCode::INTERNAL_SERVER_ERROR));
+        let client = NewApiClient::new(mock.base_url(), "token", 5).unwrap();
+        let mut options = options(Trigger::Manual);
+        options.max_attempts = 1;
+
+        let summary = run(&db, &client, &options).await.unwrap();
+
+        assert_eq!(summary.run.status, RunStatus::Failed);
+        assert_eq!(summary.run.keys_pushed, 0);
+        let attempt = db
+            .list_push_attempts(summary.run.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!attempt.success);
+        assert!(attempt.enable_all_attempted);
+        assert_eq!(attempt.enable_all_success, Some(false));
+        assert_eq!(attempt.enable_all_http_status, Some(500));
+        assert_eq!(attempt.enable_all_attempts, 1);
+        assert!(
+            attempt
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("启用全部密钥失败"))
+        );
     }
 
     #[test]

@@ -55,7 +55,9 @@ struct MockState {
     put_replies: Mutex<VecDeque<MockReply>>,
     channel_replies: Mutex<VecDeque<MockReply>>,
     list_replies: Mutex<VecDeque<MockReply>>,
+    manage_replies: Mutex<VecDeque<MockReply>>,
     multi_key: AtomicBool,
+    multi_key_status: Mutex<Value>,
 }
 
 pub struct MockNewApi {
@@ -77,10 +79,13 @@ impl MockNewApi {
             put_replies: Mutex::new(VecDeque::new()),
             channel_replies: Mutex::new(VecDeque::new()),
             list_replies: Mutex::new(VecDeque::new()),
+            manage_replies: Mutex::new(VecDeque::new()),
             multi_key: AtomicBool::new(true),
+            multi_key_status: Mutex::new(json!({})),
         });
         let app = Router::new()
             .route("/api/channel/", any(collection_handler))
+            .route("/api/channel/multi_key/manage", any(manage_handler))
             .route("/api/channel/{id}", any(item_handler))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -103,6 +108,14 @@ impl MockNewApi {
         self.state.multi_key.store(value, Ordering::SeqCst);
     }
 
+    pub fn set_multi_key_status(&self, value: Value) {
+        *self.state.multi_key_status.lock().unwrap() = value;
+    }
+
+    pub fn queue_manage(&self, reply: MockReply) {
+        self.state.manage_replies.lock().unwrap().push_back(reply);
+    }
+
     pub fn queue_put(&self, reply: MockReply) {
         self.state.put_replies.lock().unwrap().push_back(reply);
     }
@@ -123,6 +136,13 @@ impl MockNewApi {
         self.requests()
             .into_iter()
             .filter(|request| request.method == Method::PUT)
+            .collect()
+    }
+
+    pub fn manage_requests(&self) -> Vec<RecordedRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/channel/multi_key/manage")
             .collect()
     }
 
@@ -201,6 +221,7 @@ async fn item_handler(
         return render(reply);
     }
     let multi = state.multi_key.load(Ordering::SeqCst);
+    let status = state.multi_key_status.lock().unwrap().clone();
     json_response(json!({
         "success": true,
         "data": {
@@ -208,8 +229,42 @@ async fn item_handler(
             "name": format!("Mock Channel {id}"),
             "type": 1,
             "status": 1,
-            "channel_info": {"is_multi_key": multi, "multi_key_size": 2, "multi_key_mode": "polling"}
+            "channel_info": {
+                "is_multi_key": multi,
+                "multi_key_size": 2,
+                "multi_key_mode": "polling",
+                "multi_key_status_list": status
+            }
         }
+    }))
+}
+
+async fn manage_handler(
+    State(state): State<Arc<MockState>>,
+    method: Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    state.requests.lock().unwrap().push(RecordedRequest {
+        method: method.clone(),
+        path: uri.path().to_string(),
+        query: uri.query().map(ToOwned::to_owned),
+        headers,
+        body: parsed,
+    });
+
+    if method != Method::POST {
+        return status_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    if let Some(reply) = state.manage_replies.lock().unwrap().pop_front() {
+        return render(reply);
+    }
+    json_response(json!({
+        "success": true,
+        "data": null,
+        "message": "Enabled 1 keys"
     }))
 }
 

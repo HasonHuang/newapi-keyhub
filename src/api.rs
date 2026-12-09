@@ -522,11 +522,13 @@ struct ChannelView {
     is_multi_key: Option<bool>,
     multi_key_size: Option<i64>,
     multi_key_mode: Option<String>,
+    disabled_key_count: Option<i64>,
 }
 
 impl ChannelView {
     fn from_channel(channel: ChannelInfo) -> Self {
         let is_multi_key = channel.multi_key_state();
+        let disabled_key_count = channel.disabled_key_count();
         let multi_key_size = channel
             .channel_info
             .as_ref()
@@ -541,6 +543,7 @@ impl ChannelView {
             is_multi_key,
             multi_key_size,
             multi_key_mode,
+            disabled_key_count,
         }
     }
 }
@@ -1222,9 +1225,13 @@ struct ApprovalRequest {
     expected_host: Option<serde_json::Value>,
     #[serde(default)]
     expected_key_mode: Option<serde_json::Value>,
+    #[serde(default)]
+    enable_all_after_push: Option<serde_json::Value>,
 }
 
-fn validate_approval_request(request: ApprovalRequest) -> Result<(String, KeyMode), ApiError> {
+fn validate_approval_request(
+    request: ApprovalRequest,
+) -> Result<(String, KeyMode, bool), ApiError> {
     let expected_host = request
         .expected_host
         .as_ref()
@@ -1253,7 +1260,21 @@ fn validate_approval_request(request: ApprovalRequest) -> Result<(String, KeyMod
             )
             .with_field("expected_key_mode")
         })?;
-    Ok((expected_host.to_string(), expected_mode))
+    let enable_all_after_push = match request.enable_all_after_push {
+        None | Some(serde_json::Value::Null) => expected_mode == KeyMode::Replace,
+        Some(serde_json::Value::Bool(value)) => value,
+        Some(_) => {
+            return Err(
+                ApiError::bad_request("enable_all_after_push must be a boolean.")
+                    .with_field("enable_all_after_push"),
+            );
+        }
+    };
+    Ok((
+        expected_host.to_string(),
+        expected_mode,
+        enable_all_after_push,
+    ))
 }
 
 fn approval_conflict(error: anyhow::Error, channel_id: i64) -> ApiError {
@@ -1290,14 +1311,21 @@ async fn approve_channel(
         ApprovalRequest {
             expected_host: None,
             expected_key_mode: None,
+            enable_all_after_push: None,
         }
     } else {
         parse_bytes(&body)?
     };
-    let (expected_host, expected_mode) = validate_approval_request(request)?;
+    let (expected_host, expected_mode, enable_all_after_push) = validate_approval_request(request)?;
     state
         .db
-        .approve_channel_checked(id, &expected_host, expected_mode, crate::now_ms())
+        .approve_channel_checked(
+            id,
+            &expected_host,
+            expected_mode,
+            enable_all_after_push,
+            crate::now_ms(),
+        )
         .map_err(|error| approval_conflict(error, id))?;
     tracing::info!(
         channel_id = id,
@@ -2470,6 +2498,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_defaults_enable_all_by_key_mode() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        create_rule_for_authorization(&db, "replace", "*", 2, true, KeyMode::Replace);
+        create_rule_for_authorization(&db, "append", "*", 3, true, KeyMode::Append);
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/2/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["approved"], true);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/3/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "append",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["approved"], true);
+
+        let (_, authorizations) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/authorizations",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(
+            item_by_channel(&authorizations, 2)["enable_all_after_push"],
+            true
+        );
+        assert_eq!(
+            item_by_channel(&authorizations, 3)["enable_all_after_push"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_stores_an_explicit_enable_all_choice() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        create_rule_for_authorization(&db, "append", "*", 3, true, KeyMode::Append);
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/3/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "append",
+                "enable_all_after_push": true,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["approved"], true);
+
+        let (_, authorizations) = call(
+            &app,
+            Method::GET,
+            "/api/admin/channels/authorizations",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(
+            item_by_channel(&authorizations, 3)["enable_all_after_push"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_rejects_a_non_boolean_enable_all_choice() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        create_rule_for_authorization(&db, "replace", "*", 3, true, KeyMode::Replace);
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/admin/channels/3/approval",
+            Some(ADMIN),
+            Some(json!({
+                "expected_host": mock.base_url(),
+                "expected_key_mode": "replace",
+                "enable_all_after_push": "yes",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["field"], "enable_all_after_push");
+        assert!(db.approved_channels().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn authorization_list_reports_waiting_and_requires_reauth() {
         let mock = MockNewApi::start().await;
         let state = test_state(&mock);
@@ -3248,7 +3393,8 @@ mod tests {
                             "channel_info": {
                                 "is_multi_key": true,
                                 "multi_key_size": 2,
-                                "multi_key_mode": "polling"
+                                "multi_key_mode": "polling",
+                                "multi_key_status_list": {"1": 2}
                             }
                         },
                         {"id": 2, "name": "Unknown", "type": 14, "status": 1}
@@ -3275,7 +3421,8 @@ mod tests {
                 "name": "Multi",
                 "is_multi_key": true,
                 "multi_key_size": 2,
-                "multi_key_mode": "polling"
+                "multi_key_mode": "polling",
+                "disabled_key_count": 1
             })
         );
         assert_eq!(body["data"]["items"][1]["id"], 2);
@@ -3283,6 +3430,7 @@ mod tests {
         assert_eq!(body["data"]["items"][1]["is_multi_key"], Value::Null);
         assert_eq!(body["data"]["items"][1]["multi_key_size"], Value::Null);
         assert_eq!(body["data"]["items"][1]["multi_key_mode"], Value::Null);
+        assert_eq!(body["data"]["items"][1]["disabled_key_count"], Value::Null);
     }
 
     #[tokio::test]
@@ -3434,6 +3582,12 @@ mod tests {
             success: true,
             response: None,
             error: None,
+            enable_all_attempted: false,
+            enable_all_success: None,
+            enable_all_http_status: None,
+            enable_all_count: None,
+            enable_all_attempts: 0,
+            enable_all_error: None,
             duration_ms: 1,
             created_at_ms: old,
         })

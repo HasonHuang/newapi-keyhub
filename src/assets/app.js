@@ -196,6 +196,7 @@ function showApp() {
     location.hash = '#/overview';
   }
   routeFromHash();
+  loadStatsQuietly();
   if (state.view !== 'channels' && state.view !== 'rules') {
     loadAuthorizations().catch(() => {});
   }
@@ -2000,8 +2001,32 @@ async function openRunDetail(runId) {
                     ${attempt.success ? '<span class="badge badge-success">成功</span>' : '<span class="badge badge-danger">失败</span>'}
                   </div>
                   <div class="attempt-meta">${formatNumber(attempt.key_count)} 个 Key · 尝试 ${attempt.attempts} 次 · ${esc(formatMillis(attempt.duration_ms))}${attempt.http_status ? ` · HTTP ${attempt.http_status}` : ''}</div>
+                  ${
+                    attempt.enable_all_attempted
+                      ? `<div class="attempt-meta attempt-enable-all">${
+                          attempt.enable_all_success
+                            ? `启用全部密钥${
+                                typeof attempt.enable_all_count === 'number'
+                                  ? ` · 清除 ${formatNumber(attempt.enable_all_count)} 个禁用状态`
+                                  : ''
+                              }`
+                            : `启用全部密钥失败${
+                                attempt.enable_all_http_status
+                                  ? ` · HTTP ${attempt.enable_all_http_status}`
+                                  : ''
+                              }`
+                        }</div>`
+                      : ''
+                  }
                   ${attempt.error ? `<div class="attempt-error">${esc(attempt.error)}</div>` : ''}
-                  ${attempt.response ? `<pre class="attempt-response">${esc(attempt.response)}</pre>` : ''}
+                  ${
+                    attempt.response
+                      ? `<details class="attempt-response-details">
+                          <summary>查看原始响应</summary>
+                          <pre class="attempt-response">${esc(attempt.response)}</pre>
+                        </details>`
+                      : ''
+                  }
                 </div>`,
               )
               .join('')}</div>`
@@ -2737,7 +2762,7 @@ function authorizationRow(item) {
       ? `<small>${formatNumber(item.disabled_rule_count)} 停用</small>`
       : '';
   return `<tr class="${stateClass}" role="row">
-    <td role="cell" data-label="渠道"><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${esc(channelCapabilityLabel(meta))}</small></div></td>
+    <td role="cell" data-label="渠道"><div class="row-primary"><strong>#${esc(item.channel_id)}${name}</strong><small class="channel-capability">${channelCapabilityHtml(meta)}</small></div></td>
     <td role="cell" data-label="规则"><div class="row-primary"><strong>${formatNumber(item.enabled_rule_count)} 启用</strong>${disabledRules}</div></td>
     <td role="cell" data-label="写入 Key"><div class="row-primary"><strong>${formatNumber(item.matching_key_count)}</strong>${item.key_mode ? `<small>${esc(channelSubscriptionCounts(item))}</small>` : ''}</div></td>
     <td role="cell" data-label="当前方式"><div class="row-primary">${keyModeChip(item.key_mode)}${!item.key_mode && item.preauthorize_key_mode ? `<small>预授权 ${keyModeText(item.preauthorize_key_mode)}</small>` : ''}</div></td>
@@ -2788,15 +2813,19 @@ function authorizationActions(item) {
   }
 
   const revoke = `<button type="button" class="btn btn-sm btn-danger-ghost" data-action="revoke" data-id="${escAttr(item.channel_id)}">撤销授权</button>`;
+  const view =
+    item.key_mode || item.preauthorize_key_mode
+      ? `<button type="button" class="btn btn-sm btn-ghost" data-action="view-auth" data-id="${escAttr(item.channel_id)}">查看授权</button>`
+      : '';
   if (item.approved) {
     const pushability = authorizationPushability(item);
     if (!pushability.pushable && item.key_mode && pushability.reason) {
       return `<div class="auth-actions">
         <span class="auth-reason">${esc(pushability.reason)}</span>
-        <span class="auth-action-pair"><a class="btn btn-sm btn-ghost" href="#/rules">查看规则</a>${revoke}</span>
+        <span class="auth-action-pair">${view}<a class="btn btn-sm btn-ghost" href="#/rules">查看规则</a>${revoke}</span>
       </div>`;
     }
-    return revoke;
+    return `<span class="auth-action-pair">${view}${revoke}</span>`;
   }
   return '<a class="btn btn-sm btn-ghost" href="#/rules">查看规则</a>';
 }
@@ -2837,14 +2866,67 @@ function previewChannelPushability(channel) {
   return channelPushability(channel.key_mode, count, channelById(channel.channel_id));
 }
 
-function channelCapabilityLabel(meta) {
-  if (!channelMetadataFresh() || !meta) return '模式未知';
+function authEnableAllHelp(mode) {
+  if (mode === 'append') {
+    return '追加的新 Key 默认启用。开启后，推送成功时调用一次“启用全部密钥”，同时恢复渠道内所有旧 Key，包括本服务未管理的 Key。只在这些禁用状态已经过时时开启。';
+  }
+  return '覆盖写入会替换全部 Key。NewAPI 按位置保存禁用状态，新 Key 会继承旧位置的禁用状态。开启后，推送成功时调用一次“启用全部密钥”，清除这些状态。';
+}
+
+function authEnableAllWarning(mode, checked, disabledCount) {
+  if (!checked && mode === 'replace' && disabledCount > 0) {
+    return warningNotice(['关闭后，新 Key 可能继承禁用状态。']);
+  }
+  if (checked && mode === 'append' && disabledCount > 0) {
+    return warningNotice([
+      `将清除 ${formatNumber(disabledCount)} 个禁用状态，包括本服务未管理的 Key。`,
+    ]);
+  }
+  return '';
+}
+
+function authEnableAllRow({ mode, checked, disabledCount, singleKey }) {
+  const help = authEnableAllHelp(mode);
+  const disabled = Boolean(singleKey);
+  return `<div class="check-row auth-enable-all${disabled ? ' is-disabled' : ''}">
+      <input
+        type="checkbox"
+        id="auth-enable-all"
+        ${checked && !disabled ? 'checked' : ''}
+        ${disabled ? 'disabled' : ''}
+        aria-describedby="auth-enable-all-desc"
+      >
+      <label for="auth-enable-all">推送后启用全部密钥</label>
+      ${ruleHelpButton(help)}
+      ${disabled ? '<span class="auth-enable-all-reason">单 Key 渠道不支持</span>' : ''}
+    </div>
+    <p id="auth-enable-all-desc" class="sr-only">${esc(help)}</p>
+    <div id="auth-enable-all-warning" class="auth-enable-all-warning">${authEnableAllWarning(mode, checked && !disabled, disabledCount)}</div>`;
+}
+
+function channelCapabilityParts(meta) {
+  if (!channelMetadataFresh() || !meta) return { text: '模式未知', disabled: 0 };
   if (meta.is_multi_key === true) {
     const size = Number(meta.multi_key_size);
-    return Number.isFinite(size) && size > 0 ? `多 Key · ${formatNumber(size)} 个 Key` : '多 Key';
+    const disabled = Math.max(0, Number(meta.disabled_key_count) || 0);
+    const text =
+      Number.isFinite(size) && size > 0 ? `多 Key · ${formatNumber(size)} 个 Key` : '多 Key';
+    return { text, disabled };
   }
-  if (meta.is_multi_key === false) return '单 Key';
-  return '模式未知';
+  if (meta.is_multi_key === false) return { text: '单 Key', disabled: 0 };
+  return { text: '模式未知', disabled: 0 };
+}
+
+function channelCapabilityLabel(meta) {
+  const { text, disabled } = channelCapabilityParts(meta);
+  return disabled > 0 ? `${text} · ${formatNumber(disabled)} 禁用` : text;
+}
+
+function channelCapabilityHtml(meta) {
+  const { text, disabled } = channelCapabilityParts(meta);
+  return disabled > 0
+    ? `${esc(text)} · <span class="key-disabled-count">${formatNumber(disabled)} 禁用</span>`
+    : esc(text);
 }
 
 function keyModeChip(mode) {
@@ -2924,6 +3006,8 @@ function handleChannelsTableClick(event) {
   if (!Number.isFinite(channelId) || channelId <= 0) return;
   if (button.dataset.action === 'authorize') {
     openChannelAuth(channelId);
+  } else if (button.dataset.action === 'view-auth') {
+    openChannelAuth(channelId, true);
   } else if (button.dataset.action === 'revoke') {
     revokeChannelAuth(channelId);
   }
@@ -2960,7 +3044,7 @@ async function revokeChannelAuth(channelId) {
   );
 }
 
-async function openChannelAuth(channelId) {
+async function openChannelAuth(channelId, editApproval = false) {
   let preview;
   try {
     preview = await adminApi('/push/preview');
@@ -2969,9 +3053,12 @@ async function openChannelAuth(channelId) {
     return;
   }
   const item = state.channelAuth.get(channelId) || null;
+  const editingApproval = Boolean(editApproval && item && item.approved);
   const previewChannel = (preview.channels || []).find((entry) => entry.channel_id === channelId);
   const preauthorization = !previewChannel;
-  const mode = previewChannel ? previewChannel.key_mode : item && item.preauthorize_key_mode;
+  const mode = previewChannel
+    ? previewChannel.key_mode
+    : item && (item.preauthorize_key_mode || (editingApproval ? item.approved_key_mode : null));
   if (!mode) {
     openModal({
       title: `渠道 #${channelId} 没有启用规则`,
@@ -2992,22 +3079,32 @@ async function openChannelAuth(channelId) {
   }
 
   const meta = state.channelMetaLoaded ? state.channelMeta.get(channelId) : null;
+  const disabledCount = Math.max(0, Number(meta && meta.disabled_key_count) || 0);
+  const singleKey = Boolean(meta && meta.is_multi_key === false);
+  const defaultEnableAll = mode === 'replace';
+  const storedEnableAll = previewChannel
+    ? previewChannel.enable_all_after_push
+    : item && item.enable_all_after_push;
+  const enableAllChecked =
+    typeof storedEnableAll === 'boolean' ? storedEnableAll : defaultEnableAll;
   const host = (preview.host || '').trim();
   const hostMissing = !state.channelAuthConfigured || !host;
   const enabledRules = (item ? item.rules || [] : []).filter((rule) => rule.enabled);
   const warningBlocks = [];
-  if (preauthorization) {
-    warningBlocks.push(PREAUTH_WARNINGS[mode] || PREAUTH_WARNINGS.replace);
-  } else {
-    if (mode === 'replace') {
-      warningBlocks.push(AUTH_WARNINGS.replace);
-      if (enabledRules.some((rule) => rule.key_mode === 'append')) {
-        warningBlocks.push(AUTH_WARNINGS.coverPriority);
+  if (!editingApproval) {
+    if (preauthorization) {
+      warningBlocks.push(PREAUTH_WARNINGS[mode] || PREAUTH_WARNINGS.replace);
+    } else {
+      if (mode === 'replace') {
+        warningBlocks.push(AUTH_WARNINGS.replace);
+        if (enabledRules.some((rule) => rule.key_mode === 'append')) {
+          warningBlocks.push(AUTH_WARNINGS.coverPriority);
+        }
       }
-    }
-    if (mode === 'append') warningBlocks.push(AUTH_WARNINGS.append);
-    if (previewChannel.requires_reauthorization) {
-      warningBlocks.push(AUTH_WARNINGS.reauthorization);
+      if (mode === 'append') warningBlocks.push(AUTH_WARNINGS.append);
+      if (previewChannel.requires_reauthorization) {
+        warningBlocks.push(AUTH_WARNINGS.reauthorization);
+      }
     }
   }
 
@@ -3030,10 +3127,14 @@ async function openChannelAuth(channelId) {
   const body = `<div class="notice notice-info">
       <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
       <p><strong>${
-        preauthorization
-          ? '提前授权后，服务可以在后续推送中写入这个渠道的 Key。'
-          : '授权后，服务可以在推送中写入这个渠道的 Key。'
-      }</strong>授权按 Host + 渠道记录，长期有效，直到撤销或 Host 变更。授权不会立即推送。</p>
+        editingApproval
+          ? '修改授权设置不会立即推送。'
+          : preauthorization
+            ? '提前授权后，服务可以在后续推送中写入这个渠道的 Key。'
+            : '授权后，服务可以在推送中写入这个渠道的 Key。'
+      }</strong>授权按 Host + 渠道记录，长期有效，直到撤销或 Host 变更。${
+        editingApproval ? '' : '授权不会立即推送。'
+      }</p>
     </div>
     ${
       hostMissing
@@ -3044,15 +3145,12 @@ async function openChannelAuth(channelId) {
         : ''
     }
     <dl class="mini-list auth-scope-list">
-      <div><dt>${preauthorization ? '预授权方式' : '当前写入方式'}</dt><dd>${keyModeChip(mode)}</dd></div>
+      <div><dt>${editingApproval ? '授权方式' : preauthorization ? '预授权方式' : '当前写入方式'}</dt><dd>${keyModeChip(mode)}</dd></div>
       ${item && item.approved_key_mode ? `<div><dt>已授权方式</dt><dd>${keyModeChip(item.approved_key_mode)}</dd></div>` : ''}
+      <div><dt>渠道 Key 状态</dt><dd>${channelCapabilityHtml(meta)}</dd></div>
       <div><dt>授权范围</dt><dd class="mono">${esc(host || '未配置')} + 渠道 #${esc(channelId)}</dd></div>
     </dl>
-    ${
-      previewChannel
-        ? `<p class="modal-help">${esc(channelLedgerText(previewChannel))}</p>`
-        : '<p class="modal-help">当前没有匹配 Key。提前授权不会立即推送；后续匹配 Key 到达后，按预授权方式参与推送。</p>'
-    }
+    ${authEnableAllRow({ mode, checked: enableAllChecked, disabledCount, singleKey })}
     ${warningBlocks.map(warningNotice).join('')}
     <h3 class="section-title">启用规则</h3>
     ${
@@ -3060,7 +3158,11 @@ async function openChannelAuth(channelId) {
         ? `<ul class="auth-rule-list">${ruleItems}</ul>`
         : '<p class="modal-help">没有启用的规则。</p>'
     }
-    <h3 class="section-title">${preauthorization ? '匹配 Key' : '写入 Key'}（${formatNumber(keys.length)} 个）</h3>
+    <h3 class="section-title">${preauthorization ? '匹配 Key' : '写入 Key'}（${formatNumber(keys.length)} 个）${
+      previewChannel && channelLedgerText(previewChannel)
+        ? ruleHelpButton(channelLedgerText(previewChannel))
+        : ''
+    }</h3>
     ${
       keys.length
         ? `<div class="preview-channel">
@@ -3079,17 +3181,24 @@ async function openChannelAuth(channelId) {
   const actions = [{ label: '取消', variant: 'ghost' }];
   if (!hostMissing) {
     actions.push({
-      label: preauthorization
-        ? '提前授权'
-        : previewChannel.requires_reauthorization
-          ? '重新授权'
-          : '授权渠道',
+      label: editingApproval
+        ? '保存'
+        : preauthorization
+          ? '提前授权'
+          : previewChannel.requires_reauthorization
+            ? '重新授权'
+            : '授权渠道',
       variant: 'primary',
       onClick: async () => {
+        const enableAllInput = $('#auth-enable-all');
+        const payload = { expected_host: host, expected_key_mode: mode };
+        if (enableAllInput && !enableAllInput.disabled) {
+          payload.enable_all_after_push = enableAllInput.checked;
+        }
         try {
           await adminApi(`/channels/${channelId}/approval`, {
             method: 'PUT',
-            body: { expected_host: host, expected_key_mode: mode },
+            body: payload,
           });
         } catch (err) {
           const stale =
@@ -3119,11 +3228,13 @@ async function openChannelAuth(channelId) {
         }
         await loadStatsQuietly();
         if (state.view === 'rules') renderRules();
-        const saved = preauthorization
-          ? `渠道 #${channelId} 已提前授权。`
-          : previewChannel.requires_reauthorization
-            ? `渠道 #${channelId} 已重新授权。`
-            : `渠道 #${channelId} 已授权。`;
+        const saved = editingApproval
+          ? `渠道 #${channelId} 授权设置已保存。`
+          : preauthorization
+            ? `渠道 #${channelId} 已提前授权。`
+            : previewChannel.requires_reauthorization
+              ? `渠道 #${channelId} 已重新授权。`
+              : `渠道 #${channelId} 已授权。`;
         toast(
           refreshFailed ? `${saved} 但刷新失败，页面可能不是最新。请手动刷新。` : saved,
           refreshFailed ? 'warning' : 'success',
@@ -3135,12 +3246,27 @@ async function openChannelAuth(channelId) {
 
   const channelName = meta && meta.name ? ` · ${meta.name}` : '';
   openModal({
-    title: preauthorization
-      ? `渠道 #${channelId} 提前授权`
-      : `渠道 #${channelId}${channelName} 授权`,
+    title: editingApproval
+      ? `渠道 #${channelId}${channelName} 授权设置`
+      : preauthorization
+        ? `渠道 #${channelId} 提前授权`
+        : `渠道 #${channelId}${channelName} 授权`,
     body,
     actions,
   });
+  const enableAllInput = $('#auth-enable-all');
+  if (enableAllInput) {
+    enableAllInput.addEventListener('change', () => {
+      const warning = $('#auth-enable-all-warning');
+      if (warning) {
+        warning.innerHTML = authEnableAllWarning(
+          mode,
+          enableAllInput.checked,
+          disabledCount,
+        );
+      }
+    });
+  }
 }
 
 /* ---------- Push preview and trigger ---------- */
@@ -3989,19 +4115,19 @@ function bindStaticEvents() {
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') hideKeyTooltip();
   });
-  $('#modal-body').addEventListener('pointerover', (event) => {
+  document.addEventListener('pointerover', (event) => {
     const help = event.target.closest('.field-help');
     if (help) showHelpTooltip(help);
   });
-  $('#modal-body').addEventListener('pointerout', (event) => {
+  document.addEventListener('pointerout', (event) => {
     if (event.pointerType === 'touch') return;
     if (event.target.closest('.field-help')) hideHelpTooltip();
   });
-  $('#modal-body').addEventListener('focusin', (event) => {
+  document.addEventListener('focusin', (event) => {
     const help = event.target.closest('.field-help');
     if (help) showHelpTooltip(help);
   });
-  $('#modal-body').addEventListener('focusout', (event) => {
+  document.addEventListener('focusout', (event) => {
     if (event.target.closest('.field-help')) hideHelpTooltip();
   });
   window.addEventListener('scroll', hideHelpTooltip, true);

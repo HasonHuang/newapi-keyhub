@@ -182,6 +182,20 @@ docker build -t newapi-keyhub:local .
 
 ## 从旧版本升级
 
+### 0.8.0：推送后启用全部密钥
+
+数据库自动升级到 v7。升级后：
+
+- 覆盖授权默认开启 `enable_all_after_push`。下一次覆盖推送会调用一次 NewAPI 的“启用全部密钥”，修复按位置继承的禁用状态。
+- 追加授权默认关闭。行为不变。
+- 授权 API 新增可选字段 `enable_all_after_push`。
+- 运行详情新增启用全部结果。
+- 管理台说明文字改为 `?` 帮助图标。
+
+如果你不想让服务修改 Key 状态，可在渠道授权的“查看授权”中关闭“推送后启用全部密钥”。
+
+详见 [ADR 0015](docs/adr/0015-enable-all-keys-after-push.md)。
+
 ### 0.7.0：订阅改名（破坏性）
 
 0.7.0 把“来源”改为“订阅”。数据库自动升级到 v6。迁移保留数据，并重命名表、列、索引和设置键。
@@ -526,8 +540,20 @@ final = R ∪ A
 - `replace` 只更新 Key 和 `channel_info.multi_key_size`，不会清空类型、模型、分组等字段。
 - `append` 保留现有 Key。重复 Key 不增加数量。
 - NewAPI 不会自动开启多 Key 模式。
-- `multi_key_status_list` 按下标保留。替换后，新 Key 可能继承旧下标的禁用状态。排障时请检查。
+- `multi_key_status_list` 按下标保留。替换后，新 Key 可能继承旧下标的禁用状态。本服务按渠道授权调用“启用全部密钥”，见下文。
 - 单 Key 渠道的追加在推送预检被拒绝。规则编辑器也禁用追加。
+
+启用全部密钥：
+
+- 每个渠道授权保存 `enable_all_after_push`。默认值：覆盖开启，追加关闭。
+- 写入成功后，服务按以下条件调用一次 `POST /api/channel/multi_key/manage`，action 为 `enable_all_keys`：
+  - 授权开启了 `enable_all_after_push`。
+  - 渠道是多 Key 渠道。
+  - 预检发现禁用 Key，或 NewAPI 没有返回状态表。
+- 追加模式默认不调用。追加的新 Key 默认启用；旧 Key 的禁用状态保留。
+- 追加模式开启后，会恢复渠道内所有 Key，包括本服务未管理的 Key。
+- 调用失败时，该渠道记为失败。错误写明“Key 已写入，但启用全部密钥失败”。
+- 运行详情分开显示 Key 写入结果和启用全部结果。`enable_all_count` 是清除的禁用状态数量。
 
 ## 管理 API 摘要
 
@@ -549,19 +575,20 @@ final = R ∪ A
 | `POST /api/admin/rules/batch` | 批量创建规则。body 使用 `models` 数组；为每个模型创建一条规则，跳过已存在的组合。 |
 | `PUT /api/admin/rules/{id}/batch` | 批量更新规则。当前规则改为 `models` 第一项；其余模型创建为新规则。 |
 | `PUT/DELETE /api/admin/rules/{id}` | 修改/删除规则。 |
-| `GET /api/admin/newapi/channels` | NewAPI 渠道列表。含 `is_multi_key`、`multi_key_size`、`multi_key_mode`。 |
+| `GET /api/admin/newapi/channels` | NewAPI 渠道列表。含 `is_multi_key`、`multi_key_size`、`multi_key_mode`、`disabled_key_count`。 |
 | `GET/PUT /api/admin/schedules` | 读取/保存调度。 |
 | `GET /api/admin/runs` | 推送记录。 |
-| `GET /api/admin/runs/{id}` | 推送详情与渠道结果。 |
-| `GET /api/admin/push/preview` | 推送预览。含授权状态、当前写入方式、`replace_key_count`、`append_key_count`、`matching_key_count`、重新授权标记。 |
+| `GET /api/admin/runs/{id}` | 推送详情与渠道结果。渠道结果含 `enable_all_attempted`、`enable_all_success`、`enable_all_http_status`、`enable_all_count`、`enable_all_attempts`、`enable_all_error`。 |
+| `GET /api/admin/push/preview` | 推送预览。含授权状态、当前写入方式、`enable_all_after_push`、`replace_key_count`、`append_key_count`、`matching_key_count`、重新授权标记。 |
 | `POST /api/admin/push` | 推送。body 为空或 `{"confirm_channels":[]}`。非空 `confirm_channels` 返回 400 `confirm_channels_removed`。 |
-| `GET /api/admin/channels/authorizations` | 渠道授权列表与互斥状态汇总。含 `replace_key_count`、`append_key_count`、`matching_key_count`、`preauthorize_key_mode`。 |
-| `PUT /api/admin/channels/{id}/approval` | 授权指定渠道。body `{"expected_host":"...","expected_key_mode":"replace"}`。两个字段必填。没有匹配 Key 时也可提前授权；方式由启用规则推导。 |
+| `GET /api/admin/channels/authorizations` | 渠道授权列表与互斥状态汇总。含 `enable_all_after_push`、`replace_key_count`、`append_key_count`、`matching_key_count`、`preauthorize_key_mode`。 |
+| `PUT /api/admin/channels/{id}/approval` | 授权指定渠道。body `{"expected_host":"...","expected_key_mode":"replace","enable_all_after_push":true}`。前两个字段必填。`enable_all_after_push` 可选；缺省时覆盖为 `true`，追加为 `false`。没有匹配 Key 时也可提前授权；方式由启用规则推导。 |
 | `DELETE /api/admin/channels/{id}/approval` | 撤销授权。 |
 
 授权接口错误码：
 
 - 400 `invalid_expected_key_mode`：`expected_key_mode` 缺失、空值或非法。
+- 400 `bad_request`：`enable_all_after_push` 不是布尔值。响应 `field` 为 `enable_all_after_push`。
 - 409 `host_changed`：Host 已变化。
 - 409 `key_mode_changed`：当前写入方式已变化。响应包含当前模式。
 - 409 `channel_not_in_plan`：渠道没有启用规则。
@@ -689,6 +716,8 @@ POST /api/v1/keys
 - [ADR 0011：规则写入方式与渠道授权](docs/adr/0011-rule-key-mode-and-channel-authorization.md)
 - [ADR 0012：推送历史保留与数据库清理](docs/adr/0012-push-history-retention.md)
 - [ADR 0013：客户端拉取式主动采集](docs/adr/0013-client-pull-collection.md)
+- [ADR 0014：业务术语改为订阅与 API v6](docs/adr/0014-subscription-terminology-and-api-v6.md)
+- [ADR 0015：推送后启用全部密钥](docs/adr/0015-enable-all-keys-after-push.md)
 
 ## 已知限制
 

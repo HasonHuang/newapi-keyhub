@@ -262,3 +262,25 @@ async fn collect_js_is_served() {
     let text = std::str::from_utf8(&body).expect("utf-8 body");
     assert!(text.contains("mountClients"));
 }
+
+#[test]
+fn app_js_has_enable_all_key_control() {
+    assert!(assets::APP_JS.contains("推送后启用全部密钥"));
+    assert!(assets::APP_JS.contains("enable_all_after_push"));
+    assert!(assets::APP_JS.contains("auth-enable-all"));
+    assert!(assets::APP_JS.contains("查看授权"));
+}
+
+#[test]
+fn style_css_has_enable_all_control_styles() {
+    assert!(assets::STYLE_CSS.contains(".auth-enable-all"));
+    assert!(assets::STYLE_CSS.contains(".auth-enable-all-warning"));
+}
+
+#[test]
+fn index_html_uses_help_icons_for_long_explanations() {
+    assert!(assets::INDEX_HTML.contains("规则只决定写入方式，不授权渠道。"));
+    assert!(assets::INDEX_HTML.contains("授权不按规则记录。授权不会立即推送。"));
+    assert!(assets::INDEX_HTML.contains("规则说明"));
+    assert!(assets::INDEX_HTML.contains("授权说明"));
+}

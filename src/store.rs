@@ -15,7 +15,7 @@ use crate::model::{
 use crate::validation::{NormalizedIngest, RuleBatchInput, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
 pub const SETTING_PUSH_HISTORY_RETENTION: &str = "push_history_retention";
@@ -310,6 +310,30 @@ CREATE INDEX ix_collect_batch_schedules_enabled
     ON collect_batch_schedules(enabled);
 "#;
 
+const SCHEMA_V7: &str = r#"
+ALTER TABLE channel_approvals
+ADD COLUMN enable_all_after_push INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE channel_approvals
+ADD COLUMN enable_all_key_mode TEXT NOT NULL DEFAULT 'replace'
+CHECK (enable_all_key_mode IN ('replace', 'append'));
+UPDATE channel_approvals
+SET enable_all_after_push = 1
+WHERE approved_key_mode = 'replace';
+
+ALTER TABLE push_attempts
+ADD COLUMN enable_all_attempted INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE push_attempts
+ADD COLUMN enable_all_success INTEGER;
+ALTER TABLE push_attempts
+ADD COLUMN enable_all_http_status INTEGER;
+ALTER TABLE push_attempts
+ADD COLUMN enable_all_count INTEGER;
+ALTER TABLE push_attempts
+ADD COLUMN enable_all_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE push_attempts
+ADD COLUMN enable_all_error TEXT;
+"#;
+
 #[derive(Debug, Clone, Default)]
 pub struct KeyFilter {
     pub status: Option<KeyStatus>,
@@ -328,6 +352,12 @@ pub struct NewPushAttempt<'a> {
     pub success: bool,
     pub response: Option<&'a str>,
     pub error: Option<&'a str>,
+    pub enable_all_attempted: bool,
+    pub enable_all_success: Option<bool>,
+    pub enable_all_http_status: Option<i64>,
+    pub enable_all_count: Option<i64>,
+    pub enable_all_attempts: i64,
+    pub enable_all_error: Option<&'a str>,
     pub duration_ms: i64,
     pub created_at_ms: i64,
 }
@@ -1032,8 +1062,10 @@ impl Db {
         conn.execute(
             "INSERT INTO push_attempts
                 (run_id, channel_id, key_count, attempts, http_status, success,
-                 response, error, duration_ms, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 response, error, enable_all_attempted, enable_all_success,
+                 enable_all_http_status, enable_all_count, enable_all_attempts,
+                 enable_all_error, duration_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 attempt.run_id,
                 attempt.channel_id,
@@ -1043,6 +1075,12 @@ impl Db {
                 i64::from(attempt.success),
                 attempt.response,
                 attempt.error,
+                i64::from(attempt.enable_all_attempted),
+                attempt.enable_all_success.map(i64::from),
+                attempt.enable_all_http_status,
+                attempt.enable_all_count,
+                attempt.enable_all_attempts,
+                attempt.enable_all_error,
                 attempt.duration_ms,
                 attempt.created_at_ms
             ],
@@ -1271,6 +1309,7 @@ impl Db {
         if channel_ids.is_empty() {
             return Ok(());
         }
+        let enable_all = mode == KeyMode::Replace;
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seen = HashSet::new();
@@ -1279,12 +1318,22 @@ impl Db {
                 continue;
             }
             tx.execute(
-                "INSERT INTO channel_approvals (channel_id, approved_at_ms, approved_key_mode)
-                 VALUES (?1, ?2, ?3)
+                "INSERT INTO channel_approvals
+                    (channel_id, approved_at_ms, approved_key_mode,
+                     enable_all_after_push, enable_all_key_mode)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(channel_id) DO UPDATE SET
                      approved_at_ms = excluded.approved_at_ms,
-                     approved_key_mode = excluded.approved_key_mode",
-                params![channel_id, now_ms, mode.as_str()],
+                     approved_key_mode = excluded.approved_key_mode,
+                     enable_all_after_push = excluded.enable_all_after_push,
+                     enable_all_key_mode = excluded.enable_all_key_mode",
+                params![
+                    channel_id,
+                    now_ms,
+                    mode.as_str(),
+                    i64::from(enable_all),
+                    mode.as_str()
+                ],
             )?;
         }
         tx.commit()?;
@@ -1302,6 +1351,7 @@ impl Db {
         channel_id: i64,
         expected_host: &str,
         expected_mode: KeyMode,
+        enable_all_after_push: bool,
         now_ms: i64,
     ) -> Result<ChannelApproval> {
         let mut conn = self.lock();
@@ -1378,12 +1428,22 @@ impl Db {
         };
 
         tx.execute(
-            "INSERT INTO channel_approvals (channel_id, approved_at_ms, approved_key_mode)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO channel_approvals
+                (channel_id, approved_at_ms, approved_key_mode,
+                 enable_all_after_push, enable_all_key_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(channel_id) DO UPDATE SET
                  approved_at_ms = excluded.approved_at_ms,
-                 approved_key_mode = excluded.approved_key_mode",
-            params![channel_id, now_ms, effective_mode.as_str()],
+                 approved_key_mode = excluded.approved_key_mode,
+                 enable_all_after_push = excluded.enable_all_after_push,
+                 enable_all_key_mode = excluded.enable_all_key_mode",
+            params![
+                channel_id,
+                now_ms,
+                effective_mode.as_str(),
+                i64::from(enable_all_after_push),
+                mode.as_str()
+            ],
         )?;
         let approval = tx.query_row(
             "SELECT * FROM channel_approvals WHERE channel_id = ?1",
@@ -1516,6 +1576,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         migrate_v6(&tx)?;
         tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+
+    let version = read_user_version(conn)?;
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V7)?;
+        tx.pragma_update(None, "user_version", 7)?;
         tx.commit()?;
     }
 
@@ -1826,6 +1894,8 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushRun> {
 
 fn map_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushAttempt> {
     let success: i64 = row.get("success")?;
+    let enable_all_attempted: i64 = row.get("enable_all_attempted")?;
+    let enable_all_success: Option<i64> = row.get("enable_all_success")?;
     Ok(PushAttempt {
         id: row.get("id")?,
         run_id: row.get("run_id")?,
@@ -1836,6 +1906,12 @@ fn map_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushAttempt> {
         success: success != 0,
         response: row.get("response")?,
         error: row.get("error")?,
+        enable_all_attempted: enable_all_attempted != 0,
+        enable_all_success: enable_all_success.map(|value| value != 0),
+        enable_all_http_status: row.get("enable_all_http_status")?,
+        enable_all_count: row.get("enable_all_count")?,
+        enable_all_attempts: row.get("enable_all_attempts")?,
+        enable_all_error: row.get("enable_all_error")?,
         duration_ms: row.get("duration_ms")?,
         created_at_ms: row.get("created_at_ms")?,
     })
@@ -1843,10 +1919,14 @@ fn map_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushAttempt> {
 
 fn map_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelApproval> {
     let approved_key_mode: String = row.get("approved_key_mode")?;
+    let enable_all_after_push: i64 = row.get("enable_all_after_push")?;
+    let enable_all_key_mode: String = row.get("enable_all_key_mode")?;
     Ok(ChannelApproval {
         channel_id: row.get("channel_id")?,
         approved_at_ms: row.get("approved_at_ms")?,
         approved_key_mode: KeyMode::parse(&approved_key_mode).unwrap_or(KeyMode::Replace),
+        enable_all_after_push: enable_all_after_push != 0,
+        enable_all_key_mode: KeyMode::parse(&enable_all_key_mode).unwrap_or(KeyMode::Replace),
     })
 }
 
@@ -2195,6 +2275,24 @@ mod tests {
                 id INTEGER PRIMARY KEY, kind TEXT NOT NULL, detail TEXT NOT NULL
             );
             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE channel_approvals (
+                channel_id INTEGER PRIMARY KEY,
+                approved_at_ms INTEGER NOT NULL,
+                approved_key_mode TEXT NOT NULL DEFAULT 'replace'
+            );
+            CREATE TABLE push_attempts (
+                id INTEGER PRIMARY KEY,
+                run_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                key_count INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 1,
+                http_status INTEGER,
+                success INTEGER NOT NULL,
+                response TEXT,
+                error TEXT,
+                duration_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
 
             INSERT INTO api_keys VALUES
                 (1, 'legacy', 'm', '["m"]', 'sk', 'active', 1);
@@ -2220,7 +2318,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, SCHEMA_VERSION);
         assert!(column_exists(&conn, "api_keys", "subscription").unwrap());
         assert!(column_exists(&conn, "channel_rules", "subscription").unwrap());
         assert!(table_exists(&conn, "collect_subscriptions").unwrap());
@@ -2789,6 +2887,12 @@ mod tests {
             success: true,
             response: Some(r#"{"success":true}"#),
             error: None,
+            enable_all_attempted: false,
+            enable_all_success: None,
+            enable_all_http_status: None,
+            enable_all_count: None,
+            enable_all_attempts: 0,
+            enable_all_error: None,
             duration_ms: 12,
             created_at_ms: 1_100,
         })
@@ -2802,6 +2906,12 @@ mod tests {
             success: false,
             response: Some("server error"),
             error: Some("HTTP 500"),
+            enable_all_attempted: false,
+            enable_all_success: None,
+            enable_all_http_status: None,
+            enable_all_count: None,
+            enable_all_attempts: 0,
+            enable_all_error: None,
             duration_ms: 20,
             created_at_ms: 1_200,
         })
@@ -2845,6 +2955,12 @@ mod tests {
             success: true,
             response: None,
             error: None,
+            enable_all_attempted: false,
+            enable_all_success: None,
+            enable_all_http_status: None,
+            enable_all_count: None,
+            enable_all_attempts: 0,
+            enable_all_error: None,
             duration_ms: 1,
             created_at_ms: started_at_ms,
         })
@@ -3088,6 +3204,58 @@ mod tests {
     }
 
     #[test]
+    fn approvals_default_enable_all_by_key_mode() {
+        let db = db();
+        db.approve_channels(&[2], KeyMode::Replace, 1_000).unwrap();
+        db.approve_channels(&[3], KeyMode::Append, 1_000).unwrap();
+
+        let approvals = db.approved_channels().unwrap();
+        let replace = approvals
+            .iter()
+            .find(|approval| approval.channel_id == 2)
+            .unwrap();
+        assert!(replace.enable_all_after_push);
+        assert_eq!(replace.enable_all_key_mode, KeyMode::Replace);
+
+        let append = approvals
+            .iter()
+            .find(|approval| approval.channel_id == 3)
+            .unwrap();
+        assert!(!append.enable_all_after_push);
+        assert_eq!(append.enable_all_key_mode, KeyMode::Append);
+    }
+
+    #[test]
+    fn checked_approval_stores_an_explicit_enable_all_value() {
+        let db = db();
+        db.set_setting(SETTING_NEWAPI_HOST, "https://newapi.example")
+            .unwrap();
+        db.create_rule(rule("src", "m1", 2), 1_000).unwrap();
+
+        let approval = db
+            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, false, 2_000)
+            .unwrap();
+        assert_eq!(approval.approved_key_mode, KeyMode::Replace);
+        assert!(!approval.enable_all_after_push);
+        assert_eq!(approval.enable_all_key_mode, KeyMode::Replace);
+        assert!(!approval.enable_all_for(KeyMode::Replace));
+    }
+
+    #[test]
+    fn approval_enable_all_falls_back_to_the_current_mode() {
+        let approval = ChannelApproval {
+            channel_id: 2,
+            approved_at_ms: 1_000,
+            approved_key_mode: KeyMode::Replace,
+            enable_all_after_push: true,
+            enable_all_key_mode: KeyMode::Replace,
+        };
+
+        assert!(approval.enable_all_for(KeyMode::Replace));
+        assert!(!approval.enable_all_for(KeyMode::Append));
+    }
+
+    #[test]
     fn plan_snapshot_reads_keys_rules_and_approvals_once() {
         let db = db();
         db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
@@ -3112,7 +3280,7 @@ mod tests {
         db.create_rule(rule("src", "m1", 2), 1_000).unwrap();
 
         let approval = db
-            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, 2_000)
+            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, true, 2_000)
             .unwrap();
         assert_eq!(approval.approved_key_mode, KeyMode::Replace);
 
@@ -3121,7 +3289,7 @@ mod tests {
         db.create_rule(append_rule, 1_000).unwrap();
 
         let error = db
-            .approve_channel_checked(3, "https://newapi.example", KeyMode::Replace, 3_000)
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Replace, true, 3_000)
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<ApprovalConflict>(),
@@ -3129,7 +3297,7 @@ mod tests {
         );
 
         let approval = db
-            .approve_channel_checked(3, "https://newapi.example", KeyMode::Append, 4_000)
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Append, false, 4_000)
             .unwrap();
         assert_eq!(approval.approved_key_mode, KeyMode::Append);
     }
@@ -3143,7 +3311,7 @@ mod tests {
         let stored_rule = db.create_rule(rule("src", "m1", 2), 1_000).unwrap();
 
         let approval = db
-            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, 2_000)
+            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, true, 2_000)
             .unwrap();
         assert_eq!(approval.channel_id, 2);
         assert_eq!(approval.approved_at_ms, 2_000);
@@ -3151,7 +3319,7 @@ mod tests {
 
         // A host mismatch returns a typed conflict and keeps the old approval.
         let error = db
-            .approve_channel_checked(2, "https://other.example", KeyMode::Replace, 3_000)
+            .approve_channel_checked(2, "https://other.example", KeyMode::Replace, true, 3_000)
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<ApprovalConflict>(),
@@ -3161,7 +3329,7 @@ mod tests {
 
         // A channel without enabled rules is rejected and not stored.
         let error = db
-            .approve_channel_checked(9, "https://newapi.example", KeyMode::Replace, 3_000)
+            .approve_channel_checked(9, "https://newapi.example", KeyMode::Replace, true, 3_000)
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<ApprovalConflict>(),
@@ -3177,7 +3345,7 @@ mod tests {
 
         // A mode mismatch returns the current mode and keeps the old approval.
         let error = db
-            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, 5_000)
+            .approve_channel_checked(2, "https://newapi.example", KeyMode::Replace, true, 5_000)
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<ApprovalConflict>(),
@@ -3187,7 +3355,7 @@ mod tests {
 
         // An existing replace approval does not downgrade to append.
         let approval = db
-            .approve_channel_checked(2, "https://newapi.example/", KeyMode::Append, 6_000)
+            .approve_channel_checked(2, "https://newapi.example/", KeyMode::Append, false, 6_000)
             .unwrap();
         assert_eq!(approval.approved_key_mode, KeyMode::Replace);
         assert_eq!(approval.approved_at_ms, 6_000);
@@ -3206,7 +3374,7 @@ mod tests {
             )
             .unwrap();
         let approval = db
-            .approve_channel_checked(3, "https://newapi.example", KeyMode::Append, 7_000)
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Append, false, 7_000)
             .unwrap();
         assert_eq!(approval.approved_key_mode, KeyMode::Append);
 
@@ -3214,7 +3382,7 @@ mod tests {
         upgrade.key_mode = KeyMode::Replace;
         db.update_rule(other.id, upgrade, 8_000).unwrap().unwrap();
         let approval = db
-            .approve_channel_checked(3, "https://newapi.example", KeyMode::Replace, 9_000)
+            .approve_channel_checked(3, "https://newapi.example", KeyMode::Replace, true, 9_000)
             .unwrap();
         assert_eq!(approval.approved_key_mode, KeyMode::Replace);
     }

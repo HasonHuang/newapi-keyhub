@@ -1,6 +1,6 @@
 [package]
 name = "newapi-keyhub"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "API key collection and NewAPI distribution service"
 license = "MIT"

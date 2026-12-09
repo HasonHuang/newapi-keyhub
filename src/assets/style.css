@@ -2756,6 +2756,21 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 
+.attempt-response-details {
+  margin-top: 6px;
+}
+
+.attempt-response-details summary {
+  width: fit-content;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.attempt-response-details[open] summary {
+  margin-bottom: 4px;
+}
+
 .run-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2855,6 +2870,59 @@ textarea:disabled {
 .check-row small {
   color: var(--text-subtle);
   font-size: 12px;
+}
+
+.channel-capability .key-disabled-count,
+.key-disabled-count {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.auth-enable-all {
+  cursor: default;
+  align-items: center;
+}
+
+.auth-enable-all input {
+  margin-top: 0;
+}
+
+.auth-enable-all label {
+  flex: 0 0 auto;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.auth-enable-all .field-help {
+  position: relative;
+}
+
+.auth-enable-all .field-help::after {
+  content: "";
+  position: absolute;
+  inset: -12px;
+}
+
+.auth-enable-all.is-disabled {
+  opacity: 0.7;
+}
+
+.auth-enable-all.is-disabled label {
+  cursor: default;
+}
+
+.auth-enable-all-reason {
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
+.auth-enable-all-warning:not(:empty) {
+  margin-top: 8px;
+}
+
+.attempt-enable-all {
+  color: var(--text-muted);
 }
 
 .clipboard-helper {
@@ -4152,13 +4220,7 @@ textarea:disabled {
   }
 
   .auth-tabs {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .auth-tabs::-webkit-scrollbar {
-    display: none;
+    flex-wrap: wrap;
   }
 
   #view-channels .data-table {

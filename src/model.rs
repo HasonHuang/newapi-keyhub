@@ -188,6 +188,23 @@ pub struct ChannelApproval {
     pub channel_id: i64,
     pub approved_at_ms: i64,
     pub approved_key_mode: KeyMode,
+    pub enable_all_after_push: bool,
+    /// The write mode this choice was made for.
+    pub enable_all_key_mode: KeyMode,
+}
+
+impl ChannelApproval {
+    /// Effective enable-all setting for one push mode.
+    ///
+    /// A stored choice applies only to the mode it was made for. Other modes
+    /// fall back to the safe default: replace enables all, append does not.
+    pub fn enable_all_for(&self, mode: KeyMode) -> bool {
+        if self.enable_all_key_mode == mode {
+            self.enable_all_after_push
+        } else {
+            mode == KeyMode::Replace
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +233,12 @@ pub struct PushAttempt {
     pub success: bool,
     pub response: Option<String>,
     pub error: Option<String>,
+    pub enable_all_attempted: bool,
+    pub enable_all_success: Option<bool>,
+    pub enable_all_http_status: Option<i64>,
+    pub enable_all_count: Option<i64>,
+    pub enable_all_attempts: i64,
+    pub enable_all_error: Option<String>,
     pub duration_ms: i64,
     pub created_at_ms: i64,
 }

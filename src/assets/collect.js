@@ -498,7 +498,6 @@ async function mountClients(root) {
 
   const toolbar = collectEl('div', 'toolbar');
   const toolbarFields = collectEl('div', 'toolbar-fields');
-  toolbarFields.append(collectEl('p', 'muted', '管理主动采集客户端、令牌与订阅。'));
   const toolbarActions = collectEl('div', 'toolbar-actions');
   const createButton = collectButton('新增客户端', 'btn-primary', 'i-plus', () => {
     collectCreateDialog(refresh);
@@ -515,7 +514,7 @@ async function mountClients(root) {
   const panelHead = collectEl('header', 'panel-head');
   const heading = collectEl('div');
   const countLabel = collectEl('p', '', '加载中…');
-  heading.append(collectEl('h2', '', '采集客户端'), countLabel);
+  heading.append(collectEl('h2', '', '客户端列表'), countLabel);
   panelHead.append(heading);
 
   const scroll = collectEl('div', 'table-scroll');
@@ -1300,7 +1299,7 @@ async function mountBatches(root) {
 
   /* ----- Collection batch panel ----- */
 
-  const batchPanel = collectPanel('采集批次', '显示手动发起和定时采集创建的批次。', [
+  const batchPanel = collectPanel('批次记录', '显示手动发起和定时采集创建的批次。', [
     collectButton('新增批次', 'btn-primary', 'i-plus', openBatchForm),
   ]);
 
