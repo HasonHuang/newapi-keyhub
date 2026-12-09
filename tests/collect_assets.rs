@@ -14,6 +14,7 @@ fn test_app() -> axum::Router {
     let db = Db::in_memory().expect("in-memory db");
     let config = Config {
         bind_addr: "127.0.0.1:0".into(),
+        base_path: String::new(),
         database_path: ":memory:".into(),
         push_schedules: vec!["00:00:00".into()],
         newapi_timeout_secs: 5,
@@ -28,7 +29,8 @@ fn test_app() -> axum::Router {
 fn index_has_collect_nav_and_script() {
     assert!(assets::INDEX_HTML.contains("data-view=\"collect-clients\""));
     assert!(assets::INDEX_HTML.contains("data-view=\"collect-batches\""));
-    assert!(assets::INDEX_HTML.contains("/static/collect.js"));
+    assert!(assets::INDEX_HTML.contains("static/collect.js"));
+    assert!(!assets::INDEX_HTML.contains("/static/"));
 }
 
 #[test]
@@ -124,8 +126,8 @@ fn collect_js_does_not_probe_modal_open_for_token_handoff() {
 
 #[test]
 fn index_loads_app_js_before_collect_js_with_defer() {
-    let app_tag = "<script src=\"/static/app.js\" defer></script>";
-    let collect_tag = "<script src=\"/static/collect.js\" defer></script>";
+    let app_tag = "<script src=\"static/app.js\" defer></script>";
+    let collect_tag = "<script src=\"static/collect.js\" defer></script>";
     let app_pos = assets::INDEX_HTML.find(app_tag).expect("app.js script tag");
     let collect_pos = assets::INDEX_HTML
         .find(collect_tag)

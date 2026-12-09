@@ -175,7 +175,7 @@ docker build -t newapi-keyhub:local .
 ### 注意事项
 
 - `dist/` 和 `target/` 已在 `.gitignore` 中。产物不进版本库。
-- 运行时配置全部来自环境变量：`BIND_ADDR`、`DATABASE_PATH`、`ADMIN_CREDENTIALS_PATH`、`TZ`。详见[配置](#配置)。
+- 运行时配置全部来自环境变量：`BIND_ADDR`、`BASE_PATH`、`DATABASE_PATH`、`ADMIN_CREDENTIALS_PATH`、`TZ`。详见[配置](#配置)。子路径部署见[反向代理与子路径](#反向代理与子路径)。
 - 首次启动在可执行文件同级目录生成 `admin_initial_credentials.txt`。分发产物时不要复制此文件。
 - Docker 镜像和本地 Docker 构建的 Linux 产物使用 musl，静态链接。目标机器不需要安装 glibc 或 OpenSSL。
 - GitHub Release 的 `x86_64-unknown-linux-gnu` 资产使用 glibc，在 Ubuntu 上动态链接。目标机器需要兼容的 glibc。需要静态产物时，使用 Docker 构建。
@@ -231,6 +231,7 @@ docker build -t newapi-keyhub:local .
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `BIND_ADDR` | 否 | `0.0.0.0:8080` | HTTP 监听地址。 |
+| `BASE_PATH` | 否 | 空 | 所有路由的 URL 前缀。例如 `/keyhub`。可写为 `keyhub`、`keyhub/`、`/keyhub` 或 `/keyhub/`，服务统一为 `/keyhub`。只允许 ASCII 字母、数字、`-`、`_`、`.`、`~`。空值或 `/` 表示根路径。 |
 | `DATABASE_PATH` | 否 | `data/newapi-keyhub.db` | SQLite 文件路径。 |
 | `ADMIN_CREDENTIALS_PATH` | 否 | 可执行文件目录 | 首次管理员凭据文件路径。 |
 | `PUSH_SCHEDULES` | 否 | `00:00:00` | 仅首次初始化数据库时使用。之后以管理台配置为准。 |
@@ -241,7 +242,35 @@ docker build -t newapi-keyhub:local .
 
 NewAPI Host、NewAPI 推送令牌、管理员令牌和上报令牌保存在数据库，由管理台管理。
 
-配置错误时服务拒绝启动。这包括：非法监听地址、非法调度表达式。
+配置错误时服务拒绝启动。这包括：非法监听地址、非法调度表达式、非法 `BASE_PATH`（例如空段、`.`、`..` 或不允许的字符）。
+
+## 反向代理与子路径
+
+默认服务在根路径运行。要把服务发布到 `https://example.com/keyhub`，请设置 `BASE_PATH=/keyhub`。服务会在该前缀下提供管理台、静态文件、上报 API 和采集 API。
+
+反向代理必须原样转发前缀。不要删除 `/keyhub`。Nginx 示例：
+
+```nginx
+location = /keyhub {
+    return 308 /keyhub/;
+}
+
+location /keyhub/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    # 采集客户端使用最长 25 秒的轮询。
+    proxy_read_timeout 60s;
+}
+```
+
+`proxy_pass` 的末尾不能加 `/`。末尾有 `/` 时，Nginx 会删除前缀。
+
+访问 `/keyhub` 会返回 308 到 `/keyhub/`。不要再把 `/` 转发到本服务。
+
+配置前缀后，本文档中的 API 路径都相对于 `BASE_PATH`。例如上报地址为 `https://example.com/keyhub/api/v1/keys`，健康检查为 `https://example.com/keyhub/healthz`。采集客户端的 `KEYHUB_URL` 设为 `https://example.com/keyhub`，不要加末尾斜杠。
 
 ## 上报 API
 
@@ -502,7 +531,7 @@ final = R ∪ A
 
 ## 管理 API 摘要
 
-所有管理接口需要 `Authorization: Bearer <管理员令牌>`。
+所有管理接口需要 `Authorization: Bearer <管理员令牌>`。下表中的路径相对于 `BASE_PATH`。
 
 | 方法与路径 | 说明 |
 | --- | --- |
@@ -539,7 +568,7 @@ final = R ∪ A
 
 规则 `key_mode` 缺失或非法时返回 400。推送不再自动授权。
 
-`GET /healthz` 无需认证。
+`GET /healthz` 无需认证。配置 `BASE_PATH` 后，路径为 `<BASE_PATH>/healthz`。
 
 ## 发布
 

@@ -25,6 +25,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config, db: Db) -> Result<Self> {
+        config.validate()?;
         if db.schedules()?.is_none() {
             db.set_schedules(&config.push_schedules)?;
         }

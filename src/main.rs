@@ -37,6 +37,7 @@ async fn main() -> ExitCode {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         bind = %config.bind_addr,
+        base_path = %config.display_base_path(),
         database = %config.database_path.display(),
         timezone = %config.timezone_label(),
         "starting NewAPI KeyHub"
@@ -73,7 +74,12 @@ async fn main() -> ExitCode {
         .local_addr()
         .map(|address| address.to_string())
         .unwrap_or_else(|_| config.bind_addr.clone());
-    tracing::info!("admin console listening on http://{address}/");
+    let console_path = if config.base_path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{}/", config.base_path)
+    };
+    tracing::info!("admin console listening on http://{address}{console_path}");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let scheduler_task = tokio::spawn(scheduler::run(state.clone(), shutdown_rx.clone()));

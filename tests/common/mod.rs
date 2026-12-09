@@ -39,6 +39,7 @@ pub async fn spawn_app() -> TestApp {
         .expect("newapi token");
     let config = Config {
         bind_addr: "127.0.0.1:0".into(),
+        base_path: String::new(),
         database_path: ":memory:".into(),
         push_schedules: vec!["00:00:00".into()],
         newapi_timeout_secs: 5,

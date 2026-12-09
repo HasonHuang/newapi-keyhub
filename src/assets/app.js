@@ -151,7 +151,7 @@ function updateThemeLabel() {
 /* ---------- Auth ---------- */
 
 async function verifySession() {
-  const response = await fetch('/api/admin/me', {
+  const response = await fetch('api/admin/me', {
     headers: { Authorization: `Bearer ${state.token}`, Accept: 'application/json' },
   });
   if (!response.ok) {
@@ -295,7 +295,7 @@ async function adminApi(path, options = {}) {
 
   let response;
   try {
-    response = await fetch(`/api/admin${path}`, {
+    response = await fetch(`api/admin${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -665,13 +665,21 @@ function showBanner(title, text, variant, actionLabel, onAction) {
   }
 }
 
-function shellCommand(origin) {
-  return `curl -X POST ${origin}/api/v1/keys \\\n  -H 'Authorization: Bearer <INGEST_TOKEN>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"key":"sk-...","subscription":"anthropic/console","model":["claude-sonnet-4-5","claude-opus-4-5"]}'`;
+function baseUrl() {
+  return new URL('.', location.href).href.replace(/\/$/, '');
+}
+
+function basePath() {
+  return new URL('.', location.href).pathname.replace(/\/$/, '');
+}
+
+function shellCommand(base) {
+  return `curl -X POST ${base}/api/v1/keys \\\n  -H 'Authorization: Bearer <INGEST_TOKEN>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"key":"sk-...","subscription":"anthropic/console","model":["claude-sonnet-4-5","claude-opus-4-5"]}'`;
 }
 
 function updateIngestSnippet() {
-  state.ingestCommand = shellCommand(location.origin);
-  const display = shellCommand('<origin>');
+  state.ingestCommand = shellCommand(baseUrl());
+  const display = shellCommand(`<origin>${basePath()}`);
   $('#ingest-curl').textContent = display;
   $('#settings-curl').textContent = display;
 

@@ -5,10 +5,13 @@ use anyhow::{Result, bail};
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
 pub const DEFAULT_DATABASE_PATH: &str = "data/newapi-keyhub.db";
 pub const DEFAULT_SCHEDULE: &str = "00:00:00";
+pub const DEFAULT_BASE_PATH: &str = "";
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: String,
+    /// URL prefix for all routes. Empty means the server uses the root path.
+    pub base_path: String,
     pub database_path: PathBuf,
     pub push_schedules: Vec<String>,
     pub newapi_timeout_secs: u64,
@@ -31,6 +34,8 @@ impl Config {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
 
+        let base_path = normalize_base_path(lookup("BASE_PATH"))?;
+
         let database_path = lookup("DATABASE_PATH")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -47,6 +52,7 @@ impl Config {
 
         let config = Self {
             bind_addr,
+            base_path,
             database_path,
             push_schedules,
             newapi_timeout_secs,
@@ -62,6 +68,13 @@ impl Config {
         if self.bind_addr.to_socket_addrs().is_err() {
             bail!("BIND_ADDR is not a valid address: {}", self.bind_addr);
         }
+        let normalized = normalize_base_path(Some(self.base_path.clone()))?;
+        if normalized != self.base_path {
+            bail!(
+                "BASE_PATH must start with \"/\" and have no trailing \"/\": {}",
+                self.base_path
+            );
+        }
         for expression in &self.push_schedules {
             if let Err(error) = crate::schedule::ScheduleSpec::parse(expression) {
                 bail!("invalid PUSH_SCHEDULES entry {expression:?}: {error}");
@@ -76,6 +89,53 @@ impl Config {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "system local".to_string())
     }
+
+    /// Return the URL prefix for logs. An empty prefix becomes `/`.
+    pub fn display_base_path(&self) -> &str {
+        if self.base_path.is_empty() {
+            "/"
+        } else {
+            self.base_path.as_str()
+        }
+    }
+}
+
+/// Normalize the optional URL prefix.
+///
+/// `BASE_PATH` accepts `keyhub`, `keyhub/`, `/keyhub` and `/keyhub/`. The
+/// result always starts with `/` and has no trailing `/`. An empty value or
+/// `/` removes the prefix. A value with an unsupported character is an error.
+fn normalize_base_path(value: Option<String>) -> Result<String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_BASE_PATH.to_string());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok(DEFAULT_BASE_PATH.to_string());
+    }
+    let with_slash = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let segments = with_slash.trim_matches('/');
+    if segments.is_empty() {
+        return Ok(DEFAULT_BASE_PATH.to_string());
+    }
+    for segment in segments.split('/') {
+        if segment.is_empty() {
+            bail!("BASE_PATH must not contain empty segments: {trimmed}");
+        }
+        if segment == "." || segment == ".." {
+            bail!("BASE_PATH must not contain \".\" or \"..\": {trimmed}");
+        }
+        if !segment.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '~')
+        }) {
+            bail!("BASE_PATH contains an unsupported character: {trimmed}");
+        }
+    }
+    Ok(format!("/{segments}"))
 }
 
 pub fn parse_schedules(value: &str) -> Vec<String> {
@@ -136,9 +196,50 @@ mod tests {
     fn defaults_are_usable() {
         let config = config(&[]);
         assert_eq!(config.bind_addr, DEFAULT_BIND_ADDR);
+        assert_eq!(config.base_path, DEFAULT_BASE_PATH);
         assert_eq!(config.database_path, PathBuf::from(DEFAULT_DATABASE_PATH));
         assert_eq!(config.push_schedules, vec![DEFAULT_SCHEDULE.to_string()]);
         assert_eq!(config.push_max_attempts, 3);
+    }
+
+    #[test]
+    fn base_path_is_normalized() {
+        assert_eq!(config(&[("BASE_PATH", "/keyhub")]).base_path, "/keyhub");
+        assert_eq!(config(&[("BASE_PATH", "keyhub/")]).base_path, "/keyhub");
+        assert_eq!(config(&[("BASE_PATH", " /keyhub/ ")]).base_path, "/keyhub");
+        assert_eq!(
+            config(&[("BASE_PATH", "/tools/keyhub")]).base_path,
+            "/tools/keyhub"
+        );
+        assert_eq!(config(&[("BASE_PATH", "/")]).base_path, "");
+        assert_eq!(config(&[("BASE_PATH", "  ")]).base_path, "");
+    }
+
+    #[test]
+    fn invalid_base_path_is_a_startup_error() {
+        for value in [
+            "/key hub",
+            "/keyhub//tools",
+            "/../keyhub",
+            "/keyhub/../x",
+            "/key?hub",
+        ] {
+            assert!(
+                config_result(&[("BASE_PATH", value)]).is_err(),
+                "BASE_PATH {value:?} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_non_canonical_base_path() {
+        let mut config = config(&[]);
+        config.base_path = "keyhub".into();
+        assert!(config.validate().is_err());
+        config.base_path = "/keyhub/".into();
+        assert!(config.validate().is_err());
+        config.base_path = "/keyhub".into();
+        assert!(config.validate().is_ok());
     }
 
     #[test]

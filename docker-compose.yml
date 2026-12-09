@@ -7,6 +7,8 @@ services:
       BIND_ADDR: 0.0.0.0:8080
       DATABASE_PATH: /data/newapi-keyhub.db
       ADMIN_CREDENTIALS_PATH: /data/admin_initial_credentials.txt
+      # Serve under a URL prefix, for example /keyhub. Empty means the root path.
+      BASE_PATH: ""
       # Change this for your deployment if needed.
       TZ: Asia/Shanghai
     ports:

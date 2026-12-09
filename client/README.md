@@ -53,7 +53,7 @@ sh /usr/local/bin/keyhub-collect.sh check
 
 | 键 | 说明 |
 | --- | --- |
-| `KEYHUB_URL` | 服务地址。必须使用 `https://`。`http://` 只允许回环主机：`localhost`、`127.0.0.1`、`[::1]`、`::1`。 |
+| `KEYHUB_URL` | 服务地址。必须使用 `https://`。`http://` 只允许回环主机：`localhost`、`127.0.0.1`、`[::1]`、`::1`。可以包含路径前缀，例如 `https://example.com/keyhub`。不要加末尾斜杠。 |
 | `KEYHUB_TOKEN_FILE` | 令牌文件路径。权限必须为 `0600` 或更严格。 |
 
 可选项：

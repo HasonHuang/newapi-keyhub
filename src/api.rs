@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Router, extract::DefaultBodyLimit};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,59 @@ img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none
 base-uri 'none'; form-action 'self'";
 
 pub fn router(state: AppState) -> Router {
+    let base_path = state.config.base_path.clone();
+    let console = console_router(state.clone());
+
+    if base_path.is_empty() {
+        return console.with_state(state);
+    }
+
+    // Serve the console under the configured prefix. A request without the
+    // trailing slash cannot resolve relative asset and API paths. Redirect it.
+    // Nest at `<prefix>/` so the nested `/` route also needs the trailing slash.
+    let nested_path = format!("{base_path}/");
+    Router::new()
+        .route("/", get(redirect_to_prefix))
+        .nest(&nested_path, console)
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            redirect_bare_prefix,
+        ))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+/// Redirect to the prefix with a trailing slash.
+///
+/// The console uses relative URLs. A page without the trailing slash makes
+/// the browser resolve `static/...` from the domain root. Keep the slash to
+/// make the paths correct. Use `no-cache` so a later prefix change does not
+/// leave clients on a cached redirect.
+fn redirect_to_slash(base_path: &str) -> Response {
+    let mut response = Redirect::permanent(&format!("{base_path}/")).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+async fn redirect_to_prefix(State(state): State<AppState>) -> Response {
+    redirect_to_slash(&state.config.base_path)
+}
+
+async fn redirect_bare_prefix(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() == state.config.base_path {
+        return redirect_to_slash(&state.config.base_path);
+    }
+    next.run(request).await
+}
+
+fn console_router(state: AppState) -> Router<AppState> {
     let admin = Router::new()
         .route("/me", get(me))
         .route("/stats", get(stats))
@@ -87,7 +140,6 @@ pub fn router(state: AppState) -> Router {
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(security_headers))
-        .with_state(state)
 }
 
 /* ---------- Envelopes and errors ---------- */
@@ -1388,6 +1440,10 @@ mod tests {
     const INGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn test_state(mock: &MockNewApi) -> AppState {
+        test_state_with_base(mock, "")
+    }
+
+    fn test_state_with_base(mock: &MockNewApi, base_path: &str) -> AppState {
         let db = Db::in_memory().unwrap();
         db.set_schedules(&["00:00:00".to_string()]).unwrap();
         db.set_setting(
@@ -1403,6 +1459,7 @@ mod tests {
             .unwrap();
         let config = Config {
             bind_addr: "127.0.0.1:0".into(),
+            base_path: base_path.into(),
             database_path: ":memory:".into(),
             push_schedules: vec!["00:00:00".into()],
             newapi_timeout_secs: 5,
@@ -1506,9 +1563,205 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(html.contains("NewAPI KeyHub"));
-        assert!(html.contains("/static/app.js"));
+        assert!(html.contains("<script src=\"static/app.js\" defer></script>"));
+        assert!(!html.contains("/static/"));
         assert!(html.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
         assert!(!html.contains("__APP_VERSION__"));
+    }
+
+    #[tokio::test]
+    async fn prefix_path_serves_console_and_redirects() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state_with_base(&mock, "/keyhub"));
+
+        for path in ["/", "/keyhub"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::PERMANENT_REDIRECT,
+                "path {path}"
+            );
+            assert_eq!(response.headers()["location"], "/keyhub/");
+            assert_eq!(response.headers()["cache-control"], "no-cache");
+            assert!(response.headers().contains_key("content-security-policy"));
+        }
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/keyhub/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(status, StatusCode::OK, "body={html}");
+        assert!(
+            html.contains("<script src=\"static/app.js\" defer></script>"),
+            "body={html}"
+        );
+        assert!(!html.contains("/static/"), "body={html}");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/keyhub/static/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/keyhub/api/admin/me")
+                    .header(AUTHORIZATION, format!("Bearer {ADMIN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/me")
+                    .header(AUTHORIZATION, format!("Bearer {ADMIN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().contains_key("content-security-policy"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/keyhub/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let multi = router(test_state_with_base(&mock, "/tools/keyhub"));
+        for path in ["/", "/tools/keyhub"] {
+            let response = multi
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::PERMANENT_REDIRECT,
+                "path {path}"
+            );
+            assert_eq!(response.headers()["location"], "/tools/keyhub/");
+        }
+        for path in [
+            "/tools/keyhub/",
+            "/tools/keyhub/static/app.js",
+            "/tools/keyhub/healthz",
+        ] {
+            let response = multi
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "path {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prefix_path_serves_ingest_and_agent() {
+        let mock = MockNewApi::start().await;
+        let state = test_state_with_base(&mock, "/keyhub");
+        crate::collect::settings::CollectSettings {
+            enabled: true,
+            ..Default::default()
+        }
+        .save(&state.db)
+        .unwrap();
+        let (_client, agent_token) = crate::collect::auth::create_client(
+            &state.db,
+            &crate::collect::auth::NewCollectClient {
+                slug: "cli_a".into(),
+                name: "A".into(),
+            },
+            crate::now_ms(),
+        )
+        .unwrap();
+        let app = router(state);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/keyhub/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-prefix-test", "anthropic/console", "m1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["record"]["subscription"], "anthropic/console");
+
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/keys",
+            Some(INGEST),
+            Some(key_body("sk-unprefixed", "anthropic/console", "m1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/keyhub/api/agent/v1/events")
+                    .header(AUTHORIZATION, format!("Bearer {agent_token}"))
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(Body::from("PROTOCOL 1\nCHECK\nEND\n"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/agent/v1/events")
+                    .header(AUTHORIZATION, format!("Bearer {agent_token}"))
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(Body::from("PROTOCOL 1\nCHECK\nEND\n"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
