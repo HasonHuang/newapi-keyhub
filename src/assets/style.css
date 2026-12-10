@@ -3814,7 +3814,7 @@ textarea:disabled {
 
 .subscription-card-body {
   display: grid;
-  grid-template-columns: minmax(220px, 1fr) minmax(260px, 1.4fr);
+  grid-template-columns: minmax(260px, 1fr);
   gap: 12px 16px;
 }
 

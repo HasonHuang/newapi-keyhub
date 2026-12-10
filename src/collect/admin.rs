@@ -15,7 +15,9 @@ use crate::collect::auth::{
     NewCollectClient, create_client_with_subscriptions as create_client_record,
     revoke_client as revoke_client_record, rotate_token as rotate_token_record,
 };
-use crate::collect::batch::{BatchCreation, BatchOverrides, NewBatch, create_batch};
+use crate::collect::batch::{
+    BatchCreation, BatchOverrides, NewBatch, create_batch, recompute_batch,
+};
 use crate::collect::model::{
     BatchStatus, ClientStatus, CollectBatch, CollectBatchSchedule, CollectClient, CollectJob,
     CollectJobItem, CollectSubscription, CollectTrigger, JobStatus, NewCollectEvent,
@@ -24,7 +26,8 @@ use crate::collect::scheduler::{FireError, fire_schedule, next_run};
 use crate::collect::settings::CollectSettings;
 use crate::collect::store::NewCollectBatchSchedule;
 use crate::collect::subscription::{
-    CollectSubscriptionPatch, validate_client_slug, validate_subscription_key,
+    CollectSubscriptionPatch, validate_client_slug, validate_owned_subscription_name,
+    validate_subscription_name,
 };
 use crate::push::PushSummary;
 use crate::state::AppState;
@@ -81,8 +84,8 @@ impl From<CollectSettingsView> for CollectSettings {
 pub struct CreateClientRequest {
     pub slug: String,
     pub name: String,
-    #[serde(default)]
-    pub subscription_keys: Vec<String>,
+    #[serde(default, alias = "subscription_keys")]
+    pub subscription_names: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -116,15 +119,24 @@ pub struct UpdateClientRequest {
 #[derive(Deserialize)]
 pub struct UpdateSubscriptionRequest {
     pub enabled: Option<bool>,
-    pub ingest_subscription: Option<String>,
     pub models: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateSubscriptionRequest {
+    pub name: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CreateBatchRequest {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub subscription_keys: Option<Vec<String>>,
+    #[serde(default, alias = "subscription_keys")]
+    pub subscription_names: Option<Vec<String>>,
     pub subscription_timeout_ms: Option<u64>,
     pub budget_ms: Option<u64>,
     pub job_deadline_secs: Option<u64>,
@@ -134,7 +146,8 @@ pub struct CreateBatchRequest {
 pub struct ScheduleRequest {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub subscription_keys: Option<Vec<String>>,
+    #[serde(default, alias = "subscription_keys")]
+    pub subscription_names: Option<Vec<String>>,
     pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
     pub job_deadline_secs: u64,
@@ -209,7 +222,9 @@ pub fn admin_router(_state: AppState) -> Router<AppState> {
         )
         .route(
             "/collect/clients/{id}",
-            get(get_collect_client).patch(patch_collect_client),
+            get(get_collect_client)
+                .patch(patch_collect_client)
+                .delete(delete_collect_client),
         )
         .route(
             "/collect/clients/{id}/rotate-token",
@@ -218,11 +233,11 @@ pub fn admin_router(_state: AppState) -> Router<AppState> {
         .route("/collect/clients/{id}/revoke", post(revoke_collect_client))
         .route(
             "/collect/clients/{id}/subscriptions",
-            get(list_collect_client_subscriptions),
+            get(list_collect_client_subscriptions).post(create_collect_client_subscription),
         )
         .route(
-            "/collect/clients/{id}/subscriptions/{subscription_key}",
-            put(update_collect_client_subscription),
+            "/collect/clients/{id}/subscriptions/{subscription_id}",
+            put(update_collect_client_subscription).delete(delete_collect_client_subscription),
         )
         .route(
             "/collect/batches",
@@ -303,23 +318,26 @@ async fn create_collect_client(
     validate_client_slug(&request.slug)
         .map_err(|error| ApiError::bad_request(error.to_string()).with_field("slug"))?;
     let name = validate_client_name(&request.name)?;
-    let mut subscription_keys = Vec::new();
-    for key in &request.subscription_keys {
-        let key = key.trim();
-        if key.is_empty() {
+    let mut subscription_names = Vec::new();
+    for subscription_name in &request.subscription_names {
+        let subscription_name = subscription_name.trim();
+        if subscription_name.is_empty() {
             continue;
         }
-        validate_subscription_key(key).map_err(|error| {
-            ApiError::bad_request(error.to_string()).with_field("subscription_keys")
+        validate_owned_subscription_name(&request.slug, subscription_name).map_err(|error| {
+            ApiError::bad_request(error.to_string()).with_field("subscription_names")
         })?;
-        if !subscription_keys.iter().any(|known| known == key) {
-            subscription_keys.push(key.to_string());
+        if !subscription_names
+            .iter()
+            .any(|known| known == subscription_name)
+        {
+            subscription_names.push(subscription_name.to_string());
         }
     }
-    if subscription_keys.len() > 32 {
+    if subscription_names.len() > 32 {
         return Err(
             ApiError::bad_request("At most 32 pre-declared subscriptions are allowed.")
-                .with_field("subscription_keys"),
+                .with_field("subscription_names"),
         );
     }
     let (client, token) = create_client_record(
@@ -328,7 +346,7 @@ async fn create_collect_client(
             slug: request.slug,
             name,
         },
-        &subscription_keys,
+        &subscription_names,
         crate::now_ms(),
     )
     .map_err(store_error)?;
@@ -484,32 +502,211 @@ async fn list_collect_client_subscriptions(
     Ok(ok(subscriptions))
 }
 
-async fn update_collect_client_subscription(
+async fn create_collect_client_subscription(
     State(state): State<AppState>,
-    Path((client_id, subscription_key)): Path<(i64, String)>,
-    body: Result<Json<UpdateSubscriptionRequest>, JsonRejection>,
+    Path(client_id): Path<i64>,
+    body: Result<Json<CreateSubscriptionRequest>, JsonRejection>,
 ) -> ApiResult<Vec<CollectSubscription>> {
     let request = json_body(body)?;
-    let patch = CollectSubscriptionPatch {
-        enabled: request.enabled,
-        ingest_subscription: request.ingest_subscription,
-        models: request.models,
-    };
+    let name = request.name.trim().to_string();
+    let client = state
+        .db
+        .collect_client(client_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Client not found."))?;
+    validate_owned_subscription_name(&client.slug, &name)
+        .map_err(|error| ApiError::bad_request(error.to_string()).with_field("name"))?;
     state
         .db
-        .update_collect_subscription(client_id, &subscription_key, &patch, crate::now_ms())
+        .add_collect_subscription(
+            client_id,
+            &name,
+            &request.models,
+            request.enabled,
+            crate::now_ms(),
+        )
         .map_err(subscription_error)?;
     insert_event(
         &state,
-        "subscription_updated",
+        "subscription_added",
         Some(client_id),
-        format!("client={client_id} subscription={subscription_key}"),
+        format!("client={client_id} subscription={name}"),
     )?;
     let subscriptions = state
         .db
         .list_collect_subscriptions(client_id)
         .map_err(ApiError::internal)?;
     Ok(ok(subscriptions))
+}
+
+async fn update_collect_client_subscription(
+    State(state): State<AppState>,
+    Path((client_id, subscription_id)): Path<(i64, i64)>,
+    body: Result<Json<UpdateSubscriptionRequest>, JsonRejection>,
+) -> ApiResult<Vec<CollectSubscription>> {
+    let request = json_body(body)?;
+    if request.enabled.is_none() && request.models.is_none() {
+        return Err(ApiError::bad_request("At least one field is required."));
+    }
+    let patch = CollectSubscriptionPatch {
+        enabled: request.enabled,
+        models: request.models,
+    };
+    let subscription_name = state
+        .db
+        .list_collect_subscriptions(client_id)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find(|subscription| subscription.id == subscription_id)
+        .map(|subscription| subscription.name);
+    state
+        .db
+        .update_collect_subscription(client_id, subscription_id, &patch, crate::now_ms())
+        .map_err(subscription_error)?;
+    insert_event(
+        &state,
+        "subscription_updated",
+        Some(client_id),
+        format!(
+            "client={client_id} subscription={}",
+            subscription_name.unwrap_or_else(|| subscription_id.to_string())
+        ),
+    )?;
+    let subscriptions = state
+        .db
+        .list_collect_subscriptions(client_id)
+        .map_err(ApiError::internal)?;
+    Ok(ok(subscriptions))
+}
+
+async fn delete_collect_client_subscription(
+    State(state): State<AppState>,
+    Path((client_id, subscription_id)): Path<(i64, i64)>,
+) -> ApiResult<Vec<CollectSubscription>> {
+    let subscription_name = state
+        .db
+        .list_collect_subscriptions(client_id)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find(|subscription| subscription.id == subscription_id)
+        .map(|subscription| subscription.name);
+    let deleted = state
+        .db
+        .delete_collect_subscription(client_id, subscription_id)
+        .map_err(ApiError::internal)?;
+    if !deleted {
+        return Err(ApiError::not_found("Subscription not found."));
+    }
+    insert_event(
+        &state,
+        "subscription_deleted",
+        Some(client_id),
+        format!(
+            "client={client_id} subscription={}",
+            subscription_name.unwrap_or_else(|| subscription_id.to_string())
+        ),
+    )?;
+    let subscriptions = state
+        .db
+        .list_collect_subscriptions(client_id)
+        .map_err(ApiError::internal)?;
+    Ok(ok(subscriptions))
+}
+
+async fn delete_collect_client(
+    State(state): State<AppState>,
+    Path(client_id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    if state
+        .db
+        .collect_client_has_active_job(client_id)
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::conflict(
+            "client_busy",
+            "A client with an active job cannot be deleted. Cancel the batch first.",
+        ));
+    }
+    let batch_ids = state
+        .db
+        .collect_client_batch_ids(client_id)
+        .map_err(ApiError::internal)?;
+    let deleted = match state.db.delete_collect_client(client_id) {
+        Ok(deleted) => deleted,
+        Err(error) if error.to_string().contains("client_busy") => {
+            return Err(ApiError::conflict(
+                "client_busy",
+                "A client with an active job cannot be deleted. Cancel the batch first.",
+            ));
+        }
+        Err(error) => return Err(ApiError::internal(error)),
+    };
+    if !deleted {
+        return Err(ApiError::not_found("Client not found."));
+    }
+    let now_ms = crate::now_ms();
+    for batch_id in batch_ids {
+        let Some(batch) = state
+            .db
+            .collect_batch(batch_id)
+            .map_err(ApiError::internal)?
+        else {
+            continue;
+        };
+        if matches!(batch.status, BatchStatus::Canceled | BatchStatus::Expired) {
+            continue;
+        }
+        recompute_batch(&state.db, batch_id, now_ms).map_err(ApiError::internal)?;
+    }
+    insert_event(
+        &state,
+        "client_deleted",
+        None,
+        format!("client={client_id}"),
+    )?;
+    Ok(ok(json!({"deleted": true})))
+}
+
+fn validate_selected_subscription_names(
+    db: &crate::store::Db,
+    client_ids: &[i64],
+    names: Option<&Vec<String>>,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(names) = names else {
+        return Ok(None);
+    };
+    let mut allowed = HashSet::new();
+    for client_id in client_ids {
+        if let Some(client) = db.collect_client(*client_id).map_err(ApiError::internal)? {
+            allowed.insert(client.slug);
+        }
+    }
+    let mut cleaned = Vec::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        validate_subscription_name(name).map_err(|error| {
+            ApiError::bad_request(error.to_string()).with_field("subscription_names")
+        })?;
+        let Some((slug, _)) = name.split_once('/') else {
+            return Err(
+                ApiError::bad_request("Subscription names must include a client slug.")
+                    .with_field("subscription_names"),
+            );
+        };
+        if !allowed.contains(slug) {
+            return Err(ApiError::bad_request(
+                "Subscription names must belong to the selected clients.",
+            )
+            .with_field("subscription_names"));
+        }
+        if !cleaned.iter().any(|known| known == name) {
+            cleaned.push(name.to_string());
+        }
+    }
+    Ok((!cleaned.is_empty()).then_some(cleaned))
 }
 
 async fn create_collect_batch(
@@ -527,6 +724,11 @@ async fn create_collect_batch(
     }
     let overrides = validate_batch_overrides(&request)?;
     let label = validate_batch_label(request.label)?;
+    let subscription_names = validate_selected_subscription_names(
+        &state.db,
+        &request.client_ids,
+        request.subscription_names.as_ref(),
+    )?;
     check_batch_rate_limit(&state)?;
     let settings = CollectSettings::load(&state.db).map_err(ApiError::internal)?;
     let creation = create_batch(
@@ -534,7 +736,7 @@ async fn create_collect_batch(
         &NewBatch {
             label,
             client_ids: request.client_ids,
-            subscription_keys: request.subscription_keys,
+            subscription_names,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             schedule_id: None,
@@ -638,7 +840,7 @@ async fn retry_collect_batch(
         &NewBatch {
             label: parent.label.clone(),
             client_ids,
-            subscription_keys: None,
+            subscription_names: None,
             trigger: CollectTrigger::Retry,
             parent_batch_id: Some(parent.id),
             schedule_id: parent.schedule_id,
@@ -902,22 +1104,11 @@ fn validate_schedule_request(
         }
     }
 
-    let mut subscription_keys = Vec::new();
-    if let Some(keys) = &request.subscription_keys {
-        for key in keys {
-            let key = key.trim();
-            if key.is_empty() {
-                continue;
-            }
-            validate_subscription_key(key).map_err(|error| {
-                ApiError::bad_request(error.to_string()).with_field("subscription_keys")
-            })?;
-            if !subscription_keys.iter().any(|known| known == key) {
-                subscription_keys.push(key.to_string());
-            }
-        }
-    }
-    let subscription_keys = (!subscription_keys.is_empty()).then_some(subscription_keys);
+    let subscription_names = validate_selected_subscription_names(
+        &state.db,
+        &request.client_ids,
+        request.subscription_names.as_ref(),
+    )?;
 
     if !SUBSCRIPTION_TIMEOUT_MS_RANGE.contains(&request.subscription_timeout_ms) {
         return Err(
@@ -946,7 +1137,7 @@ fn validate_schedule_request(
     Ok(NewCollectBatchSchedule {
         label,
         client_ids: request.client_ids.clone(),
-        subscription_keys,
+        subscription_names,
         subscription_timeout_ms: request.subscription_timeout_ms,
         budget_ms: request.budget_ms,
         job_deadline_secs: request.job_deadline_secs,
@@ -1286,15 +1477,26 @@ mod tests {
         state.db.set_setting(SETTING_NEWAPI_TOKEN, "token").unwrap();
     }
 
-    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_subscriptions(client_id, &[key.into()], 2_000)
+    fn seed_subscription(db: &Db, client_id: i64, local_name: &str) -> i64 {
+        let client = db.collect_client(client_id).unwrap().unwrap();
+        let name = format!("{}/{local_name}", client.slug);
+        db.upsert_collect_subscriptions(client_id, std::slice::from_ref(&name), 2_000)
             .unwrap();
+        db.list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn enable_subscription(db: &Db, client_id: i64, local_name: &str) {
+        let subscription_id = seed_subscription(db, client_id, local_name);
         db.update_collect_subscription(
             client_id,
-            key,
+            subscription_id,
             &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             2_000,
@@ -1306,7 +1508,7 @@ mod tests {
         NewBatch {
             label: None,
             client_ids,
-            subscription_keys: None,
+            subscription_names: None,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             schedule_id: None,
@@ -1450,7 +1652,7 @@ mod tests {
             Some(json!({
                 "slug": "cli_a",
                 "name": "A",
-                "subscription_keys": ["claude", "codex"],
+                "subscription_names": ["cli_a/claude", "cli_a/codex"],
             })),
         )
         .await;
@@ -1477,11 +1679,15 @@ mod tests {
                 .iter()
                 .all(|subscription| subscription["available"] == false)
         );
-        assert_eq!(subscriptions[0]["ingest_subscription"], "cli_a/claude");
-        assert_eq!(subscriptions[1]["ingest_subscription"], "cli_a/codex");
+        assert_eq!(subscriptions[0]["name"], "cli_a/claude");
+        assert_eq!(subscriptions[1]["name"], "cli_a/codex");
 
-        db.upsert_collect_subscriptions(client_id, &["claude".into(), "codex".into()], 10)
-            .unwrap();
+        db.upsert_collect_subscriptions(
+            client_id,
+            &["cli_a/claude".into(), "cli_a/codex".into()],
+            10,
+        )
+        .unwrap();
         let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
         assert!(
             subscriptions
@@ -1575,11 +1781,10 @@ mod tests {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
-            .unwrap();
+        let subscription_id = seed_subscription(&db, client_id, "a");
         let app = crate::api::router(state);
 
-        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/{subscription_id}");
         let (status, body, _) =
             call(&app, Method::PUT, &path, Some(json!({"enabled": true}))).await;
 
@@ -1588,65 +1793,8 @@ mod tests {
             .list_collect_subscriptions(client_id)
             .unwrap()
             .into_iter()
-            .find(|row| row.subscription_key == "a")
+            .find(|row| row.id == subscription_id)
             .unwrap();
-        assert!(!row.enabled);
-    }
-
-    #[tokio::test]
-    async fn ingest_subscription_must_keep_prefix() {
-        let state = test_state();
-        let db = state.db.clone();
-        let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
-            .unwrap();
-        let app = crate::api::router(state);
-
-        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
-        let (status, body, _) = call(
-            &app,
-            Method::PUT,
-            &path,
-            Some(json!({
-                "enabled": true,
-                "models": ["m"],
-                "ingest_subscription": "other/a",
-            })),
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    }
-
-    #[tokio::test]
-    async fn subscription_ingest_outside_slug_prefix_does_not_change_row() {
-        let state = test_state();
-        let db = state.db.clone();
-        let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
-            .unwrap();
-        let app = crate::api::router(state);
-
-        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
-        let (status, _, _) = call(
-            &app,
-            Method::PUT,
-            &path,
-            Some(json!({
-                "enabled": false,
-                "ingest_subscription": "cli_b/a",
-            })),
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let row = db
-            .list_collect_subscriptions(client_id)
-            .unwrap()
-            .into_iter()
-            .find(|row| row.subscription_key == "a")
-            .unwrap();
-        assert_eq!(row.ingest_subscription, "cli_a/a");
         assert!(!row.enabled);
     }
 
@@ -1655,11 +1803,10 @@ mod tests {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
-            .unwrap();
+        let subscription_id = seed_subscription(&db, client_id, "a");
         let app = crate::api::router(state);
 
-        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/{subscription_id}");
         let (status, body, _) = call(
             &app,
             Method::PUT,
@@ -1673,7 +1820,7 @@ mod tests {
             .list_collect_subscriptions(client_id)
             .unwrap()
             .into_iter()
-            .find(|row| row.subscription_key == "a")
+            .find(|row| row.id == subscription_id)
             .unwrap();
         assert!(!row.enabled);
     }
@@ -1683,10 +1830,9 @@ mod tests {
         let state = test_state();
         let db = state.db.clone();
         let (client_id, _) = seed_client(&db, "cli_a", "A");
-        db.upsert_collect_subscriptions(client_id, &["a".into()], 2_000)
-            .unwrap();
+        let subscription_id = seed_subscription(&db, client_id, "a");
         let app = crate::api::router(state);
-        let path = format!("{CLIENTS}/{client_id}/subscriptions/a");
+        let path = format!("{CLIENTS}/{client_id}/subscriptions/{subscription_id}");
 
         let too_many: Vec<String> = (0..33).map(|index| format!("m{index}")).collect();
         let (status, _, body) = call(
@@ -1731,9 +1877,200 @@ mod tests {
             .list_collect_subscriptions(client_id)
             .unwrap()
             .into_iter()
-            .find(|row| row.subscription_key == "a")
+            .find(|row| row.id == subscription_id)
             .unwrap();
         assert_eq!(row.models, vec!["m1".to_string(), "m2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn create_and_delete_subscription_endpoints_work() {
+        let state = test_state();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{CLIENTS}/{client_id}/subscriptions"),
+            Some(json!({
+                "name": "cli_a/console",
+                "models": ["m1", "m2"],
+                "enabled": false,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let subscriptions = body["data"].as_array().unwrap();
+        assert_eq!(subscriptions.len(), 1);
+        assert_eq!(subscriptions[0]["name"], "cli_a/console");
+        assert_eq!(subscriptions[0]["available"], false);
+        assert_eq!(subscriptions[0]["enabled"], false);
+        assert_eq!(subscriptions[0]["models"], json!(["m1", "m2"]));
+        let subscription_id = subscriptions[0]["id"].as_i64().unwrap();
+
+        let (status, body, _) = call(
+            &app,
+            Method::PUT,
+            &format!("{CLIENTS}/{client_id}/subscriptions/{subscription_id}"),
+            Some(json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"][0]["enabled"], true);
+
+        let (status, body, _) = call(
+            &app,
+            Method::DELETE,
+            &format!("{CLIENTS}/{client_id}/subscriptions/{subscription_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["data"].as_array().unwrap().is_empty());
+        let events = db.list_collect_events(20).unwrap();
+        assert!(events.iter().any(|event| {
+            event.kind == "subscription_updated" && event.detail.contains("cli_a/console")
+        }));
+        assert!(events.iter().any(|event| {
+            event.kind == "subscription_deleted" && event.detail.contains("cli_a/console")
+        }));
+    }
+
+    #[tokio::test]
+    async fn create_client_rejects_legacy_short_subscription_keys() {
+        let state = test_state();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            CLIENTS,
+            Some(json!({
+                "slug": "cli_a",
+                "name": "A",
+                "subscription_keys": ["console"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["field"], "subscription_names");
+    }
+
+    #[tokio::test]
+    async fn create_subscription_rejects_a_foreign_name() {
+        let state = test_state();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{CLIENTS}/{client_id}/subscriptions"),
+            Some(json!({"name": "cli_b/console", "models": ["m1"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["field"], "name");
+    }
+
+    #[tokio::test]
+    async fn delete_client_recomputes_affected_batches() {
+        let state = test_state();
+        let db = state.db.clone();
+        let (client_a, _) = seed_client(&db, "cli_a", "A");
+        let (client_b, _) = seed_client(&db, "cli_b", "B");
+        enable_subscription(&db, client_a, "x");
+        enable_subscription(&db, client_b, "x");
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            BATCHES,
+            Some(json!({"client_ids": [client_a, client_b]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let batch_id = body["data"]["batch"]["id"].as_i64().unwrap();
+        let jobs = db.collect_batch_jobs(batch_id).unwrap();
+        let job_a = jobs
+            .iter()
+            .find(|job| job.client_id == client_a)
+            .unwrap()
+            .id;
+        let job_b = jobs
+            .iter()
+            .find(|job| job.client_id == client_b)
+            .unwrap()
+            .id;
+        db.finish_collect_job(job_a, JobStatus::Failed, 10).unwrap();
+        db.finish_collect_job(job_b, JobStatus::Succeeded, 10)
+            .unwrap();
+        let batch = recompute_batch(&db, batch_id, 20).unwrap();
+        assert_eq!(batch.status, crate::collect::model::BatchStatus::Partial);
+        assert_eq!(batch.clients_total, 2);
+
+        let (status, body, _) =
+            call(&app, Method::DELETE, &format!("{CLIENTS}/{client_a}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let batch = db.collect_batch(batch_id).unwrap().unwrap();
+        assert_eq!(batch.status, crate::collect::model::BatchStatus::Success);
+        assert_eq!(batch.clients_total, 1);
+        assert_eq!(batch.clients_ok, 1);
+        assert_eq!(batch.clients_failed, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_client_blocks_active_jobs_and_removes_subscriptions() {
+        let state = test_state();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_subscription(&db, client_id, "x");
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            BATCHES,
+            Some(json!({"client_ids": [client_id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let batch_id = body["data"]["batch"]["id"].as_i64().unwrap();
+
+        let (status, body, _) = call(
+            &app,
+            Method::DELETE,
+            &format!("{CLIENTS}/{client_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "client_busy");
+        assert!(db.delete_collect_client(client_id).is_err());
+
+        let (status, _, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{batch_id}/cancel"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body, _) = call(
+            &app,
+            Method::DELETE,
+            &format!("{CLIENTS}/{client_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["deleted"], true);
+        assert!(db.collect_client(client_id).unwrap().is_none());
+        assert!(db.list_collect_subscriptions(client_id).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1901,13 +2238,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(count(), before + 1);
 
-        db.upsert_collect_subscriptions(client_id, &["a".into()], 3_000)
-            .unwrap();
+        let subscription_id = seed_subscription(&db, client_id, "a");
         let before = count();
         let (status, _, _) = call(
             &app,
             Method::PUT,
-            &format!("{CLIENTS}/{client_id}/subscriptions/a"),
+            &format!("{CLIENTS}/{client_id}/subscriptions/{subscription_id}"),
             Some(json!({"enabled": true, "models": ["m"]})),
         )
         .await;
@@ -2156,7 +2492,7 @@ mod tests {
             Some(json!({
                 "label": "每 30 分钟",
                 "client_ids": [client_id],
-                "subscription_keys": ["x"],
+                "subscription_names": ["cli_a/x"],
                 "subscription_timeout_ms": 7000,
                 "budget_ms": 50000,
                 "job_deadline_secs": 300,
@@ -2180,7 +2516,7 @@ mod tests {
             Some(json!({
                 "label": "每 10 分钟",
                 "client_ids": [client_id],
-                "subscription_keys": ["x"],
+                "subscription_names": ["cli_a/x"],
                 "subscription_timeout_ms": 7000,
                 "budget_ms": 50000,
                 "job_deadline_secs": 300,
@@ -2254,6 +2590,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_rejects_short_or_foreign_subscription_names() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_subscription(&db, client_id, "x");
+        let app = crate::api::router(state);
+
+        for body in [
+            json!({"client_ids": [client_id], "subscription_names": ["console"]}),
+            json!({"client_ids": [client_id], "subscription_keys": ["x"]}),
+            json!({"client_ids": [client_id], "subscription_names": ["cli_b/x"]}),
+        ] {
+            let (status, response, _) = call(&app, Method::POST, BATCHES, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            assert_eq!(response["error"]["field"], "subscription_names");
+        }
+
+        let (status, response, _) = call(
+            &app,
+            Method::POST,
+            BATCHES,
+            Some(json!({
+                "client_ids": [client_id],
+                "subscription_names": ["cli_a/x"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+
+    #[tokio::test]
+    async fn schedule_rejects_a_foreign_subscription_name() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_subscription(&db, client_id, "x");
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            SCHEDULES,
+            Some(json!({
+                "client_ids": [client_id],
+                "subscription_names": ["cli_b/x"],
+                "subscription_timeout_ms": 5000,
+                "budget_ms": 60000,
+                "job_deadline_secs": 180,
+                "expression": "0 */30 * * * *",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["field"], "subscription_names");
+    }
+
+    #[tokio::test]
     async fn schedule_patch_without_enabled_keeps_state() {
         let state = test_state_collect();
         let db = state.db.clone();
@@ -2263,7 +2656,7 @@ mod tests {
         let payload = json!({
             "label": "每 30 分钟",
             "client_ids": [client_id],
-            "subscription_keys": ["x"],
+            "subscription_names": ["cli_a/x"],
             "subscription_timeout_ms": 7000,
             "budget_ms": 50000,
             "job_deadline_secs": 300,
@@ -2281,7 +2674,7 @@ mod tests {
             Some(json!({
                 "label": "每 30 分钟",
                 "client_ids": [client_id],
-                "subscription_keys": ["x"],
+                "subscription_names": ["cli_a/x"],
                 "subscription_timeout_ms": 7000,
                 "budget_ms": 50000,
                 "job_deadline_secs": 300,
@@ -2458,7 +2851,7 @@ mod tests {
         .unwrap();
         let job = &creation.jobs[0];
         let subscription: RequestedSubscription = job.requested_subscriptions[0].clone();
-        db.ingest_collect_item(job.id, "x", &subscription, "sk-secret-key", &[], 9_000)
+        db.ingest_collect_item(job.id, &subscription, "sk-secret-key", 9_000)
             .unwrap();
         let app = crate::api::router(state);
 
@@ -2475,7 +2868,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         let items = jobs[0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["subscription_key"], "x");
+        assert_eq!(items[0]["name"], "cli_a/x");
         assert!(items[0]["key_fingerprint"].is_string());
         assert!(
             !raw.contains("sk-secret-key"),

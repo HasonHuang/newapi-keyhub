@@ -100,15 +100,14 @@ function collectErrorText(err, fallback = '操作失败。') {
   const fieldLabels = {
     slug: '客户端标识',
     name: '名称',
-    subscription_keys: '订阅',
+    subscription_names: '订阅',
     client_ids: '客户端',
     expression: '周期表达式',
-    subscription_timeout_ms: '单订阅超时',
-    budget_ms: '任务总预算',
-    job_deadline_secs: '任务截止',
+    subscription_timeout_ms: '单订阅执行时限',
+    budget_ms: '采集总时长',
+    job_deadline_secs: '结果等待时限',
     label: '名称',
     models: '模型',
-    ingest_subscription: '完整订阅名',
     status: '状态',
   };
   if (err.field && fieldLabels[err.field]) {
@@ -121,6 +120,7 @@ function collectErrorText(err, fallback = '操作失败。') {
   if (err.code === 'confirm_partial_required') return '本批次需要确认后才能推送。';
   if (err.code === 'previous_batch_running') return '上次定时批次仍在运行。';
   if (err.code === 'collect_disabled') return '主动采集当前已关闭。';
+  if (err.code === 'client_busy') return '客户端有进行中的任务。先取消批次再删除。';
   if (err.status === 404) return '记录不存在。';
   return err.message || fallback;
 }
@@ -130,24 +130,24 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
   const definitions = [
     {
       key: 'subscription_timeout_secs',
-      label: '单订阅超时（秒）',
-      hint: '范围 1 到 30 秒。',
+      label: '单订阅执行时限（秒）',
+      hint: '一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒。',
       min: 1,
       max: 30,
       fallback: Math.round((Number(defaults.subscription_timeout_ms) || 5000) / 1000),
     },
     {
       key: 'budget_secs',
-      label: '任务总预算（秒）',
-      hint: '范围 1 到 300 秒。',
+      label: '采集总时长（秒）',
+      hint: '一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。',
       min: 1,
       max: 300,
       fallback: Math.round((Number(defaults.budget_ms) || 60000) / 1000),
     },
     {
       key: 'job_deadline_secs',
-      label: '任务截止（秒）',
-      hint: '范围 60 到 4200 秒。',
+      label: '结果等待时限（秒）',
+      hint: '服务端从创建任务起等待结果的总时限。到点停止重投，再过 60 秒任务过期。范围 60 到 4200 秒。',
       min: 60,
       max: 4200,
       fallback: Number(defaults.job_deadline_secs) || 180,
@@ -188,13 +188,13 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     const budgetSecs = Number.parseInt(inputs.budget_secs.value, 10);
     const deadlineSecs = Number.parseInt(inputs.job_deadline_secs.value, 10);
     if (!Number.isInteger(subscriptionSecs) || subscriptionSecs < 1 || subscriptionSecs > 30) {
-      throw new Error('单订阅超时必须在 1 到 30 秒之间。');
+      throw new Error('单订阅执行时限必须在 1 到 30 秒之间。');
     }
     if (!Number.isInteger(budgetSecs) || budgetSecs < 1 || budgetSecs > 300) {
-      throw new Error('任务总预算必须在 1 到 300 秒之间。');
+      throw new Error('采集总时长必须在 1 到 300 秒之间。');
     }
     if (!Number.isInteger(deadlineSecs) || deadlineSecs < 60 || deadlineSecs > 4200) {
-      throw new Error('任务截止必须在 60 到 4200 秒之间。');
+      throw new Error('结果等待时限必须在 60 到 4200 秒之间。');
     }
     return {
       subscription_timeout_ms: subscriptionSecs * 1000,
@@ -637,6 +637,25 @@ function renderClientRow(client, root, refresh) {
       }),
     );
   }
+  actions.append(
+    collectButton('删除', 'btn-danger-ghost btn-sm', null, async () => {
+      const confirmed = await collectConfirm({
+        title: '删除客户端',
+        message: `确定删除客户端 “${client.name}” 吗？该客户端的订阅和采集任务会一起删除；定时采集中会移除这个客户端。有进行中的任务时不能删除。`,
+        confirmLabel: '删除',
+        danger: true,
+      });
+      if (!confirmed) return;
+      try {
+        await adminApi(`/collect/clients/${client.id}`, { method: 'DELETE' });
+        toast('客户端已删除。');
+        await refresh();
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return;
+        toast(collectErrorText(err, '删除失败。'), 'error');
+      }
+    }),
+  );
   row.append(actions);
   return row;
 }
@@ -654,7 +673,7 @@ function collectCreateDialog(onCreated = null) {
 
   openModal({
     title: '新增采集客户端',
-    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">客户端标识</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：anthropic"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-new-client-name">名称</label><input id="collect-new-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Anthropic"></div></div><div class="field"><label for="collect-client-subscriptions">预置订阅（可选，逗号分隔）</label><input id="collect-client-subscriptions" name="subscription_keys" autocomplete="off" spellcheck="false" placeholder="例如 console, bedrock"><p class="field-hint">创建后订阅为停用且不可用。客户端首次上报后变为可用。</p></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
+    body: '<div class="modal-form"><div class="form-row"><div class="field"><label for="collect-client-slug">客户端标识</label><input id="collect-client-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="例如：anthropic"><p class="field-hint">小写字母、数字和短横线。</p></div><div class="field"><label for="collect-new-client-name">名称</label><input id="collect-new-client-name" name="name" autocomplete="off" spellcheck="false" placeholder="例如：Anthropic"></div></div><div id="collect-client-subscriptions-host"></div><p class="field-error" id="collect-create-error" role="alert" hidden></p></div>',
     actions: [
       { label: '取消', variant: 'ghost' },
       {
@@ -663,18 +682,13 @@ function collectCreateDialog(onCreated = null) {
         onClick: async () => {
           const slugInput = $('#collect-client-slug');
           const nameInput = $('#collect-new-client-name');
-          const subscriptionsInput = $('#collect-client-subscriptions');
           const errorNode = $('#collect-create-error');
-          const subscriptionKeys = subscriptionsInput
-            ? subscriptionsInput.value
-                .split(',')
-                .map((value) => value.trim())
-                .filter((value) => value.length > 0)
-            : [];
+          if (!subscriptionsChip.commit()) return false;
+          const subscriptionKeys = subscriptionsChip.values();
           const payload = {
             slug: slugInput ? slugInput.value.trim() : '',
             name: nameInput ? nameInput.value.trim() : '',
-            subscription_keys: subscriptionKeys,
+            subscription_names: subscriptionKeys,
           };
           let created;
           try {
@@ -703,6 +717,16 @@ function collectCreateDialog(onCreated = null) {
       showPendingToken();
     },
   });
+  const host = $('#collect-client-subscriptions-host');
+  const subscriptionsChip = collectChipField({
+    id: 'collect-client-subscriptions',
+    label: '预置订阅（可选）',
+    hint: '格式：客户端标识/订阅标识。创建后订阅为停用且不可用。客户端首次上报后变为可用。',
+    placeholder: '输入订阅名称，Enter 添加',
+    maxItems: 32,
+    maxLen: 97,
+  });
+  if (host) host.append(subscriptionsChip.field);
 }
 
 /* ---------- Client detail ---------- */
@@ -785,14 +809,18 @@ function renderClientDetail(root, client, subscriptions) {
     collectEl('p', '', '一个订阅对应一个 Key。一个订阅可以包含多个模型。'),
   );
   const enabledCount = subscriptions.filter((item) => item.enabled).length;
-  subscriptionsHead.append(
-    subscriptionsHeading,
+  const subscriptionsActions = collectEl('div', 'panel-actions');
+  subscriptionsActions.append(
     collectEl(
       'span',
       'subscription-summary',
       `已启用 ${enabledCount} / 共 ${subscriptions.length}`,
     ),
+    collectButton('新增订阅', 'btn-secondary btn-sm', 'i-plus', () =>
+      collectSubscriptionCreateDialog(root, client),
+    ),
   );
+  subscriptionsHead.append(subscriptionsHeading, subscriptionsActions);
   subscriptionsPanel.append(
     subscriptionsHead,
     collectSubscriptionsList(root, client, subscriptions),
@@ -894,11 +922,242 @@ function collectClientEditForm(root, client) {
   return form;
 }
 
+function collectChipField({
+  id,
+  label,
+  hint,
+  placeholder,
+  values = [],
+  maxItems = 32,
+  maxLen = 256,
+  validate = null,
+}) {
+  const field = collectEl('div', 'field');
+  const labelEl = collectEl('label', '', label);
+  labelEl.htmlFor = id;
+  const box = collectEl('div', 'chip-input');
+  const list = collectEl('div', 'chip-list');
+  list.setAttribute('role', 'list');
+  const input = document.createElement('input');
+  input.id = id;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.placeholder = placeholder;
+  input.setAttribute('aria-describedby', `${id}-hint ${id}-error`);
+  box.append(list, input);
+  const hintEl = collectEl('p', 'field-hint', hint);
+  hintEl.id = `${id}-hint`;
+  const errorEl = collectEl('p', 'field-error', '');
+  errorEl.id = `${id}-error`;
+  errorEl.setAttribute('role', 'alert');
+  errorEl.hidden = true;
+  field.append(labelEl, box, hintEl, errorEl);
+
+  let items = [];
+  values.forEach((value) => {
+    const text = String(value).trim();
+    if (text && !items.includes(text)) items.push(text);
+  });
+
+  function setError(message) {
+    errorEl.textContent = message || '';
+    errorEl.hidden = !message;
+    box.classList.toggle('is-invalid', Boolean(message));
+    if (message) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
+
+  function render() {
+    list.replaceChildren();
+    items.forEach((value, index) => {
+      const chip = collectEl('span', 'chip');
+      chip.setAttribute('role', 'listitem');
+      chip.append(collectEl('span', 'chip-label', value));
+      const remove = collectEl('button', 'chip-remove', '×');
+      remove.type = 'button';
+      remove.dataset.index = String(index);
+      remove.setAttribute('aria-label', `移除 ${value}`);
+      chip.append(remove);
+      list.append(chip);
+    });
+  }
+
+  function commit() {
+    const raw = input.value;
+    if (!raw.trim()) {
+      setError('');
+      return true;
+    }
+    const parts = raw
+      .split(/[,，、\r\n]+/)
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    const additions = [];
+    let message = '';
+    for (const value of parts) {
+      if (value.length > maxLen) {
+        message = `每项不能超过 ${maxLen} 个字符。`;
+        continue;
+      }
+      if (/[\u0000-\u001f\u007f]/.test(value)) {
+        message = '内容不能包含控制字符。';
+        continue;
+      }
+      if (validate) {
+        const invalid = validate(value);
+        if (invalid) {
+          message = invalid;
+          continue;
+        }
+      }
+      if (items.includes(value) || additions.includes(value)) continue;
+      if (items.length + additions.length >= maxItems) {
+        message = `最多添加 ${maxItems} 项。`;
+        continue;
+      }
+      additions.push(value);
+    }
+    if (message) {
+      setError(message);
+      return false;
+    }
+    items.push(...additions);
+    input.value = '';
+    setError('');
+    render();
+    return true;
+  }
+
+  list.addEventListener('mousedown', (event) => {
+    if (event.target.closest('button[data-index]')) event.preventDefault();
+  });
+  list.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-index]');
+    if (!button) return;
+    const index = Number(button.dataset.index);
+    if (!Number.isInteger(index)) return;
+    items.splice(index, 1);
+    setError('');
+    render();
+    input.focus();
+  });
+  box.addEventListener('click', (event) => {
+    if (event.target === box || event.target === list) input.focus();
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (['Enter', ',', '，', '、'].includes(event.key)) {
+      event.preventDefault();
+      commit();
+    } else if (event.key === 'Backspace' && !input.value && items.length) {
+      event.preventDefault();
+      items.pop();
+      setError('');
+      render();
+    }
+  });
+  input.addEventListener('blur', (event) => {
+    const next = event.relatedTarget;
+    if (next && next.nodeType === 1 && box.contains(next)) return;
+    commit();
+  });
+  input.addEventListener('input', () => {
+    if (!input.value.trim()) setError('');
+  });
+  input.addEventListener('paste', (event) => {
+    const text = event.clipboardData ? event.clipboardData.getData('text') : '';
+    if (!text || !/[,，、\n]/.test(text)) return;
+    event.preventDefault();
+    input.value = input.value + text.replace(/\r?\n+/g, '，');
+    commit();
+  });
+
+  render();
+  return {
+    field,
+    input,
+    values: () => [...items],
+    setValues(next = []) {
+      items = [];
+      next.forEach((value) => {
+        const text = String(value).trim();
+        if (text && !items.includes(text)) items.push(text);
+      });
+      input.value = '';
+      setError('');
+      render();
+    },
+    commit,
+    focus: () => input.focus(),
+  };
+}
+
+function collectSubscriptionCreateDialog(root, client) {
+  openModal({
+    title: '新增订阅',
+    body: '<div class="modal-form"><div class="field"><label for="collect-new-subscription-name">订阅名称</label><input id="collect-new-subscription-name" autocomplete="off" spellcheck="false" placeholder="例如：cli_a/console"><p class="field-hint">格式：客户端标识/订阅标识。客户端配置文件必须使用同名条目。</p></div><div id="collect-new-subscription-models"></div><label class="check-row"><input type="checkbox" id="collect-new-subscription-enabled"><span>添加后立即启用</span></label><p class="field-error" id="collect-new-subscription-error" role="alert" hidden></p></div>',
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: '添加',
+        variant: 'primary',
+        onClick: async () => {
+          const nameInput = $('#collect-new-subscription-name');
+          const enabledInput = $('#collect-new-subscription-enabled');
+          const errorNode = $('#collect-new-subscription-error');
+          if (!modelsField.commit()) return false;
+          const models = modelsField.values();
+          const name = nameInput ? nameInput.value.trim() : '';
+          if (enabledInput && enabledInput.checked && models.length === 0) {
+            if (errorNode) {
+              errorNode.textContent = '启用订阅前必须填写至少一个模型。';
+              errorNode.hidden = false;
+            }
+            return false;
+          }
+          if (errorNode) errorNode.hidden = true;
+          try {
+            await adminApi(`/collect/clients/${client.id}/subscriptions`, {
+              method: 'POST',
+              body: {
+                name,
+                models,
+                enabled: Boolean(enabledInput && enabledInput.checked),
+              },
+            });
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) return false;
+            if (errorNode) {
+              errorNode.textContent = collectErrorText(err, '添加失败。');
+              errorNode.hidden = false;
+            }
+            return false;
+          }
+          closeModal();
+          toast('订阅已添加。');
+          await showClientDetail(root, client.id);
+          return true;
+        },
+      },
+    ],
+  });
+  const host = $('#collect-new-subscription-models');
+  const modelsField = collectChipField({
+    id: 'collect-new-subscription-models-input',
+    label: '模型',
+    hint: '这个订阅包含的模型。服务端写入 Key，并用于匹配推送规则。启用前必须填写至少一个模型。',
+    placeholder: '输入模型，Enter 添加',
+    maxItems: 32,
+    maxLen: 256,
+  });
+  if (host) host.append(modelsField.field);
+}
+
 function collectSubscriptionsList(root, client, subscriptions) {
   const list = collectEl('div', 'subscription-list');
   if (!subscriptions.length) {
     list.append(
-      collectEl('p', 'table-placeholder', '暂无订阅。客户端首次上报后出现。'),
+      collectEl('p', 'table-placeholder', '暂无订阅。点击“新增订阅”，或等客户端上报。'),
     );
     return list;
   }
@@ -917,15 +1176,9 @@ function collectSubscriptionCard(root, client, subscription, index) {
 
   const head = collectEl('header', 'subscription-card-head');
   const titleWrap = collectEl('div', 'subscription-card-title');
-  const title = collectEl(
-    'h3',
-    'mono',
-    subscription.ingest_subscription || subscription.subscription_key,
-  );
+  const title = collectEl('h3', 'mono', subscription.name);
   const meta = collectEl('p', 'subscription-card-meta');
   meta.append(
-    collectEl('span', '', '订阅标识 '),
-    collectEl('code', '', subscription.subscription_key),
     collectBoolBadge(subscription.available, '客户端可用', '客户端不可用'),
     collectBoolBadge(subscription.enabled, '已启用', '已停用'),
   );
@@ -941,56 +1194,26 @@ function collectSubscriptionCard(root, client, subscription, index) {
   head.append(titleWrap, toggleLabel);
 
   const body = collectEl('div', 'subscription-card-body');
-
-  const ingestField = collectEl('div', 'field');
-  const ingestLabel = collectEl('label', '', '完整订阅名');
-  const ingestInput = document.createElement('input');
-  ingestInput.id = `collect-subscription-${index}-ingest`;
-  ingestLabel.htmlFor = ingestInput.id;
-  ingestInput.autocomplete = 'off';
-  ingestInput.spellcheck = false;
-  ingestInput.value = subscription.ingest_subscription || '';
-  ingestInput.setAttribute('aria-describedby', `${ingestInput.id}-hint`);
-  const ingestHint = collectEl(
-    'p',
-    'field-hint',
-    '格式：供应商标识/订阅标识。Key 使用这个名称。推送规则也匹配这个名称。',
-  );
-  ingestHint.id = `${ingestInput.id}-hint`;
-  ingestField.append(ingestLabel, ingestInput, ingestHint);
-
-  const modelsField = collectEl('div', 'field');
-  const modelsLabel = collectEl('label', '', '模型');
-  const modelsInput = document.createElement('input');
-  modelsInput.id = `collect-subscription-${index}-models`;
-  modelsLabel.htmlFor = modelsInput.id;
-  modelsInput.autocomplete = 'off';
-  modelsInput.spellcheck = false;
-  modelsInput.value = Array.isArray(subscription.models)
-    ? subscription.models.join(', ')
-    : '';
-  modelsInput.setAttribute('aria-describedby', `${modelsInput.id}-hint`);
-  const modelsHint = collectEl(
-    'p',
-    'field-hint',
-    '这个订阅包含的模型。服务端写入 Key。启用前必须填写。多个模型用逗号分隔。',
-  );
-  modelsHint.id = `${modelsInput.id}-hint`;
-  modelsField.append(modelsLabel, modelsInput, modelsHint);
-
-  body.append(ingestField, modelsField);
+  const modelsField = collectChipField({
+    id: `collect-subscription-${index}-models`,
+    label: '模型',
+    hint: '这个订阅包含的模型。服务端写入 Key，并用于匹配推送规则。启用前必须填写至少一个模型。',
+    placeholder: '输入模型，Enter 添加',
+    values: Array.isArray(subscription.models) ? subscription.models : [],
+    maxItems: 32,
+    maxLen: 256,
+  });
+  body.append(modelsField.field);
 
   const foot = collectEl('footer', 'subscription-card-foot');
-  const reported = collectEl(
+  const nameHint = collectEl(
     'p',
     'field-hint subscription-reported',
-    Array.isArray(subscription.reported_models) &&
-      subscription.reported_models.length
-      ? `客户端上报模型：${subscription.reported_models.join(', ')}。仅供参考，不参与入库。`
-      : '客户端尚未上报模型。',
+    '订阅名称由客户端配置决定。修改名称请删除后重新添加。',
   );
   const saveButton = collectButton('保存订阅', 'btn-primary btn-sm', null, save);
-  foot.append(reported, saveButton);
+  const deleteButton = collectButton('删除', 'btn-danger-ghost btn-sm', null, remove);
+  foot.append(nameHint, saveButton, deleteButton);
 
   const errorNode = collectEl('p', 'field-error', '');
   errorNode.setAttribute('role', 'alert');
@@ -1000,25 +1223,22 @@ function collectSubscriptionCard(root, client, subscription, index) {
 
   async function save() {
     errorNode.hidden = true;
-    const models = modelsInput.value
-      .split(',')
-      .map((value) => value.trim())
-      .filter((value) => value.length > 0);
+    if (!modelsField.commit()) return;
+    const models = modelsField.values();
     if (enabledInput.checked && models.length === 0) {
       errorNode.textContent = '启用订阅前必须填写至少一个模型。';
       errorNode.hidden = false;
-      modelsInput.focus();
+      modelsField.focus();
       return;
     }
     setBusy(saveButton, true);
     try {
       await adminApi(
-        `/collect/clients/${client.id}/subscriptions/${encodeURIComponent(subscription.subscription_key)}`,
+        `/collect/clients/${client.id}/subscriptions/${subscription.id}`,
         {
           method: 'PUT',
           body: {
             enabled: enabledInput.checked,
-            ingest_subscription: ingestInput.value.trim(),
             models,
           },
         },
@@ -1031,6 +1251,29 @@ function collectSubscriptionCard(root, client, subscription, index) {
       errorNode.hidden = false;
     } finally {
       setBusy(saveButton, false);
+    }
+  }
+
+  async function remove() {
+    const confirmed = await collectConfirm({
+      title: '删除订阅',
+      message: `确定删除订阅 “${subscription.name}” 吗？如果客户端仍上报这个订阅，下次轮询会重新添加。`,
+      confirmLabel: '删除',
+      danger: true,
+    });
+    if (!confirmed) return;
+    setBusy(deleteButton, true);
+    try {
+      await adminApi(`/collect/clients/${client.id}/subscriptions/${subscription.id}`, {
+        method: 'DELETE',
+      });
+      toast('订阅已删除。');
+      await showClientDetail(root, client.id);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      toast(collectErrorText(err, '删除失败。'), 'error');
+    } finally {
+      setBusy(deleteButton, false);
     }
   }
 
@@ -1095,8 +1338,8 @@ function collectScheduleName(schedule) {
 function collectScheduleScope(schedule) {
   const clientCount = Array.isArray(schedule.client_ids) ? schedule.client_ids.length : 0;
   const subscriptions =
-    Array.isArray(schedule.subscription_keys) && schedule.subscription_keys.length
-      ? schedule.subscription_keys.join(', ')
+    Array.isArray(schedule.subscription_names) && schedule.subscription_names.length
+      ? schedule.subscription_names.join(', ')
       : '全部订阅';
   return `客户端 ${clientCount} · ${subscriptions}`;
 }
@@ -1233,19 +1476,16 @@ async function mountBatches(root) {
   scheduleExpressionHint.id = 'collect-schedule-expression-hint';
   scheduleExpressionField.append(scheduleExpressionHint);
 
-  const scheduleSubscriptionField = collectEl('div', 'field');
-  const scheduleSubscriptionLabel = collectEl('label', '', '订阅（逗号分隔）');
-  scheduleSubscriptionLabel.htmlFor = 'collect-schedule-subscriptions';
-  const scheduleSubscriptionInput = document.createElement('input');
-  scheduleSubscriptionInput.id = 'collect-schedule-subscriptions';
-  scheduleSubscriptionInput.name = 'subscription_keys';
-  scheduleSubscriptionInput.autocomplete = 'off';
-  scheduleSubscriptionInput.spellcheck = false;
-  scheduleSubscriptionInput.placeholder = '例如 claude, codex';
-  scheduleSubscriptionField.append(scheduleSubscriptionLabel, scheduleSubscriptionInput);
-  scheduleSubscriptionField.append(collectEl('p', 'field-hint', '可选。留空表示全部订阅。'));
+  const scheduleSubscriptionField = collectChipField({
+    id: 'collect-schedule-subscriptions',
+    label: '订阅',
+    hint: '可选。留空表示全部订阅。',
+    placeholder: '输入订阅名称，Enter 添加',
+    maxItems: 32,
+    maxLen: 97,
+  });
 
-  scheduleGrid.append(scheduleLabelField, scheduleExpressionField, scheduleSubscriptionField);
+  scheduleGrid.append(scheduleLabelField, scheduleExpressionField, scheduleSubscriptionField.field);
 
   const scheduleParams = collectBatchParamFields(collectSettings, {}, 'collect-schedule');
   const schedulePickerSlot = collectEl('div', 'collect-picker-slot');
@@ -1325,19 +1565,16 @@ async function mountBatches(root) {
   labelField.append(labelLabel, labelInput);
   labelField.append(collectEl('p', 'field-hint', '可选，最多 100 个字符。'));
 
-  const subscriptionField = collectEl('div', 'field');
-  const subscriptionLabel = collectEl('label', '', '订阅（逗号分隔）');
-  subscriptionLabel.htmlFor = 'collect-batch-subscriptions';
-  const subscriptionInput = document.createElement('input');
-  subscriptionInput.id = 'collect-batch-subscriptions';
-  subscriptionInput.name = 'subscription_keys';
-  subscriptionInput.autocomplete = 'off';
-  subscriptionInput.spellcheck = false;
-  subscriptionInput.placeholder = '例如 src-a, src-b';
-  subscriptionField.append(subscriptionLabel, subscriptionInput);
-  subscriptionField.append(collectEl('p', 'field-hint', '可选。留空表示全部订阅。'));
+  const subscriptionField = collectChipField({
+    id: 'collect-batch-subscriptions',
+    label: '订阅',
+    hint: '可选。留空表示全部订阅。',
+    placeholder: '输入订阅名称，Enter 添加',
+    maxItems: 32,
+    maxLen: 97,
+  });
 
-  grid.append(labelField, subscriptionField);
+  grid.append(labelField, subscriptionField.field);
 
   const batchParams = collectBatchParamFields(collectSettings, {}, 'collect-batch');
   const batchPickerSlot = collectEl('div', 'collect-picker-slot');
@@ -1453,8 +1690,9 @@ async function mountBatches(root) {
     scheduleLabelInput.value = schedule && schedule.label ? schedule.label : '';
     scheduleExpressionInput.value =
       schedule && schedule.expression ? schedule.expression : '0 */30 * * * *';
-    scheduleSubscriptionInput.value =
-      schedule && Array.isArray(schedule.subscription_keys) ? schedule.subscription_keys.join(', ') : '';
+    scheduleSubscriptionField.setValues(
+      schedule && Array.isArray(schedule.subscription_names) ? schedule.subscription_names : [],
+    );
     scheduleParams.setValues(
       schedule
         ? {
@@ -1504,14 +1742,16 @@ async function mountBatches(root) {
       scheduleErrorNode.hidden = false;
       return;
     }
-    const subscriptionKeys = scheduleSubscriptionInput.value
-      .split(',')
-      .map((value) => value.trim())
-      .filter((value) => value.length > 0);
+    if (!scheduleSubscriptionField.commit()) {
+      scheduleErrorNode.textContent = '订阅输入有误。';
+      scheduleErrorNode.hidden = false;
+      return;
+    }
+    const subscriptionKeys = scheduleSubscriptionField.values();
     const body = {
       label: scheduleLabelInput.value.trim() || null,
       client_ids: clientIds,
-      subscription_keys: subscriptionKeys.length ? subscriptionKeys : null,
+      subscription_names: subscriptionKeys.length ? subscriptionKeys : null,
       ...params,
       expression,
       enabled: scheduleEnabledInput.checked,
@@ -1530,7 +1770,7 @@ async function mountBatches(root) {
       if (!wasEditing) {
         scheduleLabelInput.value = '';
         scheduleExpressionInput.value = '0 */30 * * * *';
-        scheduleSubscriptionInput.value = '';
+        scheduleSubscriptionField.setValues([]);
         schedulePicker.setSelected([]);
         scheduleEnabledInput.checked = true;
       }
@@ -1632,7 +1872,7 @@ async function mountBatches(root) {
                 body: {
                   label: schedule.label,
                   client_ids: schedule.client_ids,
-                  subscription_keys: schedule.subscription_keys,
+                  subscription_names: schedule.subscription_names,
                   subscription_timeout_ms: schedule.subscription_timeout_ms,
                   budget_ms: schedule.budget_ms,
                   job_deadline_secs: schedule.job_deadline_secs,
@@ -1809,10 +2049,12 @@ async function mountBatches(root) {
       return;
     }
     const label = labelInput.value.trim();
-    const subscriptionKeys = subscriptionInput.value
-      .split(',')
-      .map((value) => value.trim())
-      .filter((value) => value.length > 0);
+    if (!subscriptionField.commit()) {
+      errorNode.textContent = '订阅输入有误。';
+      errorNode.hidden = false;
+      return;
+    }
+    const subscriptionKeys = subscriptionField.values();
     let overrides;
     try {
       overrides = batchParams.read();
@@ -1828,7 +2070,7 @@ async function mountBatches(root) {
         body: {
           label: label || null,
           client_ids: clientIds,
-          subscription_keys: subscriptionKeys.length ? subscriptionKeys : null,
+          subscription_names: subscriptionKeys.length ? subscriptionKeys : null,
           ...overrides,
         },
       });
@@ -1849,7 +2091,7 @@ async function mountBatches(root) {
         );
       });
       labelInput.value = '';
-      subscriptionInput.value = '';
+      subscriptionField.setValues([]);
       clientPicker.setSelected([]);
       await refresh();
     } catch (err) {
@@ -1947,11 +2189,11 @@ async function mountBatchDetail(root, id) {
       collectScheduleName(subscriptionSchedule || { id: batch.schedule_id }),
     );
   }
-  collectDefinition(infoList, '单订阅超时', collectMillisAsSeconds(batch.subscription_timeout_ms));
-  collectDefinition(infoList, '任务总预算', collectMillisAsSeconds(batch.budget_ms));
+  collectDefinition(infoList, '单订阅执行时限', collectMillisAsSeconds(batch.subscription_timeout_ms));
+  collectDefinition(infoList, '采集总时长', collectMillisAsSeconds(batch.budget_ms));
   collectDefinition(
     infoList,
-    '任务截止',
+    '结果等待时限',
     typeof batch.job_deadline_secs === 'number'
       ? `${batch.job_deadline_secs} 秒`
       : '—',
@@ -1980,7 +2222,7 @@ async function mountBatchDetail(root, id) {
     '状态',
     '尝试',
     '送达时间',
-    '截止时间',
+    '结果截止时间',
     '完成时间',
     '错误码',
   ].forEach((label) => {
@@ -2204,7 +2446,7 @@ function renderJobItems(items) {
   table.append(collectEl('caption', 'sr-only', '采集结果'));
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['订阅标识', '状态', '错误码', 'Key 指纹', '模型'].forEach((label) => {
+  ['订阅名称', '状态', '错误码', 'Key 指纹', '模型'].forEach((label) => {
     const th = collectEl('th', '', label);
     th.scope = 'col';
     headRow.append(th);
@@ -2219,7 +2461,7 @@ function renderJobItems(items) {
       const statusCell = document.createElement('td');
       statusCell.append(badge(item.status));
       row.append(
-        collectTextCell(item.subscription_key || '—', 'mono'),
+        collectTextCell(item.name || '—', 'mono'),
         statusCell,
         collectTextCell(item.error_code || '—'),
         collectTextCell(item.key_fingerprint || '—', 'mono'),

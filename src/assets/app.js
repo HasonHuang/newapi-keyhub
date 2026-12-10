@@ -2173,11 +2173,11 @@ async function saveCollectSettings() {
   const deadlineSeconds = Number.parseInt($('#collect-settings-deadline').value, 10);
   const message =
     !Number.isInteger(subscriptionSeconds) || subscriptionSeconds < 1 || subscriptionSeconds > 30
-      ? '单订阅超时必须在 1 到 30 秒之间。'
+      ? '单订阅执行时限必须在 1 到 30 秒之间。'
       : !Number.isInteger(budgetSeconds) || budgetSeconds < 1 || budgetSeconds > 300
-        ? '任务总预算必须在 1 到 300 秒之间。'
+        ? '采集总时长必须在 1 到 300 秒之间。'
         : !Number.isInteger(deadlineSeconds) || deadlineSeconds < 60 || deadlineSeconds > 4200
-          ? '任务截止必须在 60 到 4200 秒之间。'
+          ? '结果等待时限必须在 60 到 4200 秒之间。'
           : '';
   if (message) {
     error.textContent = message;

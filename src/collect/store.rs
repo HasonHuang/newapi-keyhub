@@ -7,8 +7,7 @@ use crate::collect::model::{
     CollectTrigger, ItemStatus, JobStatus, NewCollectEvent, RequestedSubscription,
 };
 use crate::collect::subscription::{
-    CollectSubscriptionPatch, default_ingest_subscription, validate_ingest_subscription,
-    validate_subscription_key, validate_subscription_models,
+    CollectSubscriptionPatch, validate_owned_subscription_name, validate_subscription_models,
 };
 use crate::store::Db;
 use crate::validation::NormalizedIngest;
@@ -36,7 +35,7 @@ pub(crate) struct NewCollectBatchRow {
 pub struct NewCollectBatchSchedule {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub subscription_keys: Option<Vec<String>>,
+    pub subscription_names: Option<Vec<String>>,
     pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
     pub job_deadline_secs: u64,
@@ -66,7 +65,7 @@ impl Db {
         slug: &str,
         name: &str,
         token_hash: &str,
-        subscription_keys: &[String],
+        subscription_names: &[String],
         now_ms: i64,
     ) -> Result<CollectClient> {
         self.with_conn(|conn| {
@@ -78,16 +77,14 @@ impl Db {
                 params![slug, name, token_hash, now_ms],
             )?;
             let id = tx.last_insert_rowid();
-            for subscription_key in subscription_keys {
-                validate_subscription_key(subscription_key)?;
-                let ingest_subscription = default_ingest_subscription(slug, subscription_key);
+            for subscription_name in subscription_names {
+                validate_owned_subscription_name(slug, subscription_name)?;
                 tx.execute(
                     "INSERT INTO collect_subscriptions
-                        (client_id, subscription_key, kind, ingest_subscription,
-                         models, reported_models, enabled, available,
+                        (client_id, name, models, enabled, available,
                          last_seen_ms, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, 'unknown', ?3, NULL, NULL, 0, 0, NULL, ?4, ?4)",
-                    params![id, subscription_key, ingest_subscription, now_ms],
+                     VALUES (?1, ?2, NULL, 0, 0, NULL, ?3, ?3)",
+                    params![id, subscription_name, now_ms],
                 )?;
             }
             let client = tx.query_row(
@@ -198,6 +195,67 @@ impl Db {
         })
     }
 
+    /// List the batch ids that have a job for this client.
+    pub fn collect_client_batch_ids(&self, client_id: i64) -> Result<Vec<i64>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT batch_id FROM collect_jobs
+                  WHERE client_id = ?1 AND batch_id IS NOT NULL
+                  ORDER BY batch_id",
+            )?;
+            let ids = stmt
+                .query_map(params![client_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// Delete one client and all rows that belong to it.
+    ///
+    /// Foreign keys remove subscriptions, jobs, job items, and client schedules.
+    /// Batch schedules lose this client. A schedule with no remaining clients
+    /// is deleted. Returns `false` when the client does not exist.
+    pub fn delete_collect_client(&self, id: i64) -> Result<bool> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let active: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM collect_jobs
+                  WHERE client_id = ?1 AND status IN ('queued', 'delivered')",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if active > 0 {
+                bail!("client_busy");
+            }
+            let schedules: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare("SELECT id, client_ids FROM collect_batch_schedules")?;
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (schedule_id, raw) in schedules {
+                let mut client_ids: Vec<i64> = serde_json::from_str(&raw).unwrap_or_default();
+                if !client_ids.contains(&id) {
+                    continue;
+                }
+                client_ids.retain(|client_id| *client_id != id);
+                if client_ids.is_empty() {
+                    tx.execute(
+                        "DELETE FROM collect_batch_schedules WHERE id = ?1",
+                        params![schedule_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE collect_batch_schedules SET client_ids = ?2 WHERE id = ?1",
+                        params![schedule_id, serde_json::to_string(&client_ids)?],
+                    )?;
+                }
+            }
+            let deleted = tx.execute("DELETE FROM collect_clients WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            Ok(deleted > 0)
+        })
+    }
+
     /// Set the client status and return whether a row changed.
     ///
     /// A `Revoked` status records `revoked_at_ms` one time. Any other status
@@ -288,11 +346,11 @@ impl Db {
     /// Record the subscriptions that one client reported.
     ///
     /// A new subscription starts disabled and available. An existing subscription becomes
-    /// available again. The stored `ingest_subscription` and `models` do not change.
+    /// available again. The stored models do not change.
     pub fn upsert_collect_subscriptions(
         &self,
         client_id: i64,
-        subscription_keys: &[String],
+        subscription_names: &[String],
         now_ms: i64,
     ) -> Result<()> {
         self.with_conn(|conn| {
@@ -306,20 +364,28 @@ impl Db {
             let slug = slug.ok_or_else(|| anyhow!("客户端 {client_id} 不存在"))?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for subscription_key in subscription_keys {
-                validate_subscription_key(subscription_key)?;
-                let ingest_subscription = default_ingest_subscription(&slug, subscription_key);
+            for name in subscription_names {
+                validate_owned_subscription_name(&slug, name)?;
+                let owner: Option<i64> = tx
+                    .query_row(
+                        "SELECT client_id FROM collect_subscriptions WHERE name = ?1",
+                        params![name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if owner.is_some_and(|owner| owner != client_id) {
+                    bail!("订阅 {name} 已属于其他客户端");
+                }
                 tx.execute(
                     "INSERT INTO collect_subscriptions
-                        (client_id, subscription_key, kind, ingest_subscription,
-                         models, reported_models, enabled, available,
+                        (client_id, name, models, enabled, available,
                          last_seen_ms, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, 'unknown', ?3, NULL, NULL, 0, 1, ?4, ?4, ?4)
-                     ON CONFLICT(client_id, subscription_key) DO UPDATE SET
+                     VALUES (?1, ?2, NULL, 0, 1, ?3, ?3, ?3)
+                     ON CONFLICT(client_id, name) DO UPDATE SET
                         available = 1,
                         last_seen_ms = excluded.last_seen_ms,
                         updated_at_ms = excluded.updated_at_ms",
-                    params![client_id, subscription_key, ingest_subscription, now_ms],
+                    params![client_id, name, now_ms],
                 )?;
             }
             tx.commit()?;
@@ -333,11 +399,11 @@ impl Db {
     pub fn mark_collect_subscriptions_missing(
         &self,
         client_id: i64,
-        present_subscription_keys: &[String],
+        present_subscription_names: &[String],
         now_ms: i64,
     ) -> Result<()> {
         self.with_conn(|conn| {
-            if present_subscription_keys.is_empty() {
+            if present_subscription_names.is_empty() {
                 conn.execute(
                     "UPDATE collect_subscriptions
                         SET available = 0, updated_at_ms = ?2
@@ -347,15 +413,15 @@ impl Db {
                 return Ok(());
             }
 
-            let placeholders = vec!["?"; present_subscription_keys.len()].join(",");
+            let placeholders = vec!["?"; present_subscription_names.len()].join(",");
             let sql = format!(
                 "UPDATE collect_subscriptions
                     SET available = 0, updated_at_ms = ?1
-                  WHERE client_id = ?2 AND subscription_key NOT IN ({placeholders})"
+                  WHERE client_id = ?2 AND name NOT IN ({placeholders})"
             );
             let mut args: Vec<&dyn rusqlite::ToSql> = vec![&now_ms, &client_id];
             args.extend(
-                present_subscription_keys
+                present_subscription_names
                     .iter()
                     .map(|key| key as &dyn rusqlite::ToSql),
             );
@@ -381,13 +447,13 @@ impl Db {
         })
     }
 
-    /// List the subscriptions of one client, ordered by subscription key.
+    /// List the subscriptions of one client, ordered by name.
     pub fn list_collect_subscriptions(&self, client_id: i64) -> Result<Vec<CollectSubscription>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT * FROM collect_subscriptions
                   WHERE client_id = ?1
-                  ORDER BY subscription_key",
+                  ORDER BY name",
             )?;
             let rows = stmt
                 .query_map(params![client_id], map_collect_subscription)?
@@ -396,18 +462,18 @@ impl Db {
         })
     }
 
-    /// Apply one partial subscription update.
+    /// Add one subscription for a client.
     ///
-    /// A subscription cannot be enabled while its final model list is empty. The
-    /// final `ingest_subscription` must keep the `<slug>/` prefix.
-    pub fn update_collect_subscription(
+    /// The subscription starts unavailable until the client reports it.
+    /// A subscription cannot start enabled without at least one model.
+    pub fn add_collect_subscription(
         &self,
         client_id: i64,
-        subscription_key: &str,
-        patch: &CollectSubscriptionPatch,
+        name: &str,
+        models: &[String],
+        enabled: bool,
         now_ms: i64,
-    ) -> Result<()> {
-        validate_subscription_key(subscription_key)?;
+    ) -> Result<CollectSubscription> {
         self.with_conn(|conn| {
             let slug: Option<String> = conn
                 .query_row(
@@ -417,47 +483,96 @@ impl Db {
                 )
                 .optional()?;
             let slug = slug.ok_or_else(|| anyhow!("客户端 {client_id} 不存在"))?;
+            validate_owned_subscription_name(&slug, name)?;
 
+            let models = if models.is_empty() {
+                Vec::new()
+            } else {
+                validate_subscription_models(models)?
+            };
+            if enabled && models.is_empty() {
+                bail!("启用订阅前必须设置至少一个模型");
+            }
+            let models_json = (!models.is_empty()).then(|| serde_json::to_string(&models));
+            let models_json = models_json.transpose()?;
+
+            conn.execute(
+                "INSERT INTO collect_subscriptions
+                    (client_id, name, models, enabled, available,
+                     last_seen_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 0, NULL, ?5, ?5)",
+                params![client_id, name, models_json, enabled, now_ms],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.query_row(
+                "SELECT * FROM collect_subscriptions WHERE id = ?1",
+                params![id],
+                map_collect_subscription,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Delete one subscription of one client.
+    ///
+    /// Returns `false` when the subscription does not exist for this client.
+    pub fn delete_collect_subscription(
+        &self,
+        client_id: i64,
+        subscription_id: i64,
+    ) -> Result<bool> {
+        self.with_conn(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM collect_subscriptions WHERE id = ?1 AND client_id = ?2",
+                params![subscription_id, client_id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    /// Apply one partial subscription update.
+    ///
+    /// A subscription cannot be enabled while its final model list is empty.
+    pub fn update_collect_subscription(
+        &self,
+        client_id: i64,
+        subscription_id: i64,
+        patch: &CollectSubscriptionPatch,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
             let existing: Option<CollectSubscription> = conn
                 .query_row(
                     "SELECT * FROM collect_subscriptions
-                      WHERE client_id = ?1 AND subscription_key = ?2",
-                    params![client_id, subscription_key],
+                      WHERE client_id = ?1 AND id = ?2",
+                    params![client_id, subscription_id],
                     map_collect_subscription,
                 )
                 .optional()?;
-            let existing = existing.ok_or_else(|| anyhow!("订阅 {subscription_key} 不存在"))?;
+            let existing = existing.ok_or_else(|| anyhow!("订阅 {subscription_id} 不存在"))?;
 
             let enabled = patch.enabled.unwrap_or(existing.enabled);
-            let ingest_subscription = patch
-                .ingest_subscription
-                .clone()
-                .unwrap_or(existing.ingest_subscription);
             let models = match &patch.models {
+                Some(models) if models.is_empty() => Vec::new(),
                 Some(models) => validate_subscription_models(models)?,
                 None => existing.models,
             };
 
-            validate_ingest_subscription(&slug, &ingest_subscription)?;
             if enabled && models.is_empty() {
                 bail!("启用订阅前必须设置至少一个模型");
             }
-            let models_json = serde_json::to_string(&models)?;
+            let models_json = if models.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&models)?)
+            };
             conn.execute(
                 "UPDATE collect_subscriptions
                     SET enabled = ?3,
-                        ingest_subscription = ?4,
-                        models = ?5,
-                        updated_at_ms = ?6
-                  WHERE client_id = ?1 AND subscription_key = ?2",
-                params![
-                    client_id,
-                    subscription_key,
-                    enabled,
-                    ingest_subscription,
-                    models_json,
-                    now_ms
-                ],
+                        models = ?4,
+                        updated_at_ms = ?5
+                  WHERE client_id = ?1 AND id = ?2",
+                params![client_id, subscription_id, enabled, models_json, now_ms],
             )?;
             Ok(())
         })
@@ -649,17 +764,10 @@ impl Db {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO collect_job_items
-                    (job_id, subscription_key, ingest_subscription, status, models,
-                     error_code, created_at_ms)
-                 VALUES (?1, ?2, ?3, 'skipped', ?4, 'unavailable', ?5)
-                 ON CONFLICT(job_id, subscription_key) DO NOTHING",
-                params![
-                    job_id,
-                    subscription.subscription_key,
-                    subscription.ingest_subscription,
-                    models,
-                    now_ms
-                ],
+                    (job_id, name, status, models, error_code, created_at_ms)
+                 VALUES (?1, ?2, 'skipped', ?3, 'unavailable', ?4)
+                 ON CONFLICT(job_id, name) DO NOTHING",
+                params![job_id, subscription.name, models, now_ms],
             )?;
             Ok(())
         })
@@ -669,23 +777,32 @@ impl Db {
     ///
     /// Only a `skipped` item with `unavailable` can be replaced. Other rows
     /// stay unchanged.
-    pub(crate) fn remove_unavailable_collect_item(
-        &self,
-        job_id: i64,
-        subscription_key: &str,
-    ) -> Result<()> {
+    pub(crate) fn remove_unavailable_collect_item(&self, job_id: i64, name: &str) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute(
                 "DELETE FROM collect_job_items
-                  WHERE job_id = ?1 AND subscription_key = ?2
+                  WHERE job_id = ?1 AND name = ?2
                     AND status = 'skipped' AND error_code = 'unavailable'",
-                params![job_id, subscription_key],
+                params![job_id, name],
             )?;
             Ok(())
         })
     }
 
     /// Return the ids of clients with one delivered job.
+    /// Return true when the client has a queued or delivered job.
+    pub fn collect_client_has_active_job(&self, client_id: i64) -> Result<bool> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM collect_jobs
+                  WHERE client_id = ?1 AND status IN ('queued', 'delivered')",
+                params![client_id],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+    }
+
     pub fn collect_client_ids_with_active_job(&self) -> Result<Vec<i64>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -949,8 +1066,7 @@ impl Db {
     pub fn insert_collect_job_item_if_absent(
         &self,
         job_id: i64,
-        subscription_key: &str,
-        ingest_subscription: Option<&str>,
+        name: &str,
         status: ItemStatus,
         models: &[String],
         error_code: Option<&str>,
@@ -960,47 +1076,18 @@ impl Db {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO collect_job_items
-                    (job_id, subscription_key, ingest_subscription, status, models,
-                     error_code, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(job_id, subscription_key) DO NOTHING",
-                params![
-                    job_id,
-                    subscription_key,
-                    ingest_subscription,
-                    status.as_str(),
-                    models,
-                    error_code,
-                    now_ms
-                ],
+                    (job_id, name, status, models, error_code, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(job_id, name) DO NOTHING",
+                params![job_id, name, status.as_str(), models, error_code, now_ms],
             )?;
             conn.query_row(
                 "SELECT * FROM collect_job_items
-                  WHERE job_id = ?1 AND subscription_key = ?2",
-                params![job_id, subscription_key],
+                  WHERE job_id = ?1 AND name = ?2",
+                params![job_id, name],
                 map_collect_job_item,
             )
             .map_err(Into::into)
-        })
-    }
-
-    /// Store the models that one client reported for one subscription.
-    pub fn update_collect_subscription_reported_models(
-        &self,
-        client_id: i64,
-        subscription_key: &str,
-        models: &[String],
-        now_ms: i64,
-    ) -> Result<()> {
-        let models = serde_json::to_string(models)?;
-        self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE collect_subscriptions
-                    SET reported_models = ?3, updated_at_ms = ?4
-                  WHERE client_id = ?1 AND subscription_key = ?2",
-                params![client_id, subscription_key, models, now_ms],
-            )?;
-            Ok(())
         })
     }
 
@@ -1069,20 +1156,18 @@ impl Db {
     pub fn ingest_collect_item(
         &self,
         job_id: i64,
-        subscription_key: &str,
         snapshot: &RequestedSubscription,
         key: &str,
-        reported_models: &[String],
         now_ms: i64,
     ) -> Result<CollectJobItem> {
-        let _ = reported_models;
+        let name = snapshot.name.as_str();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(existing) = tx
                 .query_row(
                     "SELECT * FROM collect_job_items
-                      WHERE job_id = ?1 AND subscription_key = ?2",
-                    params![job_id, subscription_key],
+                      WHERE job_id = ?1 AND name = ?2",
+                    params![job_id, name],
                     map_collect_job_item,
                 )
                 .optional()?
@@ -1093,20 +1178,19 @@ impl Db {
 
             let input = NormalizedIngest {
                 key: key.to_string(),
-                subscription: snapshot.ingest_subscription.clone(),
+                subscription: snapshot.name.clone(),
                 models: snapshot.models.clone(),
             };
             let outcome = crate::store::ingest_key_tx(&tx, input, now_ms)?;
             let models = serde_json::to_string(&snapshot.models)?;
             tx.execute(
                 "INSERT INTO collect_job_items
-                    (job_id, subscription_key, ingest_subscription, status, key_fingerprint,
-                     api_key_id, replaced_api_key_id, models, created_at_ms)
-                 VALUES (?1, ?2, ?3, 'success', ?4, ?5, ?6, ?7, ?8)",
+                    (job_id, name, status, key_fingerprint, api_key_id,
+                     replaced_api_key_id, models, created_at_ms)
+                 VALUES (?1, ?2, 'success', ?3, ?4, ?5, ?6, ?7)",
                 params![
                     job_id,
-                    subscription_key,
-                    snapshot.ingest_subscription,
+                    name,
                     fingerprint(key),
                     outcome.record.id,
                     outcome.replaced.as_ref().map(|replaced| replaced.id),
@@ -1210,21 +1294,21 @@ impl Db {
         now_ms: i64,
     ) -> Result<CollectBatchSchedule> {
         let client_ids = serde_json::to_string(&input.client_ids)?;
-        let subscription_keys = input
-            .subscription_keys
+        let subscription_names = input
+            .subscription_names
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO collect_batch_schedules
-                    (label, client_ids, subscription_keys, subscription_timeout_ms, budget_ms,
+                    (label, client_ids, subscription_names, subscription_timeout_ms, budget_ms,
                      job_deadline_secs, expression, enabled, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
                 params![
                     input.label,
                     client_ids,
-                    subscription_keys,
+                    subscription_names,
                     input.subscription_timeout_ms as i64,
                     input.budget_ms as i64,
                     input.job_deadline_secs as i64,
@@ -1251,15 +1335,15 @@ impl Db {
         now_ms: i64,
     ) -> Result<Option<CollectBatchSchedule>> {
         let client_ids = serde_json::to_string(&input.client_ids)?;
-        let subscription_keys = input
-            .subscription_keys
+        let subscription_names = input
+            .subscription_names
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
         self.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE collect_batch_schedules
-                    SET label = ?2, client_ids = ?3, subscription_keys = ?4,
+                    SET label = ?2, client_ids = ?3, subscription_names = ?4,
                         subscription_timeout_ms = ?5, budget_ms = ?6, job_deadline_secs = ?7,
                         expression = ?8, enabled = ?9, updated_at_ms = ?10
                   WHERE id = ?1",
@@ -1267,7 +1351,7 @@ impl Db {
                     id,
                     input.label,
                     client_ids,
-                    subscription_keys,
+                    subscription_names,
                     input.subscription_timeout_ms as i64,
                     input.budget_ms as i64,
                     input.job_deadline_secs as i64,
@@ -1362,12 +1446,12 @@ fn get_u64(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<u64> {
 
 fn map_collect_batch_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectBatchSchedule> {
     let client_ids: String = row.get("client_ids")?;
-    let subscription_keys: Option<String> = row.get("subscription_keys")?;
+    let subscription_names: Option<String> = row.get("subscription_names")?;
     Ok(CollectBatchSchedule {
         id: row.get("id")?,
         label: row.get("label")?,
         client_ids: serde_json::from_str(&client_ids).unwrap_or_default(),
-        subscription_keys: subscription_keys
+        subscription_names: subscription_names
             .map(|raw| serde_json::from_str(&raw).unwrap_or_default()),
         subscription_timeout_ms: get_u64(row, "subscription_timeout_ms")?,
         budget_ms: get_u64(row, "budget_ms")?,
@@ -1438,8 +1522,7 @@ fn map_collect_job_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollectJobI
     Ok(CollectJobItem {
         id: row.get("id")?,
         job_id: row.get("job_id")?,
-        subscription_key: row.get("subscription_key")?,
-        ingest_subscription: row.get("ingest_subscription")?,
+        name: row.get("name")?,
         status: ItemStatus::parse(&status).unwrap_or(ItemStatus::Failed),
         key_fingerprint: row.get("key_fingerprint")?,
         api_key_id: row.get("api_key_id")?,
@@ -1470,11 +1553,8 @@ fn map_collect_subscription(row: &rusqlite::Row<'_>) -> rusqlite::Result<Collect
     Ok(CollectSubscription {
         id: row.get("id")?,
         client_id: row.get("client_id")?,
-        subscription_key: row.get("subscription_key")?,
-        kind: row.get("kind")?,
-        ingest_subscription: row.get("ingest_subscription")?,
+        name: row.get("name")?,
         models: parse_json_string_list(row.get("models")?)?,
-        reported_models: parse_json_string_list(row.get("reported_models")?)?,
         enabled: row.get("enabled")?,
         available: row.get("available")?,
         last_seen_ms: row.get("last_seen_ms")?,

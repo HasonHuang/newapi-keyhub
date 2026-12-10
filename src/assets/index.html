@@ -464,19 +464,19 @@
             <div class="settings-form">
               <div class="form-row collect-settings-row">
                 <div class="field">
-                  <label for="collect-settings-subscription-timeout">单订阅超时（秒）</label>
+                  <label for="collect-settings-subscription-timeout">单订阅执行时限（秒）</label>
                   <input id="collect-settings-subscription-timeout" type="number" min="1" max="30" step="1" inputmode="numeric" value="5">
-                  <p class="field-hint">范围 1 到 30 秒。批次可单独覆盖。</p>
+                  <p class="field-hint">一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒。批次可单独覆盖。</p>
                 </div>
                 <div class="field">
-                  <label for="collect-settings-budget">任务总预算（秒）</label>
+                  <label for="collect-settings-budget">采集总时长（秒）</label>
                   <input id="collect-settings-budget" type="number" min="1" max="300" step="1" inputmode="numeric" value="60">
-                  <p class="field-hint">范围 1 到 300 秒。批次可单独覆盖。</p>
+                  <p class="field-hint">一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。批次可单独覆盖。</p>
                 </div>
                 <div class="field">
-                  <label for="collect-settings-deadline">任务截止（秒）</label>
+                  <label for="collect-settings-deadline">结果等待时限（秒）</label>
                   <input id="collect-settings-deadline" type="number" min="60" max="4200" step="1" inputmode="numeric" value="180">
-                  <p class="field-hint">范围 60 到 4200 秒。批次可单独覆盖。</p>
+                  <p class="field-hint">服务端从创建任务起等待结果的总时限。到点停止重投，再过 60 秒任务过期。范围 60 到 4200 秒。批次可单独覆盖。</p>
                 </div>
               </div>
               <p class="field-error" id="collect-settings-error" role="alert" hidden></p>

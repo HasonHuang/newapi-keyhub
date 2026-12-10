@@ -86,18 +86,18 @@ pub fn apply_result(
     let snapshot: HashMap<&str, &RequestedSubscription> = job
         .requested_subscriptions
         .iter()
-        .map(|subscription| (subscription.subscription_key.as_str(), subscription))
+        .map(|subscription| (subscription.name.as_str(), subscription))
         .collect();
     let mut seen: HashSet<&str> = HashSet::new();
     for item in &request.items {
-        if !snapshot.contains_key(item.subscription_key.as_str()) {
+        if !snapshot.contains_key(item.name.as_str()) {
             write_rejection(db, client, &job, now_ms, "unexpected_subscription")?;
             return Err(ApplyError {
                 code: "unexpected_subscription",
             }
             .into());
         }
-        if !seen.insert(item.subscription_key.as_str()) {
+        if !seen.insert(item.name.as_str()) {
             write_rejection(db, client, &job, now_ms, "bad_request")?;
             return Err(ApplyError {
                 code: "bad_request",
@@ -108,11 +108,10 @@ pub fn apply_result(
 
     // Fill the snapshot subscriptions that the result does not hold.
     for subscription in &job.requested_subscriptions {
-        if !seen.contains(subscription.subscription_key.as_str()) {
+        if !seen.contains(subscription.name.as_str()) {
             db.insert_collect_job_item_if_absent(
                 job.id,
-                &subscription.subscription_key,
-                Some(&subscription.ingest_subscription),
+                &subscription.name,
                 ItemStatus::Skipped,
                 &subscription.models,
                 Some("missing_item"),
@@ -123,33 +122,21 @@ pub fn apply_result(
 
     // Store the provided items in request order.
     for item in &request.items {
-        let subscription = snapshot[item.subscription_key.as_str()];
+        let subscription = snapshot[item.name.as_str()];
         // A subscription can be unavailable at delivery and available at
         // redelivery. The delivery-filter skip must not hide the later result.
-        db.remove_unavailable_collect_item(job.id, &item.subscription_key)?;
+        db.remove_unavailable_collect_item(job.id, &item.name)?;
         match &item.status {
             ResultItemStatus::Ok => match item.key.as_deref() {
                 Some(key) => {
-                    match validate_ingest(
-                        key,
-                        &subscription.ingest_subscription,
-                        subscription.models.clone(),
-                    ) {
+                    match validate_ingest(key, &subscription.name, subscription.models.clone()) {
                         Ok(normalized) => {
-                            db.ingest_collect_item(
-                                job.id,
-                                &item.subscription_key,
-                                subscription,
-                                &normalized.key,
-                                &item.models,
-                                now_ms,
-                            )?;
+                            db.ingest_collect_item(job.id, subscription, &normalized.key, now_ms)?;
                         }
                         Err(_) => {
                             db.insert_collect_job_item_if_absent(
                                 job.id,
-                                &item.subscription_key,
-                                Some(&subscription.ingest_subscription),
+                                &item.name,
                                 ItemStatus::Failed,
                                 &[],
                                 Some("bad_format"),
@@ -161,8 +148,7 @@ pub fn apply_result(
                 None => {
                     db.insert_collect_job_item_if_absent(
                         job.id,
-                        &item.subscription_key,
-                        Some(&subscription.ingest_subscription),
+                        &item.name,
                         ItemStatus::Failed,
                         &[],
                         Some("bad_format"),
@@ -173,43 +159,13 @@ pub fn apply_result(
             ResultItemStatus::Error { code } => {
                 db.insert_collect_job_item_if_absent(
                     job.id,
-                    &item.subscription_key,
-                    Some(&subscription.ingest_subscription),
+                    &item.name,
                     ItemStatus::Failed,
                     &[],
                     Some(code),
                     now_ms,
                 )?;
             }
-        }
-    }
-
-    // Store the client model report. It never changes the ingest models.
-    for item in &request.items {
-        if item.models.is_empty() {
-            continue;
-        }
-        db.update_collect_subscription_reported_models(
-            client.id,
-            &item.subscription_key,
-            &item.models,
-            now_ms,
-        )?;
-        let subscription = snapshot[item.subscription_key.as_str()];
-        if !same_models(&item.models, &subscription.models) {
-            db.insert_collect_event(&NewCollectEvent {
-                at_ms: now_ms,
-                actor: "agent".into(),
-                kind: "models_mismatch".into(),
-                severity: "warning".into(),
-                client_id: Some(client.id),
-                batch_id: job.batch_id,
-                job_id: Some(job.id),
-                detail: format!(
-                    "{}: client models differ from server models",
-                    item.subscription_key
-                ),
-            })?;
         }
     }
 
@@ -282,12 +238,6 @@ fn count_status(items: &[CollectJobItem], status: ItemStatus) -> usize {
     items.iter().filter(|item| item.status == status).count()
 }
 
-fn same_models(left: &[String], right: &[String]) -> bool {
-    let left: HashSet<&String> = left.iter().collect();
-    let right: HashSet<&String> = right.iter().collect();
-    left == right
-}
-
 fn write_rejection(
     db: &Db,
     client: &CollectClient,
@@ -349,15 +299,26 @@ mod tests {
         (state, db, client)
     }
 
-    fn enable_subscription(db: &Db, client_id: i64, key: &str, models: &[&str]) {
-        db.upsert_collect_subscriptions(client_id, &[key.into()], 2_000)
+    fn full(local_name: &str) -> String {
+        format!("cli_a/{local_name}")
+    }
+
+    fn enable_subscription(db: &Db, client_id: i64, local_name: &str, models: &[&str]) {
+        let slug = db.collect_client(client_id).unwrap().unwrap().slug;
+        let name = format!("{slug}/{local_name}");
+        db.upsert_collect_subscriptions(client_id, std::slice::from_ref(&name), 2_000)
+            .unwrap();
+        let subscription = db
+            .list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == name)
             .unwrap();
         db.update_collect_subscription(
             client_id,
-            key,
+            subscription.id,
             &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_subscription: None,
                 models: Some(models.iter().map(|model| model.to_string()).collect()),
             },
             2_000,
@@ -375,7 +336,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids,
-                subscription_keys: None,
+                subscription_names: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -395,7 +356,11 @@ mod tests {
         available: &[&str],
         now_ms: i64,
     ) -> CollectJob {
-        let subscriptions: Vec<String> = available.iter().map(|key| key.to_string()).collect();
+        let slug = db.collect_client(client_id).unwrap().unwrap().slug;
+        let subscriptions: Vec<String> = available
+            .iter()
+            .map(|key| format!("{slug}/{key}"))
+            .collect();
         let job = db
             .collect_batch_jobs(batch_id)
             .unwrap()
@@ -418,21 +383,19 @@ mod tests {
             .unwrap()
     }
 
-    fn ok_item(subscription_key: &str, key: &str, models: &[&str]) -> ResultItem {
+    fn ok_item(name: &str, key: &str) -> ResultItem {
         ResultItem {
-            subscription_key: subscription_key.into(),
+            name: full(name),
             status: ResultItemStatus::Ok,
             key: Some(key.into()),
-            models: models.iter().map(|model| model.to_string()).collect(),
         }
     }
 
-    fn error_item(subscription_key: &str, code: &str) -> ResultItem {
+    fn error_item(name: &str, code: &str) -> ResultItem {
         ResultItem {
-            subscription_key: subscription_key.into(),
+            name: full(name),
             status: ResultItemStatus::Error { code: code.into() },
             key: None,
-            models: Vec::new(),
         }
     }
 
@@ -453,11 +416,12 @@ mod tests {
         .0
     }
 
-    fn item_for<'a>(items: &'a [CollectJobItem], subscription_key: &str) -> &'a CollectJobItem {
+    fn item_for<'a>(items: &'a [CollectJobItem], local_name: &str) -> &'a CollectJobItem {
+        let name = full(local_name);
         items
             .iter()
-            .find(|item| item.subscription_key == subscription_key)
-            .unwrap_or_else(|| panic!("item {subscription_key} must exist"))
+            .find(|item| item.name == name)
+            .unwrap_or_else(|| panic!("item {name} must exist"))
     }
 
     fn apply_error_code(result: anyhow::Result<AppliedResult>) -> &'static str {
@@ -475,7 +439,7 @@ mod tests {
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
 
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
         let applied = apply_result(&state, &client, &request, 4_000).unwrap();
 
@@ -505,7 +469,7 @@ mod tests {
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a", "b"], 3_001);
 
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
         let applied = apply_result(&state, &client, &request, 4_000).unwrap();
 
         assert_eq!(applied.job_status, JobStatus::Partial);
@@ -525,7 +489,7 @@ mod tests {
         // Deliver only subscription a. The store marks b skipped/unavailable.
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
 
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
         apply_result(&state, &client, &request, 50_000).unwrap();
 
         let items = db.collect_job_items(job.id).unwrap();
@@ -550,7 +514,7 @@ mod tests {
 
         let request = result_request(
             &redelivered.job_uid,
-            vec![ok_item("a", "sk-a", &[]), ok_item("b", "sk-b", &[])],
+            vec![ok_item("a", "sk-a"), ok_item("b", "sk-b")],
         );
         let applied = apply_result(&state, &client, &request, 125_000).unwrap();
 
@@ -569,7 +533,7 @@ mod tests {
 
         let request = result_request(
             &job.job_uid,
-            vec![ok_item("a", "sk-1", &[]), ok_item("c", "sk-2", &[])],
+            vec![ok_item("a", "sk-1"), ok_item("c", "sk-2")],
         );
 
         assert_eq!(
@@ -595,7 +559,7 @@ mod tests {
         enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
         apply_result(&state, &client, &request, 4_000).unwrap();
         let second = apply_result(&state, &client, &request, 5_000).unwrap();
@@ -613,12 +577,12 @@ mod tests {
     }
 
     #[test]
-    fn server_models_win_and_reported_models_is_stored() {
+    fn server_models_are_the_only_ingest_models() {
         let (state, db, client) = new_state();
         enable_subscription(&db, client.id, "a", &["server-m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &["client-m"])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
         apply_result(&state, &client, &request, 4_000).unwrap();
 
@@ -627,33 +591,9 @@ mod tests {
             .list_collect_subscriptions(client.id)
             .unwrap()
             .into_iter()
-            .find(|subscription| subscription.subscription_key == "a")
+            .find(|subscription| subscription.name == full("a"))
             .unwrap();
-        assert_eq!(subscription.reported_models, vec!["client-m"]);
         assert_eq!(subscription.models, vec!["server-m"]);
-    }
-
-    #[test]
-    fn model_mismatch_writes_warning_event() {
-        let (state, db, client) = new_state();
-        enable_subscription(&db, client.id, "a", &["server-m"]);
-        let batch = new_batch(&db, vec![client.id], 3_000);
-        let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &["client-m"])]);
-
-        apply_result(&state, &client, &request, 4_000).unwrap();
-
-        let event = db
-            .list_collect_events(10)
-            .unwrap()
-            .into_iter()
-            .find(|event| event.kind == "models_mismatch")
-            .expect("a models_mismatch event must exist");
-        assert_eq!(event.severity, "warning");
-        assert_eq!(event.actor, "agent");
-        assert_eq!(event.client_id, Some(client.id));
-        assert_eq!(event.job_id, Some(job.id));
-        assert_eq!(event.detail, "a: client models differ from server models");
     }
 
     #[test]
@@ -663,7 +603,7 @@ mod tests {
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
         // Deadline is 3_000 + 180_000. Grace is 60_000.
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
         let applied = apply_result(&state, &client, &request, 211_000).unwrap();
 
@@ -677,7 +617,7 @@ mod tests {
         enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
         assert_eq!(
             apply_error_code(apply_result(&state, &client, &request, 243_001)),
@@ -693,7 +633,7 @@ mod tests {
         enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-secret-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-secret-1")]);
 
         apply_result(&state, &client, &request, 4_000).unwrap();
 
@@ -710,7 +650,7 @@ mod tests {
         enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk\u{1}bad", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk\u{1}bad")]);
 
         let applied = apply_result(&state, &client, &request, 4_000).unwrap();
 
@@ -744,7 +684,7 @@ mod tests {
 
         let request = result_request(
             &job.job_uid,
-            vec![ok_item("x", "sk-1", &[]), error_item("y", "timeout")],
+            vec![ok_item("x", "sk-1"), error_item("y", "timeout")],
         );
         let applied = apply_result(&state, &client, &request, 4_000).unwrap();
 
@@ -770,7 +710,7 @@ mod tests {
         })
         .unwrap();
 
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
         let applied = apply_result(&state, &client, &request, 4_000).unwrap();
 
         assert_eq!(applied.job_status, JobStatus::Succeeded);
@@ -795,7 +735,7 @@ mod tests {
 
         let second_batch = new_batch(&db, vec![client.id], 5_000);
         let second_job = deliver_job(&db, second_batch.batch.id, client.id, &["a"], 5_001);
-        let success = result_request(&second_job.job_uid, vec![ok_item("a", "sk-2", &[])]);
+        let success = result_request(&second_job.job_uid, vec![ok_item("a", "sk-2")]);
         apply_result(&state, &client, &success, 6_000).unwrap();
 
         let stored = db.collect_client(client.id).unwrap().unwrap();
@@ -812,7 +752,7 @@ mod tests {
         let job = batch.jobs[0].clone();
         assert_eq!(job.status, JobStatus::Queued);
 
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
         assert_eq!(
             apply_error_code(apply_result(&state, &client, &request, 4_000)),
             "bad_request"
@@ -836,7 +776,7 @@ mod tests {
         enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "  sk-1  ", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "  sk-1  ")]);
 
         apply_result(&state, &client, &request, 4_000).unwrap();
 
@@ -866,7 +806,7 @@ mod tests {
         enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1", &[])]);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
         assert_eq!(
             apply_error_code(apply_result(&state, &other, &request, 4_000)),

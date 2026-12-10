@@ -5,10 +5,10 @@ use crate::validation::{MAX_MODEL_LEN, MAX_MODELS};
 /// One partial update of a subscription row.
 ///
 /// `None` keeps the stored value. `Some` replaces it.
+/// A subscription name is immutable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectSubscriptionPatch {
     pub enabled: Option<bool>,
-    pub ingest_subscription: Option<String>,
     pub models: Option<Vec<String>>,
 }
 
@@ -31,18 +31,45 @@ pub fn validate_client_slug(slug: &str) -> Result<()> {
     Ok(())
 }
 
-/// Check one subscription key.
+/// Check one local subscription name.
 ///
-/// The key must match `^[A-Za-z0-9._-]{1,64}$` and must not contain `..`.
-pub fn validate_subscription_key(key: &str) -> Result<()> {
-    let valid_len = (1..=64).contains(&key.len());
-    let valid_chars = key
+/// The name must match `^[A-Za-z0-9._-]{1,64}$` and must not contain `..`.
+pub fn validate_subscription_local_name(name: &str) -> Result<()> {
+    let valid_len = (1..=64).contains(&name.len());
+    let valid_chars = name
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if !valid_len || !valid_chars || key.contains("..") {
+    if !valid_len || !valid_chars || name.contains("..") {
         bail!("订阅标识必须匹配 ^[A-Za-z0-9._-]{{1,64}}$，且不能包含 `..`");
     }
     Ok(())
+}
+
+/// Check one full subscription name.
+///
+/// The name must have the form `<client slug>/<local name>`.
+pub fn validate_subscription_name(name: &str) -> Result<()> {
+    let Some((slug, local)) = name.split_once('/') else {
+        bail!("订阅名称必须符合 `客户端标识/订阅标识`");
+    };
+    if local.contains('/') {
+        bail!("订阅名称只能包含一个 `/`");
+    }
+    validate_client_slug(slug)?;
+    validate_subscription_local_name(local)?;
+    if name.len() > 97 {
+        bail!("订阅名称不能超过 97 个字符");
+    }
+    Ok(())
+}
+
+/// Check that one subscription name belongs to this client.
+pub fn validate_owned_subscription_name(slug: &str, name: &str) -> Result<()> {
+    let prefix = format!("{slug}/");
+    let Some(local) = name.strip_prefix(&prefix) else {
+        bail!("订阅名称必须以前缀 `{slug}/` 开头");
+    };
+    validate_subscription_local_name(local)
 }
 
 /// Check and clean one server-authoritative model list.
@@ -78,28 +105,11 @@ pub fn validate_subscription_models(models: &[String]) -> Result<Vec<String>> {
     Ok(cleaned)
 }
 
-/// Build the default ingest subscription for one client subscription.
-pub fn default_ingest_subscription(slug: &str, subscription_key: &str) -> String {
-    format!("{slug}/{subscription_key}")
-}
-
-/// Check that one ingest subscription belongs to this client.
-///
-/// The prefix must be `<slug>/`. The suffix must pass
-/// [`validate_subscription_key`].
-pub fn validate_ingest_subscription(slug: &str, ingest_subscription: &str) -> Result<()> {
-    let prefix = format!("{slug}/");
-    let Some(suffix) = ingest_subscription.strip_prefix(&prefix) else {
-        bail!("ingest_subscription 必须以前缀 `{slug}/` 开头");
-    };
-    validate_subscription_key(suffix)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::collect::auth::{NewCollectClient, create_client};
+    use crate::collect::store::NewCollectBatchSchedule;
     use crate::store::Db;
 
     fn client(db: &Db, slug: &str) -> crate::collect::model::CollectClient {
@@ -127,18 +137,17 @@ mod tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_subscriptions(client.id, &["claude".into(), "codex".into()], 10)
-            .unwrap();
+        db.upsert_collect_subscriptions(
+            client.id,
+            &["cli_a/claude".into(), "cli_a/codex".into()],
+            10,
+        )
+        .unwrap();
         let rows = db.list_collect_subscriptions(client.id).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| !r.enabled && r.available));
-        assert_eq!(
-            rows.iter()
-                .find(|r| r.subscription_key == "claude")
-                .unwrap()
-                .ingest_subscription,
-            "cli_a/claude"
-        );
+        assert_eq!(rows[0].name, "cli_a/claude");
+        assert_eq!(rows[1].name, "cli_a/codex");
     }
 
     #[test]
@@ -153,18 +162,13 @@ mod tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_subscriptions(client.id, &["a".into(), "b".into()], 10)
+        db.upsert_collect_subscriptions(client.id, &["cli_a/a".into(), "cli_a/b".into()], 10)
             .unwrap();
-        db.mark_collect_subscriptions_missing(client.id, &["a".into()], 20)
+        db.mark_collect_subscriptions_missing(client.id, &["cli_a/a".into()], 20)
             .unwrap();
-        assert!(
-            !db.list_collect_subscriptions(client.id)
-                .unwrap()
-                .iter()
-                .find(|r| r.subscription_key == "b")
-                .unwrap()
-                .available
-        );
+        let rows = db.list_collect_subscriptions(client.id).unwrap();
+        assert!(rows.iter().find(|r| r.name == "cli_a/a").unwrap().available);
+        assert!(!rows.iter().find(|r| r.name == "cli_a/b").unwrap().available);
         db.mark_all_collect_subscriptions_unavailable(client.id, 30)
             .unwrap();
         assert!(
@@ -176,41 +180,230 @@ mod tests {
     }
 
     #[test]
-    fn subscription_key_charset_is_restricted() {
-        assert!(validate_subscription_key("claude-main").is_ok());
-        assert!(validate_subscription_key("a/b").is_err());
-        assert!(validate_subscription_key("a b").is_err());
-        assert!(validate_subscription_key("../x").is_err());
-        assert!(validate_ingest_subscription("cli_a", "cli_a/a/b").is_err());
+    fn subscription_name_roundtrips_and_rejects_foreign_names() {
+        assert!(validate_subscription_name("cli_a/a").is_ok());
+        assert!(validate_subscription_name("cli_a/a.b-c_9").is_ok());
+        assert!(validate_owned_subscription_name("cli_a", "cli_a/a").is_ok());
+        assert!(validate_owned_subscription_name("cli_a", "cli_b/a").is_err());
+        assert!(validate_subscription_name("a").is_err());
+        assert!(validate_subscription_name("cli_a/a/b").is_err());
+        assert!(validate_subscription_name("cli_a/").is_err());
+        assert!(validate_subscription_name("cli_a/../x").is_err());
+        assert!(validate_subscription_name("Upper/a").is_err());
+        assert!(validate_subscription_name("cli_a/a b").is_err());
     }
 
     #[test]
     fn enabling_subscription_requires_models() {
         let db = Db::in_memory().unwrap();
-        let (client, _) = create_client(
-            &db,
-            &NewCollectClient {
-                slug: "cli_a".into(),
-                name: "A".into(),
-            },
-            1,
-        )
-        .unwrap();
-        db.upsert_collect_subscriptions(client.id, &["a".into()], 10)
+        let client = client(&db, "cli_a");
+        db.upsert_collect_subscriptions(client.id, &["cli_a/a".into()], 10)
             .unwrap();
+        let subscription = db.list_collect_subscriptions(client.id).unwrap()[0].clone();
         assert!(
             db.update_collect_subscription(
                 client.id,
-                "a",
+                subscription.id,
                 &CollectSubscriptionPatch {
                     enabled: Some(true),
-                    ingest_subscription: None,
                     models: None,
                 },
                 20
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn add_and_delete_subscription() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        let added = db
+            .add_collect_subscription(
+                client.id,
+                "cli_a/claude",
+                &["claude-sonnet".into()],
+                false,
+                10,
+            )
+            .unwrap();
+        assert_eq!(added.name, "cli_a/claude");
+        assert!(!added.available);
+        assert!(!added.enabled);
+
+        assert_eq!(db.list_collect_subscriptions(client.id).unwrap().len(), 1);
+        assert!(db.delete_collect_subscription(client.id, added.id).unwrap());
+        assert!(!db.delete_collect_subscription(client.id, added.id).unwrap());
+        assert!(db.list_collect_subscriptions(client.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_enables_subscription_and_preserves_it_on_later_report() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_subscriptions(client.id, &["cli_a/a".into()], 10)
+            .unwrap();
+        let subscription = db.list_collect_subscriptions(client.id).unwrap()[0].clone();
+        db.update_collect_subscription(
+            client.id,
+            subscription.id,
+            &CollectSubscriptionPatch {
+                enabled: Some(true),
+                models: Some(vec!["m1".into()]),
+            },
+            20,
+        )
+        .unwrap();
+
+        db.upsert_collect_subscriptions(client.id, &["cli_a/a".into()], 30)
+            .unwrap();
+        let row = db.list_collect_subscriptions(client.id).unwrap()[0].clone();
+        assert!(row.enabled);
+        assert_eq!(row.name, "cli_a/a");
+        assert_eq!(row.models, vec!["m1".to_string()]);
+        assert_eq!(row.last_seen_ms, Some(30));
+    }
+
+    #[test]
+    fn disabled_subscription_can_clear_models() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_subscriptions(client.id, &["cli_a/a".into()], 10)
+            .unwrap();
+        let subscription = db.list_collect_subscriptions(client.id).unwrap()[0].clone();
+        db.update_collect_subscription(
+            client.id,
+            subscription.id,
+            &CollectSubscriptionPatch {
+                enabled: Some(true),
+                models: Some(vec!["m1".into()]),
+            },
+            20,
+        )
+        .unwrap();
+        db.update_collect_subscription(
+            client.id,
+            subscription.id,
+            &CollectSubscriptionPatch {
+                enabled: Some(false),
+                models: Some(Vec::new()),
+            },
+            30,
+        )
+        .unwrap();
+        let row = db.list_collect_subscriptions(client.id).unwrap()[0].clone();
+        assert!(!row.enabled);
+        assert!(row.models.is_empty());
+    }
+
+    #[test]
+    fn update_unknown_subscription_is_an_error() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        assert!(
+            db.update_collect_subscription(
+                client.id,
+                999,
+                &CollectSubscriptionPatch {
+                    enabled: None,
+                    models: None,
+                },
+                20
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn upsert_rejects_foreign_subscription_names() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        assert!(
+            db.upsert_collect_subscriptions(client.id, &["cli_b/a".into()], 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn upsert_unknown_client_is_an_error() {
+        let db = Db::in_memory().unwrap();
+        assert!(
+            db.upsert_collect_subscriptions(999, &["cli_x/a".into()], 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn delete_client_cascades_subscriptions() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_subscriptions(client.id, &["cli_a/a".into()], 10)
+            .unwrap();
+        assert!(db.delete_collect_client(client.id).unwrap());
+        assert!(db.collect_client(client.id).unwrap().is_none());
+        assert!(db.list_collect_subscriptions(client.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_client_removes_it_from_batch_schedules() {
+        let db = Db::in_memory().unwrap();
+        let first = client(&db, "cli_a");
+        let other = client(&db, "cli_b");
+        db.create_collect_batch_schedule(
+            &NewCollectBatchSchedule {
+                label: None,
+                client_ids: vec![first.id],
+                subscription_names: None,
+                subscription_timeout_ms: 5_000,
+                budget_ms: 60_000,
+                job_deadline_secs: 180,
+                expression: "0 */30 * * * *".into(),
+                enabled: true,
+            },
+            10,
+        )
+        .unwrap();
+        let shared = db
+            .create_collect_batch_schedule(
+                &NewCollectBatchSchedule {
+                    label: None,
+                    client_ids: vec![first.id, other.id],
+                    subscription_names: None,
+                    subscription_timeout_ms: 5_000,
+                    budget_ms: 60_000,
+                    job_deadline_secs: 180,
+                    expression: "0 */10 * * * *".into(),
+                    enabled: true,
+                },
+                10,
+            )
+            .unwrap();
+
+        db.delete_collect_client(first.id).unwrap();
+
+        let schedules = db.list_collect_batch_schedules().unwrap();
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].id, shared.id);
+        assert_eq!(schedules[0].client_ids, vec![other.id]);
+    }
+
+    #[test]
+    fn list_subscriptions_are_ordered_by_name() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_subscriptions(
+            client.id,
+            &["cli_a/b".into(), "cli_a/a".into(), "cli_a/c".into()],
+            10,
+        )
+        .unwrap();
+        let names: Vec<String> = db
+            .list_collect_subscriptions(client.id)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["cli_a/a", "cli_a/b", "cli_a/c"]);
     }
 
     #[test]
@@ -229,150 +422,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_subscription_key_accepts_dots_and_rejects_dotdot() {
-        assert!(validate_subscription_key("A.b_c-9").is_ok());
-        assert!(validate_subscription_key(&"a".repeat(64)).is_ok());
-        assert!(validate_subscription_key(&"a".repeat(65)).is_err());
-        assert!(validate_subscription_key("").is_err());
-        assert!(validate_subscription_key("..").is_err());
-        assert!(validate_subscription_key("a..b").is_err());
-        assert!(validate_subscription_key("a\nb").is_err());
-    }
-
-    #[test]
-    fn ingest_subscription_requires_the_client_prefix_and_safe_suffix() {
-        assert!(validate_ingest_subscription("cli_a", "cli_a/claude-main").is_ok());
-        assert!(validate_ingest_subscription("cli_a", "cli_a/").is_err());
-        assert!(validate_ingest_subscription("cli_a", "cli_a2/claude-main").is_err());
-        assert!(validate_ingest_subscription("cli_a", "/claude-main").is_err());
-        assert!(validate_ingest_subscription("cli_a", "cli_a/../x").is_err());
-        assert_eq!(
-            default_ingest_subscription("cli_a", "claude-main"),
-            "cli_a/claude-main"
-        );
-    }
-
-    #[test]
-    fn list_collect_subscriptions_is_ordered_and_maps_null_models_to_empty() {
-        let db = Db::in_memory().unwrap();
-        let client = client(&db, "cli_a");
-        db.upsert_collect_subscriptions(client.id, &["b".into(), "a".into(), "c".into()], 10)
-            .unwrap();
-        let rows = db.list_collect_subscriptions(client.id).unwrap();
-        let keys: Vec<&str> = rows
-            .iter()
-            .map(|row| row.subscription_key.as_str())
-            .collect();
-        assert_eq!(keys, ["a", "b", "c"]);
-        assert!(rows.iter().all(|row| row.models.is_empty()));
-        assert!(rows.iter().all(|row| row.reported_models.is_empty()));
-        assert!(rows.iter().all(|row| row.kind == "unknown"));
-    }
-
-    #[test]
-    fn mark_missing_with_empty_list_marks_every_subscription_unavailable() {
-        let db = Db::in_memory().unwrap();
-        let client = client(&db, "cli_a");
-        db.upsert_collect_subscriptions(client.id, &["a".into(), "b".into()], 10)
-            .unwrap();
-        db.mark_collect_subscriptions_missing(client.id, &[], 20)
-            .unwrap();
-        assert!(
-            db.list_collect_subscriptions(client.id)
-                .unwrap()
-                .iter()
-                .all(|row| !row.available)
-        );
-    }
-
-    #[test]
-    fn update_enables_subscription_and_preserves_it_on_later_report() {
-        let db = Db::in_memory().unwrap();
-        let client = client(&db, "cli_a");
-        db.upsert_collect_subscriptions(client.id, &["a".into()], 10)
-            .unwrap();
-        db.update_collect_subscription(
-            client.id,
-            "a",
-            &CollectSubscriptionPatch {
-                enabled: Some(true),
-                ingest_subscription: Some("cli_a/custom".into()),
-                models: Some(vec!["m1".into()]),
-            },
-            20,
-        )
-        .unwrap();
-
-        db.upsert_collect_subscriptions(client.id, &["a".into()], 30)
-            .unwrap();
-        let row = db
-            .list_collect_subscriptions(client.id)
-            .unwrap()
-            .into_iter()
-            .find(|row| row.subscription_key == "a")
-            .unwrap();
-        assert!(row.enabled);
-        assert_eq!(row.ingest_subscription, "cli_a/custom");
-        assert_eq!(row.models, vec!["m1".to_string()]);
-        assert_eq!(row.last_seen_ms, Some(30));
-    }
-
-    #[test]
-    fn update_rejects_foreign_ingest_prefix() {
-        let db = Db::in_memory().unwrap();
-        let client = client(&db, "cli_a");
-        db.upsert_collect_subscriptions(client.id, &["a".into()], 10)
-            .unwrap();
-        assert!(
-            db.update_collect_subscription(
-                client.id,
-                "a",
-                &CollectSubscriptionPatch {
-                    enabled: Some(false),
-                    ingest_subscription: Some("cli_b/a".into()),
-                    models: None,
-                },
-                20
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn update_unknown_subscription_is_an_error() {
-        let db = Db::in_memory().unwrap();
-        let client = client(&db, "cli_a");
-        assert!(
-            db.update_collect_subscription(
-                client.id,
-                "missing",
-                &CollectSubscriptionPatch {
-                    enabled: None,
-                    ingest_subscription: None,
-                    models: None,
-                },
-                20
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn upsert_rejects_invalid_subscription_keys() {
-        let db = Db::in_memory().unwrap();
-        let client = client(&db, "cli_a");
-        assert!(
-            db.upsert_collect_subscriptions(client.id, &["a/b".into()], 10)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn upsert_unknown_client_is_an_error() {
-        let db = Db::in_memory().unwrap();
-        assert!(
-            db.upsert_collect_subscriptions(999, &["a".into()], 10)
-                .is_err()
-        );
+    fn validate_local_name_accepts_dots_and_rejects_dotdot() {
+        assert!(validate_subscription_local_name("A.b_c-9").is_ok());
+        assert!(validate_subscription_local_name(&"a".repeat(64)).is_ok());
+        assert!(validate_subscription_local_name(&"a".repeat(65)).is_err());
+        assert!(validate_subscription_local_name("").is_err());
+        assert!(validate_subscription_local_name("..").is_err());
+        assert!(validate_subscription_local_name("a..b").is_err());
+        assert!(validate_subscription_local_name("a\nb").is_err());
     }
 }

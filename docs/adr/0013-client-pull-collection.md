@@ -131,6 +131,10 @@ Agent 接口使用行文本。管理接口仍然使用 JSON。
 - 推送规则仍为“订阅 + 模型 → 渠道”。模型只匹配 Key。渠道模型由 NewAPI 管理。
 - 详细记录见 [ADR 0014：业务术语改为订阅](0014-subscription-terminology-and-api-v6.md)。
 
+## 2026-12-10 更新：订阅单一名称
+
+订阅模型改为单一名称，脚本映射改为客户端显式配置。详见 [ADR 0016](0016-single-subscription-name.md)。
+
 ## 相关记录
 
 - [设计规范](../superpowers/specs/2026-12-01-active-key-collection-design.md)

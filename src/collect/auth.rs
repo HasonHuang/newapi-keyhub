@@ -28,7 +28,7 @@ pub fn create_client(
 pub fn create_client_with_subscriptions(
     db: &Db,
     input: &NewCollectClient,
-    subscription_keys: &[String],
+    subscription_names: &[String],
     now_ms: i64,
 ) -> Result<(CollectClient, String)> {
     validate_client_slug(&input.slug)?;
@@ -38,7 +38,7 @@ pub fn create_client_with_subscriptions(
         &input.slug,
         &input.name,
         &token_hash,
-        subscription_keys,
+        subscription_names,
         now_ms,
     )?;
     Ok((client, token))
@@ -199,7 +199,7 @@ mod tests {
             100,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("订阅标识"));
+        assert!(error.to_string().contains("订阅名称"));
         assert!(db.collect_client_by_slug("cli_bad").unwrap().is_none());
     }
 

@@ -1,0 +1,8 @@
+# KeyHub 订阅映射示例。
+# 复制到 /etc/keyhub/subscriptions.conf。
+# 每行格式：完整订阅名=脚本绝对路径 或 完整订阅名=env:变量名。
+# 订阅名与脚本文件名没有关系。
+# 前缀必须是本客户端的 slug。把 mac 替换为你的客户端标识。
+
+mac/console=/etc/keyhub/scripts/get-key.sh
+mac/main=env:OPENAI_API_KEY

@@ -41,7 +41,23 @@ async fn report_subscriptions(app: &TestApp, token: &str, subscriptions: &str) {
 }
 
 async fn enable_subscription(app: &TestApp, client_id: i64, subscription: &str, models: &[&str]) {
-    let path = format!("/api/admin/collect/clients/{client_id}/subscriptions/{subscription}");
+    let (status, body) = call(
+        app,
+        Method::GET,
+        &format!("/api/admin/collect/clients/{client_id}/subscriptions"),
+        Some(app.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list subscriptions failed: {body}");
+    let subscription_id = body_of(&body)
+        .as_array()
+        .expect("subscriptions")
+        .iter()
+        .find(|row| row["name"] == subscription)
+        .and_then(|row| row["id"].as_i64())
+        .expect("subscription id");
+    let path = format!("/api/admin/collect/clients/{client_id}/subscriptions/{subscription_id}");
     let (status, body) = call(
         app,
         Method::PUT,
@@ -99,11 +115,8 @@ async fn send_result(
     job_uid: &str,
     subscription: &str,
     key: &str,
-    models: &str,
 ) -> (StatusCode, String) {
-    let body = format!(
-        "PROTOCOL 1\nRESULT {job_uid}\nITEM {subscription} OK\nKEY\t{key}\nMODELS\t{models}\nEND\n"
-    );
+    let body = format!("PROTOCOL 1\nRESULT {job_uid}\nITEM {subscription} OK\nKEY\t{key}\nEND\n");
     call_text(app, SEND, token, &body).await
 }
 
@@ -121,13 +134,12 @@ fn active_keys(app: &TestApp) -> Vec<ApiKey> {
 
 async fn collect_once(app: &TestApp, slug: &str) -> (i64, i64, String) {
     let (client_id, token) = create_client(app, slug, "Agent").await;
-    report_subscriptions(app, &token, "claude").await;
-    enable_subscription(app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(app, &token, "cli_a/claude").await;
+    enable_subscription(app, client_id, "cli_a/claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(app, &[client_id]).await;
-    let poll = poll_collect(app, &token, "claude").await;
+    let poll = poll_collect(app, &token, "cli_a/claude").await;
     let uid = job_uid(&poll);
-    let (status, body) =
-        send_result(app, &token, &uid, "claude", "sk-live-1", "claude-sonnet").await;
+    let (status, body) = send_result(app, &token, &uid, "cli_a/claude", "sk-live-1").await;
     assert_eq!(status, StatusCode::OK, "send failed: {body}");
     assert_eq!(body, "PROTOCOL 1\nOK\nEND\n");
     let job_id = app.state.db.collect_batch_jobs(batch_id).expect("jobs")[0].id;
@@ -147,23 +159,14 @@ async fn manual_batch_collects_and_pushes() {
         &app,
         EVENTS,
         &client_token,
-        "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS claude\nEND\n",
+        "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS cli_a/claude\nEND\n",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
 
     // 4. Enable the subscription and set the server models.
-    let subscription_path = format!("/api/admin/collect/clients/{client_id}/subscriptions/claude");
-    let (status, response) = call(
-        &app,
-        Method::PUT,
-        &subscription_path,
-        Some(admin),
-        Some(json!({"enabled": true, "models": ["claude-sonnet"]})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
+    enable_subscription(&app, client_id, "cli_a/claude", &["claude-sonnet"]).await;
 
     // 5. Queue one manual batch.
     let (status, created) = call(
@@ -184,7 +187,7 @@ async fn manual_batch_collects_and_pushes() {
         &app,
         EVENTS,
         &client_token,
-        "PROTOCOL 1\nPOLL 5000\nSUBSCRIPTIONS claude\nEND\n",
+        "PROTOCOL 1\nPOLL 5000\nSUBSCRIPTIONS cli_a/claude\nEND\n",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -193,15 +196,13 @@ async fn manual_batch_collects_and_pushes() {
         "unexpected poll body: {poll}"
     );
     assert!(
-        poll.contains("\nSUBSCRIPTION claude 5000\n"),
+        poll.contains("\nSUBSCRIPTION cli_a/claude 5000\n"),
         "missing subscription line: {poll}"
     );
     let uid = job_uid(&poll);
 
     // 7. Send one result.
-    let result = format!(
-        "PROTOCOL 1\nRESULT {uid}\nITEM claude OK\nKEY\tsk-live-1\nMODELS\tclaude-sonnet\nEND\n"
-    );
+    let result = format!("PROTOCOL 1\nRESULT {uid}\nITEM cli_a/claude OK\nKEY\tsk-live-1\nEND\n");
     let (status, body) = call_text(&app, SEND, &client_token, &result).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, "PROTOCOL 1\nOK\nEND\n");
@@ -365,14 +366,13 @@ async fn result_for_another_client_is_rejected() {
     let app = spawn_app().await;
     let (client_a, token_a) = create_client(&app, "cli_a", "Agent A").await;
     let (_client_b, token_b) = create_client(&app, "cli_b", "Agent B").await;
-    report_subscriptions(&app, &token_a, "claude").await;
-    enable_subscription(&app, client_a, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token_a, "cli_a/claude").await;
+    enable_subscription(&app, client_a, "cli_a/claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(&app, &[client_a]).await;
-    let poll = poll_collect(&app, &token_a, "claude").await;
+    let poll = poll_collect(&app, &token_a, "cli_a/claude").await;
     let uid = job_uid(&poll);
 
-    let (status, body) =
-        send_result(&app, &token_b, &uid, "claude", "sk-live-1", "claude-sonnet").await;
+    let (status, body) = send_result(&app, &token_b, &uid, "cli_a/claude", "sk-live-1").await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
@@ -390,18 +390,18 @@ async fn result_for_another_client_is_rejected() {
 async fn disabled_subscription_is_not_requested() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_subscriptions(&app, &token, "claude codex").await;
-    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "cli_a/claude cli_a/codex").await;
+    enable_subscription(&app, client_id, "cli_a/claude", &["claude-sonnet"]).await;
     let _batch_id = create_batch(&app, &[client_id]).await;
 
-    let poll = poll_collect(&app, &token, "claude codex").await;
+    let poll = poll_collect(&app, &token, "cli_a/claude cli_a/codex").await;
 
     assert!(
-        poll.contains("\nSUBSCRIPTION claude 5000\n"),
+        poll.contains("\nSUBSCRIPTION cli_a/claude 5000\n"),
         "enabled subscription is missing: {poll}"
     );
     assert!(
-        !poll.contains("SUBSCRIPTION codex"),
+        !poll.contains("SUBSCRIPTION cli_a/codex "),
         "disabled subscription must not be requested: {poll}"
     );
 }
@@ -451,8 +451,8 @@ async fn audit_detail_has_no_key() {
 async fn check_does_not_claim_job() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_subscriptions(&app, &token, "claude").await;
-    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "cli_a/claude").await;
+    enable_subscription(&app, client_id, "cli_a/claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(&app, &[client_id]).await;
 
     let (status, body) = call_text(&app, EVENTS, &token, "PROTOCOL 1\nCHECK\nEND\n").await;
@@ -470,10 +470,10 @@ async fn check_does_not_claim_job() {
 async fn recovery_marks_delivered_failed() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_subscriptions(&app, &token, "claude").await;
-    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "cli_a/claude").await;
+    enable_subscription(&app, client_id, "cli_a/claude", &["claude-sonnet"]).await;
     let batch_id = create_batch(&app, &[client_id]).await;
-    let _poll = poll_collect(&app, &token, "claude").await;
+    let _poll = poll_collect(&app, &token, "cli_a/claude").await;
 
     let settings = CollectSettings::load(&app.state.db).expect("settings");
     let recovered = recover_orphans(&app.state.db, &settings, newapi_keyhub::now_ms())
@@ -496,8 +496,8 @@ async fn recovery_marks_delivered_failed() {
 async fn scheduled_run_now_applies_batch_parameters() {
     let app = spawn_app().await;
     let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
-    report_subscriptions(&app, &token, "claude").await;
-    enable_subscription(&app, client_id, "claude", &["claude-sonnet"]).await;
+    report_subscriptions(&app, &token, "cli_a/claude").await;
+    enable_subscription(&app, client_id, "cli_a/claude", &["claude-sonnet"]).await;
 
     let (status, body) = call(
         &app,
@@ -507,7 +507,7 @@ async fn scheduled_run_now_applies_batch_parameters() {
         Some(json!({
             "label": "每 30 分钟",
             "client_ids": [client_id],
-            "subscription_keys": ["claude"],
+            "subscription_names": ["cli_a/claude"],
             "subscription_timeout_ms": 7000,
             "budget_ms": 50000,
             "job_deadline_secs": 300,
@@ -531,11 +531,11 @@ async fn scheduled_run_now_applies_batch_parameters() {
     assert_eq!(created["batch"]["trigger"], "schedule");
     assert_eq!(created["batch"]["schedule_id"], json!(schedule_id));
 
-    let poll = poll_collect(&app, &token, "claude").await;
+    let poll = poll_collect(&app, &token, "cli_a/claude").await;
     let collect = poll
         .lines()
         .find(|line| line.starts_with("COLLECT "))
         .expect("COLLECT line");
     assert_eq!(collect.split(' ').nth(3), Some("50000"));
-    assert!(poll.contains("SUBSCRIPTION claude 7000"), "{poll}");
+    assert!(poll.contains("SUBSCRIPTION cli_a/claude 7000"), "{poll}");
 }

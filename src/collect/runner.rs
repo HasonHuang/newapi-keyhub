@@ -51,7 +51,7 @@ pub fn take_next_job(
 
         let mut subscriptions = Vec::new();
         for subscription in &candidate.requested_subscriptions {
-            if current_subscriptions.contains(&subscription.subscription_key) {
+            if current_subscriptions.contains(&subscription.name) {
                 subscriptions.push(subscription.clone());
             } else {
                 db.insert_skipped_collect_item(candidate.id, subscription, now_ms)?;
@@ -155,15 +155,22 @@ mod tests {
         .id
     }
 
-    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_subscriptions(client_id, &[key.into()], 10)
+    fn enable_subscription(db: &Db, client_id: i64, local_name: &str) {
+        let client = db.collect_client(client_id).unwrap().unwrap();
+        let name = format!("{}/{local_name}", client.slug);
+        db.upsert_collect_subscriptions(client_id, std::slice::from_ref(&name), 10)
+            .unwrap();
+        let subscription = db
+            .list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == name)
             .unwrap();
         db.update_collect_subscription(
             client_id,
-            key,
+            subscription.id,
             &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             20,
@@ -182,7 +189,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids,
-                subscription_keys: None,
+                subscription_names: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -229,7 +236,7 @@ mod tests {
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
-        let deliverable = take_next_job(&db, client, &["a".to_string()], &settings, 1_000)
+        let deliverable = take_next_job(&db, client, &["cli_a/a".to_string()], &settings, 1_000)
             .unwrap()
             .unwrap();
 
@@ -238,15 +245,14 @@ mod tests {
         assert_eq!(deliverable.job.attempt, 1);
         assert_eq!(deliverable.job.delivered_at_ms, Some(1_000));
         assert_eq!(deliverable.subscriptions.len(), 1);
-        assert_eq!(deliverable.subscriptions[0].subscription_key, "a");
+        assert_eq!(deliverable.subscriptions[0].name, "cli_a/a");
         assert_eq!(deliverable.budget_ms, 60_000);
 
         let items = db.collect_job_items(job_id).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].subscription_key, "b");
+        assert_eq!(items[0].name, "cli_a/b");
         assert_eq!(items[0].status, ItemStatus::Skipped);
         assert_eq!(items[0].error_code.as_deref(), Some("unavailable"));
-        assert_eq!(items[0].ingest_subscription.as_deref(), Some("cli_a/b"));
 
         let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
         assert_eq!(batch.status, BatchStatus::Running);
@@ -297,19 +303,19 @@ mod tests {
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
-        let first = take_next_job(&db, client, &["a".into()], &settings, 1_000)
+        let first = take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
             .unwrap()
             .unwrap();
         assert_eq!(first.job.attempt, 1);
 
         // The redelivery delay is 120 seconds. This call is too early.
         assert!(
-            take_next_job(&db, client, &["a".into()], &settings, 2_000)
+            take_next_job(&db, client, &["cli_a/a".into()], &settings, 2_000)
                 .unwrap()
                 .is_none()
         );
 
-        let second = take_next_job(&db, client, &["a".into()], &settings, 121_000)
+        let second = take_next_job(&db, client, &["cli_a/a".into()], &settings, 121_000)
             .unwrap()
             .unwrap();
         assert_eq!(second.job.id, job_id);
@@ -340,7 +346,7 @@ mod tests {
             .unwrap()
             .id;
 
-        take_next_job(&db, delivered_client, &["a".into()], &settings, 1_000)
+        take_next_job(&db, delivered_client, &["cli_a/a".into()], &settings, 1_000)
             .unwrap()
             .unwrap();
 
@@ -351,7 +357,7 @@ mod tests {
             take_next_job(
                 &db,
                 delivered_client,
-                &["a".into()],
+                &["cli_a/a".into()],
                 &settings,
                 after_deadline
             )
@@ -359,9 +365,15 @@ mod tests {
             .is_none()
         );
         assert!(
-            take_next_job(&db, queued_client, &["a".into()], &settings, after_deadline)
-                .unwrap()
-                .is_none()
+            take_next_job(
+                &db,
+                queued_client,
+                &["cli_b/a".into()],
+                &settings,
+                after_deadline
+            )
+            .unwrap()
+            .is_none()
         );
 
         assert_eq!(
@@ -421,7 +433,7 @@ mod tests {
             .find(|job| job.client_id == queued_client)
             .unwrap()
             .id;
-        take_next_job(&db, delivered_client, &["a".into()], &settings, 1_000)
+        take_next_job(&db, delivered_client, &["cli_a/a".into()], &settings, 1_000)
             .unwrap()
             .unwrap();
 
@@ -470,7 +482,7 @@ mod tests {
             .unwrap();
         db.mark_collect_job_delivered(delivered.id, 1_000).unwrap();
 
-        let chosen = take_next_job(&db, client, &["a".into()], &settings, 121_000)
+        let chosen = take_next_job(&db, client, &["cli_a/a".into()], &settings, 121_000)
             .unwrap()
             .unwrap();
 
@@ -488,17 +500,17 @@ mod tests {
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
-        take_next_job(&db, client, &["a".into()], &settings, 1_000)
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
             .unwrap()
             .unwrap();
-        let second = take_next_job(&db, client, &["a".into()], &settings, 121_000)
+        let second = take_next_job(&db, client, &["cli_a/a".into()], &settings, 121_000)
             .unwrap()
             .unwrap();
         assert_eq!(second.job.attempt, 2);
 
         let items = db.collect_job_items(job_id).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].subscription_key, "b");
+        assert_eq!(items[0].name, "cli_a/b");
         assert_eq!(items[0].created_at_ms, 1_000);
     }
 
@@ -511,7 +523,7 @@ mod tests {
         enable_subscription(&db, delivered_client, "a");
         enable_subscription(&db, queued_client, "a");
         let batch = make_batch(&db, vec![delivered_client, queued_client], &settings, 0);
-        take_next_job(&db, delivered_client, &["a".into()], &settings, 1_000)
+        take_next_job(&db, delivered_client, &["cli_a/a".into()], &settings, 1_000)
             .unwrap()
             .unwrap();
 
@@ -566,7 +578,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids: vec![client],
-                subscription_keys: None,
+                subscription_names: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -582,7 +594,7 @@ mod tests {
         )
         .unwrap();
 
-        let deliverable = take_next_job(&db, client, &["a".into()], &settings, 1_000)
+        let deliverable = take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
             .unwrap()
             .unwrap();
 
@@ -599,7 +611,7 @@ mod tests {
         let creation = make_batch(&db, vec![client], &settings, 0);
 
         // Deadline is 180_000 ms. At 130_000 ms only 50_000 ms remain.
-        let deliverable = take_next_job(&db, client, &["a".into()], &settings, 130_000)
+        let deliverable = take_next_job(&db, client, &["cli_a/a".into()], &settings, 130_000)
             .unwrap()
             .unwrap();
 

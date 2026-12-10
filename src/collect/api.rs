@@ -20,6 +20,7 @@ use crate::collect::protocol::{
 };
 use crate::collect::runner::{DeliverableJob, take_next_job};
 use crate::collect::settings::CollectSettings;
+use crate::collect::subscription::validate_owned_subscription_name;
 use crate::state::AppState;
 
 const POLL_BODY_LIMIT: usize = 8 * 1024;
@@ -125,9 +126,20 @@ async fn handle_events(
                 .db
                 .mark_all_collect_subscriptions_unavailable(client.id, now)?;
         } else {
-            state
+            for subscription in subscriptions {
+                if validate_owned_subscription_name(&client.slug, subscription).is_err() {
+                    return Ok(protocol_error(StatusCode::BAD_REQUEST, "bad_request"));
+                }
+            }
+            if let Err(error) = state
                 .db
-                .upsert_collect_subscriptions(client.id, subscriptions, now)?;
+                .upsert_collect_subscriptions(client.id, subscriptions, now)
+            {
+                if error.to_string().contains("已属于其他客户端") {
+                    return Ok(protocol_error(StatusCode::BAD_REQUEST, "bad_request"));
+                }
+                return Err(error);
+            }
             state
                 .db
                 .mark_collect_subscriptions_missing(client.id, subscriptions, now)?;
@@ -142,7 +154,7 @@ async fn handle_events(
                 .list_collect_subscriptions(client.id)?
                 .into_iter()
                 .map(|subscription| CheckSubscription {
-                    subscription_key: subscription.subscription_key,
+                    name: subscription.name,
                     available: subscription.available,
                 })
                 .collect();
@@ -164,7 +176,7 @@ async fn handle_events(
                     .list_collect_subscriptions(client.id)?
                     .into_iter()
                     .filter(|subscription| subscription.available)
-                    .map(|subscription| subscription.subscription_key)
+                    .map(|subscription| subscription.name)
                     .collect(),
             };
             let guard = match state.collect_hub.begin_wait(client.id) {
@@ -320,7 +332,7 @@ fn collect_response(deliverable: &DeliverableJob) -> Response {
         .subscriptions
         .iter()
         .map(|subscription| JobSubscription {
-            subscription_key: subscription.subscription_key.clone(),
+            name: subscription.name.clone(),
             timeout_ms: subscription.timeout_ms,
         })
         .collect();
@@ -408,15 +420,25 @@ mod tests {
         (state, token, client.id)
     }
 
-    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_subscriptions(client_id, &[key.into()], 2_000)
+    fn full(local_name: &str) -> String {
+        format!("cli_a/{local_name}")
+    }
+
+    fn enable_subscription(db: &Db, client_id: i64, local_name: &str) {
+        let name = full(local_name);
+        db.upsert_collect_subscriptions(client_id, std::slice::from_ref(&name), 2_000)
+            .unwrap();
+        let subscription = db
+            .list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == name)
             .unwrap();
         db.update_collect_subscription(
             client_id,
-            key,
+            subscription.id,
             &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             2_000,
@@ -430,7 +452,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids: vec![client_id],
-                subscription_keys: None,
+                subscription_names: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -454,7 +476,11 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        let subscriptions: Vec<String> = available.iter().map(|key| key.to_string()).collect();
+        let slug = db.collect_client(client_id).unwrap().unwrap().slug;
+        let subscriptions: Vec<String> = available
+            .iter()
+            .map(|key| format!("{slug}/{key}"))
+            .collect();
         crate::collect::runner::take_next_job(
             db,
             client_id,
@@ -515,7 +541,7 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a b\nEND\n",
+            "PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a cli_a/b\nEND\n",
         )
         .await;
 
@@ -523,18 +549,18 @@ mod tests {
         assert_text_no_store(&headers);
         assert_eq!(
             body,
-            "PROTOCOL 1\nOK cli_a active\nSUBSCRIPTION a available\nSUBSCRIPTION b available\nEND\n"
+            "PROTOCOL 1\nOK cli_a active\nSUBSCRIPTION cli_a/a available\nSUBSCRIPTION cli_a/b available\nEND\n"
         );
         let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
         assert!(
             subscriptions
                 .iter()
-                .any(|subscription| subscription.subscription_key == "a")
+                .any(|subscription| subscription.name == full("a"))
         );
         assert!(
             subscriptions
                 .iter()
-                .any(|subscription| subscription.subscription_key == "b")
+                .any(|subscription| subscription.name == full("b"))
         );
         let jobs = db.collect_batch_jobs(batch_id).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Queued);
@@ -581,23 +607,23 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS a\nEND\n",
+            "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS cli_a/a\nEND\n",
         )
         .await;
 
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains("\nSUBSCRIPTION a 5000\n"),
+            body.contains("\nSUBSCRIPTION cli_a/a 5000\n"),
             "unexpected body: {body}"
         );
         assert!(
-            !body.contains("\nSUBSCRIPTION b "),
+            !body.contains("\nSUBSCRIPTION cli_a/b "),
             "b must not be delivered: {body}"
         );
         let items = db.collect_job_items(job_id).unwrap();
         let b = items
             .iter()
-            .find(|item| item.subscription_key == "b")
+            .find(|item| item.name == full("b"))
             .expect("b item must exist");
         assert_eq!(b.status, crate::collect::model::ItemStatus::Skipped);
         assert_eq!(b.error_code.as_deref(), Some("unavailable"));
@@ -861,13 +887,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poll_rejects_a_foreign_subscription_name() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS cli_b/a\nEND\n",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+    }
+
+    #[tokio::test]
     async fn poll_without_subscriptions_keeps_availability() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
         enable_subscription(&db, client_id, "a");
-        db.upsert_collect_subscriptions(client_id, &["b".into()], 2_000)
+        db.upsert_collect_subscriptions(client_id, &[full("b")], 2_000)
             .unwrap();
-        db.mark_collect_subscriptions_missing(client_id, &["a".into()], 3_000)
+        db.mark_collect_subscriptions_missing(client_id, &[full("a")], 3_000)
             .unwrap();
         let app = crate::api::router(state);
 
@@ -878,11 +921,11 @@ mod tests {
         let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
         let a = subscriptions
             .iter()
-            .find(|subscription| subscription.subscription_key == "a")
+            .find(|subscription| subscription.name == full("a"))
             .unwrap();
         let b = subscriptions
             .iter()
-            .find(|subscription| subscription.subscription_key == "b")
+            .find(|subscription| subscription.name == full("b"))
             .unwrap();
         assert!(a.available);
         assert!(!b.available);
@@ -915,7 +958,7 @@ mod tests {
         let uid = delivered_job_uid(&db, client_id, &["a"]);
         let app = crate::api::router(state);
 
-        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM a OK\nKEY\tsk-1\nEND\n");
+        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM cli_a/a OK\nKEY\tsk-1\nEND\n");
         let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::OK);
@@ -940,7 +983,7 @@ mod tests {
         let uid = delivered_job_uid(&db, client_id, &["a"]);
         let app = crate::api::router(state);
 
-        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM c OK\nKEY\tsk-2\nEND\n");
+        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM cli_a/c OK\nKEY\tsk-2\nEND\n");
         let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1013,7 +1056,7 @@ mod tests {
         .unwrap();
         let app = crate::api::router(state);
 
-        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM a OK\nKEY\tsk-1\nEND\n");
+        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM cli_a/a OK\nKEY\tsk-1\nEND\n");
         let (status, _, body) = call(&app, SEND, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);

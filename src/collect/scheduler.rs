@@ -146,7 +146,7 @@ pub fn fire_schedule(
         &NewBatch {
             label: schedule.label.clone(),
             client_ids: schedule.client_ids.clone(),
-            subscription_keys: schedule.subscription_keys.clone(),
+            subscription_names: schedule.subscription_names.clone(),
             trigger: CollectTrigger::Schedule,
             parent_batch_id: None,
             schedule_id: Some(schedule.id),
@@ -225,14 +225,14 @@ mod tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_subscriptions(client.id, &["x".into()], 2)
+        db.upsert_collect_subscriptions(client.id, &["cli_a/x".into()], 2)
             .unwrap();
+        let subscription = db.list_collect_subscriptions(client.id).unwrap()[0].clone();
         db.update_collect_subscription(
             client.id,
-            "x",
+            subscription.id,
             &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             3,
@@ -246,7 +246,7 @@ mod tests {
             &NewCollectBatchSchedule {
                 label: Some("every second".into()),
                 client_ids: vec![client_id],
-                subscription_keys: None,
+                subscription_names: None,
                 subscription_timeout_ms: 7_000,
                 budget_ms: 50_000,
                 job_deadline_secs: 300,
@@ -308,7 +308,7 @@ mod tests {
             &NewBatch {
                 label: None,
                 client_ids: vec![client],
-                subscription_keys: None,
+                subscription_names: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -376,14 +376,14 @@ mod review_regression_tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_subscriptions(client.id, &["x".into()], 2)
+        db.upsert_collect_subscriptions(client.id, &[format!("{tmp}/x")], 2)
             .unwrap();
+        let subscription = db.list_collect_subscriptions(client.id).unwrap()[0].clone();
         db.update_collect_subscription(
             client.id,
-            "x",
+            subscription.id,
             &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             3,
@@ -398,7 +398,7 @@ mod review_regression_tests {
             &NewCollectBatchSchedule {
                 label: Some("every second".into()),
                 client_ids: vec![client_id],
-                subscription_keys: None,
+                subscription_names: None,
                 subscription_timeout_ms: 5_000,
                 budget_ms: 60_000,
                 job_deadline_secs: 180,
@@ -444,7 +444,7 @@ mod review_regression_tests {
             &NewCollectBatchSchedule {
                 label: schedule.label.clone(),
                 client_ids: schedule.client_ids.clone(),
-                subscription_keys: None,
+                subscription_names: None,
                 subscription_timeout_ms: 5_000,
                 budget_ms: 60_000,
                 job_deadline_secs: 180,

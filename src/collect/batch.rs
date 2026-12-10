@@ -24,7 +24,7 @@ pub struct BatchOverrides {
 pub struct NewBatch {
     pub label: Option<String>,
     pub client_ids: Vec<i64>,
-    pub subscription_keys: Option<Vec<String>>,
+    pub subscription_names: Option<Vec<String>>,
     pub trigger: CollectTrigger,
     pub parent_batch_id: Option<i64>,
     pub schedule_id: Option<i64>,
@@ -116,10 +116,10 @@ pub fn create_batch(
                 subscription.enabled && subscription.available && !subscription.models.is_empty()
             })
             .collect();
-        if let Some(keys) = &input.subscription_keys {
-            subscriptions.retain(|subscription| keys.contains(&subscription.subscription_key));
+        if let Some(keys) = &input.subscription_names {
+            subscriptions.retain(|subscription| keys.contains(&subscription.name));
         }
-        subscriptions.sort_by(|left, right| left.subscription_key.cmp(&right.subscription_key));
+        subscriptions.sort_by(|left, right| left.name.cmp(&right.name));
         subscriptions.truncate(settings.max_subscriptions_per_job as usize);
         if subscriptions.is_empty() {
             skipped.push(SkippedClient {
@@ -131,8 +131,7 @@ pub fn create_batch(
         let requested_subscriptions = subscriptions
             .into_iter()
             .map(|subscription| RequestedSubscription {
-                subscription_key: subscription.subscription_key,
-                ingest_subscription: subscription.ingest_subscription,
+                name: subscription.name,
                 models: subscription.models,
                 timeout_ms: subscription_timeout_ms,
             })
@@ -299,6 +298,7 @@ pub fn recompute_batch(db: &Db, batch_id: i64, now_ms: i64) -> Result<CollectBat
         conn.execute(
             "UPDATE collect_batches
                 SET status = ?2,
+                    clients_total = ?8,
                     clients_ok = ?3,
                     clients_failed = ?4,
                     started_at_ms = ?5,
@@ -313,6 +313,7 @@ pub fn recompute_batch(db: &Db, batch_id: i64, now_ms: i64) -> Result<CollectBat
                 started_at_ms,
                 finished_at_ms,
                 note,
+                jobs.len() as i64 + batch.clients_skipped,
             ],
         )?;
         Ok(())
@@ -347,15 +348,22 @@ mod tests {
         .0
     }
 
-    fn enable_subscription(db: &Db, client_id: i64, key: &str) {
-        db.upsert_collect_subscriptions(client_id, &[key.into()], 10)
+    fn enable_subscription(db: &Db, client_id: i64, local_name: &str) {
+        let client = db.collect_client(client_id).unwrap().unwrap();
+        let name = format!("{}/{local_name}", client.slug);
+        db.upsert_collect_subscriptions(client_id, std::slice::from_ref(&name), 10)
+            .unwrap();
+        let subscription = db
+            .list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == name)
             .unwrap();
         db.update_collect_subscription(
             client_id,
-            key,
+            subscription.id,
             &CollectSubscriptionPatch {
                 enabled: Some(true),
-                ingest_subscription: None,
                 models: Some(vec!["m".into()]),
             },
             20,
@@ -367,7 +375,7 @@ mod tests {
         NewBatch {
             label: None,
             client_ids,
-            subscription_keys: None,
+            subscription_names: None,
             trigger: CollectTrigger::Manual,
             parent_batch_id: None,
             schedule_id: None,
@@ -409,25 +417,13 @@ mod tests {
             1,
         )
         .unwrap();
-        db.upsert_collect_subscriptions(a.id, &["x".into()], 10)
-            .unwrap();
-        db.update_collect_subscription(
-            a.id,
-            "x",
-            &CollectSubscriptionPatch {
-                enabled: Some(true),
-                ingest_subscription: None,
-                models: Some(vec!["m".into()]),
-            },
-            20,
-        )
-        .unwrap();
+        enable_subscription(&db, a.id, "x");
         let creation = create_batch(
             &db,
             &NewBatch {
                 label: Some("incident".into()),
                 client_ids: vec![a.id, b.id],
-                subscription_keys: None,
+                subscription_names: None,
                 trigger: CollectTrigger::Manual,
                 parent_batch_id: None,
                 schedule_id: None,
@@ -475,9 +471,9 @@ mod tests {
         let keys: Vec<&str> = creation.jobs[0]
             .requested_subscriptions
             .iter()
-            .map(|subscription| subscription.subscription_key.as_str())
+            .map(|subscription| subscription.name.as_str())
             .collect();
-        assert_eq!(keys, ["a", "b"]);
+        assert_eq!(keys, ["cli_a/a", "cli_a/b"]);
         assert_eq!(
             creation.jobs[0].requested_subscriptions[0].timeout_ms,
             settings.subscription_timeout_ms
@@ -629,8 +625,7 @@ mod tests {
         assert_eq!(
             job.requested_subscriptions,
             vec![RequestedSubscription {
-                subscription_key: "x".into(),
-                ingest_subscription: "cli_a/x".into(),
+                name: "cli_a/x".into(),
                 models: vec!["m".into()],
                 timeout_ms: 7_000,
             }]
@@ -692,14 +687,14 @@ mod tests {
             enable_subscription(&db, client.id, key);
         }
         let mut input = manual_batch(vec![client.id]);
-        input.subscription_keys = Some(vec!["c".into(), "a".into()]);
+        input.subscription_names = Some(vec!["cli_a/c".into(), "cli_a/a".into()]);
         let creation = create_batch(&db, &input, &CollectSettings::default(), 100).unwrap();
         let keys: Vec<&str> = creation.jobs[0]
             .requested_subscriptions
             .iter()
-            .map(|subscription| subscription.subscription_key.as_str())
+            .map(|subscription| subscription.name.as_str())
             .collect();
-        assert_eq!(keys, ["a", "c"]);
+        assert_eq!(keys, ["cli_a/a", "cli_a/c"]);
     }
 
     #[test]

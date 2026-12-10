@@ -1,5 +1,5 @@
-use crate::collect::subscription::validate_subscription_key;
-use crate::validation::{MAX_KEY_LEN, MAX_MODEL_LEN, MAX_MODELS};
+use crate::collect::subscription::validate_subscription_name;
+use crate::validation::MAX_KEY_LEN;
 
 /// One protocol parse error.
 ///
@@ -193,8 +193,11 @@ pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
                     Some(rest) => {
                         let mut keys: Vec<String> = Vec::new();
                         for key in rest.split(' ') {
-                            validate_subscription_key(key).map_err(|cause| {
-                                error("bad_request", format!("invalid SUBSCRIPTIONS key: {cause}"))
+                            validate_subscription_name(key).map_err(|cause| {
+                                error(
+                                    "bad_request",
+                                    format!("invalid SUBSCRIPTIONS name: {cause}"),
+                                )
                             })?;
                             if !keys.iter().any(|known| known == key) {
                                 if keys.len() >= MAX_SUBSCRIPTIONS_PER_POLL {
@@ -233,13 +236,13 @@ pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobSubscription {
-    pub subscription_key: String,
+    pub name: String,
     pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckSubscription {
-    pub subscription_key: String,
+    pub name: String,
     pub available: bool,
 }
 
@@ -280,7 +283,7 @@ pub fn render_poll_response(response: &PollResponse) -> String {
             for subscription in subscriptions {
                 output.push_str(&format!(
                     "SUBSCRIPTION {} {}\n",
-                    subscription.subscription_key, subscription.timeout_ms
+                    subscription.name, subscription.timeout_ms
                 ));
             }
         }
@@ -296,10 +299,7 @@ pub fn render_poll_response(response: &PollResponse) -> String {
                 } else {
                     "missing"
                 };
-                output.push_str(&format!(
-                    "SUBSCRIPTION {} {state}\n",
-                    subscription.subscription_key
-                ));
+                output.push_str(&format!("SUBSCRIPTION {} {state}\n", subscription.name));
             }
         }
         PollResponse::Error { code } => output.push_str(&format!("ERROR {code}\n")),
@@ -316,10 +316,9 @@ pub enum ResultItemStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultItem {
-    pub subscription_key: String,
+    pub name: String,
     pub status: ResultItemStatus,
     pub key: Option<String>,
-    pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,7 +333,6 @@ pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError>
     let mut items: Vec<ResultItem> = Vec::new();
     let mut current: Option<ResultItem> = None;
     let mut has_key = false;
-    let mut has_models = false;
 
     for line in body {
         if line.starts_with("ITEM ") {
@@ -350,18 +348,14 @@ pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError>
                     format!("at most {MAX_ITEMS} ITEM lines are allowed"),
                 ));
             }
-            if items
-                .iter()
-                .any(|known| known.subscription_key == item.subscription_key)
-            {
+            if items.iter().any(|known| known.name == item.name) {
                 return Err(error(
                     "bad_request",
-                    format!("duplicate ITEM {}", item.subscription_key),
+                    format!("duplicate ITEM {}", item.name),
                 ));
             }
             current = Some(item);
             has_key = false;
-            has_models = false;
             continue;
         }
 
@@ -396,18 +390,11 @@ pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError>
             continue;
         }
 
-        if let Some(value) = line.strip_prefix("MODELS\t") {
-            let Some(item) = current.as_mut() else {
+        // Legacy clients can send one MODELS line. The server ignores it.
+        if line.starts_with("MODELS\t") {
+            if current.is_none() {
                 return Err(error("bad_request", "MODELS must follow an OK ITEM"));
-            };
-            if matches!(&item.status, ResultItemStatus::Error { .. }) {
-                return Err(error("bad_request", "ERROR item must not have MODELS"));
             }
-            if has_models {
-                return Err(error("bad_request", "ITEM must have at most one MODELS"));
-            }
-            item.models = parse_models(value)?;
-            has_models = true;
             continue;
         }
 
@@ -431,13 +418,13 @@ fn parse_item_line(line: &str) -> Result<ResultItem, ProtocolError> {
         return Err(error("bad_request", "malformed ITEM line"));
     };
     let parts: Vec<&str> = rest.split(' ').collect();
-    let Some(subscription_key) = parts.first().copied() else {
-        return Err(error("bad_request", "ITEM needs a subscription key"));
+    let Some(name) = parts.first().copied() else {
+        return Err(error("bad_request", "ITEM needs a subscription name"));
     };
-    validate_subscription_key(subscription_key).map_err(|cause| {
+    validate_subscription_name(name).map_err(|cause| {
         error(
             "bad_request",
-            format!("invalid ITEM subscription key: {cause}"),
+            format!("invalid ITEM subscription name: {cause}"),
         )
     })?;
 
@@ -458,16 +445,15 @@ fn parse_item_line(line: &str) -> Result<ResultItem, ProtocolError> {
         _ => {
             return Err(error(
                 "bad_request",
-                "ITEM must be `ITEM <subscription_key> OK` or `ITEM <subscription_key> ERROR <code>`",
+                "ITEM must be `ITEM <name> OK` or `ITEM <name> ERROR <code>`",
             ));
         }
     };
 
     Ok(ResultItem {
-        subscription_key: subscription_key.to_string(),
+        name: name.to_string(),
         status,
         key: None,
-        models: Vec::new(),
     })
 }
 
@@ -497,38 +483,6 @@ fn validate_key_value(value: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn parse_models(value: &str) -> Result<Vec<String>, ProtocolError> {
-    let mut models: Vec<String> = Vec::new();
-    for raw in value.split(',') {
-        let model = raw.trim();
-        if model.is_empty() {
-            return Err(error("bad_request", "MODELS values must not be empty"));
-        }
-        if model.chars().count() > MAX_MODEL_LEN {
-            return Err(error(
-                "bad_request",
-                format!("each MODELS value must be at most {MAX_MODEL_LEN} characters"),
-            ));
-        }
-        if contains_control(model) {
-            return Err(error(
-                "bad_request",
-                "MODELS values must not contain control characters",
-            ));
-        }
-        if !models.iter().any(|known| known == model) {
-            models.push(model.to_string());
-        }
-    }
-    if models.len() > MAX_MODELS {
-        return Err(error(
-            "bad_request",
-            format!("MODELS must have at most {MAX_MODELS} values"),
-        ));
-    }
-    Ok(models)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultResponse {
     Ok,
@@ -552,13 +506,13 @@ mod tests {
     #[test]
     fn parses_poll_and_check() {
         let poll = parse_poll_request(
-            "PROTOCOL 1\nPOLL 25000\nAGENT_VERSION 0.1.0\nSUBSCRIPTIONS a b\nEND\n",
+            "PROTOCOL 1\nPOLL 25000\nAGENT_VERSION 0.1.0\nSUBSCRIPTIONS cli_a/a cli_a/b\nEND\n",
         )
         .unwrap();
         assert_eq!(poll.mode, PollMode::Poll);
         assert_eq!(poll.wait_ms, 25000);
-        assert_eq!(poll.subscriptions.unwrap(), vec!["a", "b"]);
-        let check = parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a\nEND\n").unwrap();
+        assert_eq!(poll.subscriptions.unwrap(), vec!["cli_a/a", "cli_a/b"]);
+        let check = parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a\nEND\n").unwrap();
         assert_eq!(check.mode, PollMode::Check);
     }
 
@@ -572,23 +526,23 @@ mod tests {
     #[test]
     fn parses_result_and_requires_key_for_ok() {
         let req = parse_result_request(
-            "PROTOCOL 1\nRESULT job_1\nITEM a OK\nKEY\tsk-1\nMODELS\tm1,m2\nITEM b ERROR not_found\nEND\n",
+            "PROTOCOL 1\nRESULT job_1\nITEM cli_a/a OK\nKEY\tsk-1\nMODELS\tm1,m2\nITEM cli_a/b ERROR not_found\nEND\n",
         )
         .unwrap();
         assert_eq!(req.items.len(), 2);
         assert_eq!(req.items[0].key.as_deref(), Some("sk-1"));
-        assert_eq!(req.items[0].models, vec!["m1", "m2"]);
-        assert!(parse_result_request("PROTOCOL 1\nRESULT job_1\nITEM a OK\nEND\n").is_err());
+        assert!(parse_result_request("PROTOCOL 1\nRESULT job_1\nITEM cli_a/a OK\nEND\n").is_err());
     }
 
     #[test]
     fn rejects_control_chars_and_duplicate_items() {
         assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\r1\nEND\n").is_err()
+            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\r1\nEND\n")
+                .is_err()
         );
         assert!(
             parse_result_request(
-                "PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nITEM a OK\nKEY\tsk\nEND\n"
+                "PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nITEM cli_a/a OK\nKEY\tsk\nEND\n"
             )
             .is_err()
         );
@@ -608,16 +562,16 @@ mod tests {
                 deadline_ms: 1795888015601,
                 subscriptions: vec![
                     JobSubscription {
-                        subscription_key: "claude-main".into(),
+                        name: "cli_ab12/claude-main".into(),
                         timeout_ms: 5000,
                     },
                     JobSubscription {
-                        subscription_key: "codex-main".into(),
+                        name: "cli_ab12/codex-main".into(),
                         timeout_ms: 5000,
                     },
                 ],
             }),
-            "PROTOCOL 1\nCOLLECT 12 job_01J8Z3M9 54321 1795888015601\nSUBSCRIPTION claude-main 5000\nSUBSCRIPTION codex-main 5000\nEND\n"
+            "PROTOCOL 1\nCOLLECT 12 job_01J8Z3M9 54321 1795888015601\nSUBSCRIPTION cli_ab12/claude-main 5000\nSUBSCRIPTION cli_ab12/codex-main 5000\nEND\n"
         );
         assert_eq!(
             render_poll_response(&PollResponse::Check {
@@ -625,16 +579,16 @@ mod tests {
                 status: "active".into(),
                 subscriptions: vec![
                     CheckSubscription {
-                        subscription_key: "claude-main".into(),
+                        name: "cli_ab12/claude-main".into(),
                         available: true,
                     },
                     CheckSubscription {
-                        subscription_key: "codex-main".into(),
+                        name: "cli_ab12/codex-main".into(),
                         available: false,
                     },
                 ],
             }),
-            "PROTOCOL 1\nOK cli_ab12 active\nSUBSCRIPTION claude-main available\nSUBSCRIPTION codex-main missing\nEND\n"
+            "PROTOCOL 1\nOK cli_ab12 active\nSUBSCRIPTION cli_ab12/claude-main available\nSUBSCRIPTION cli_ab12/codex-main missing\nEND\n"
         );
         assert_eq!(
             render_poll_response(&PollResponse::Error {
@@ -660,9 +614,14 @@ mod tests {
 
     #[test]
     fn subscriptions_are_deduplicated_in_order() {
-        let request =
-            parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS b a b c a\nEND\n").unwrap();
-        assert_eq!(request.subscriptions.unwrap(), vec!["b", "a", "c"]);
+        let request = parse_poll_request(
+            "PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/b cli_a/a cli_a/b cli_a/c cli_a/a\nEND\n",
+        )
+        .unwrap();
+        assert_eq!(
+            request.subscriptions.unwrap(),
+            vec!["cli_a/b", "cli_a/a", "cli_a/c"]
+        );
 
         let empty = parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS\nEND\n").unwrap();
         assert_eq!(empty.subscriptions.unwrap(), Vec::<String>::new());
@@ -670,14 +629,14 @@ mod tests {
 
     #[test]
     fn subscriptions_with_invalid_key_are_rejected() {
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a/b\nEND\n").is_err());
+        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a/b\nEND\n").is_err());
         assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS ok ../x\nEND\n").is_err());
     }
 
     #[test]
     fn poll_rejects_too_many_subscriptions() {
         let keys: Vec<String> = (0..=MAX_SUBSCRIPTIONS_PER_POLL)
-            .map(|index| format!("s{index}"))
+            .map(|index| format!("cli_a/s{index}"))
             .collect();
         let body = format!("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS {}\nEND\n", keys.join(" "));
 
@@ -712,85 +671,57 @@ mod tests {
     #[test]
     fn result_rejects_unknown_body_verb() {
         assert!(parse_result_request("PROTOCOL 1\nRESULT j\nWAT\nEND\n").is_err());
-        assert!(parse_result_request("PROTOCOL 1\nITEM a OK\nKEY\tsk\nEND\n").is_err());
+        assert!(parse_result_request("PROTOCOL 1\nITEM cli_a/a OK\nKEY\tsk\nEND\n").is_err());
     }
 
     #[test]
-    fn error_item_rejects_key_and_models() {
+    fn error_item_rejects_key() {
         assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a ERROR timeout\nKEY\tsk\nEND\n")
-                .is_err()
+            parse_result_request(
+                "PROTOCOL 1\nRESULT j\nITEM cli_a/a ERROR timeout\nKEY\tsk\nEND\n"
+            )
+            .is_err()
         );
-        assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a ERROR timeout\nMODELS\tm1\nEND\n")
-                .is_err()
-        );
+    }
+
+    #[test]
+    fn legacy_models_line_is_ignored() {
+        let parsed = parse_result_request(
+            "PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nMODELS\tm1,m2\nEND\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.items.len(), 1);
     }
 
     #[test]
     fn result_rejects_unknown_error_code() {
-        assert!(parse_result_request("PROTOCOL 1\nRESULT j\nITEM a ERROR nope\nEND\n").is_err());
-        assert!(parse_result_request("PROTOCOL 1\nRESULT j\nITEM a ERROR MIXED\nEND\n").is_err());
-    }
-
-    #[test]
-    fn result_accepts_at_most_max_models() {
-        let accepted = (0..MAX_MODELS)
-            .map(|index| format!("m{index}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nMODELS\t{accepted}\nEND\n");
-        assert_eq!(
-            parse_result_request(&line).unwrap().items[0].models.len(),
-            MAX_MODELS
+        assert!(
+            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a ERROR nope\nEND\n").is_err()
         );
-
-        let rejected = (0..=MAX_MODELS)
-            .map(|index| format!("m{index}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nMODELS\t{rejected}\nEND\n");
-        assert!(parse_result_request(&line).is_err());
-    }
-
-    #[test]
-    fn result_deduplicates_models_before_limit() {
-        let models = (0..MAX_MODELS)
-            .map(|index| format!("m{index}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let doubled = format!("{models},{models}");
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nMODELS\t{doubled}\nEND\n");
-        let parsed = parse_result_request(&line).unwrap();
-        assert_eq!(parsed.items[0].models.len(), MAX_MODELS);
+        assert!(
+            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a ERROR MIXED\nEND\n").is_err()
+        );
     }
 
     #[test]
     fn result_rejects_key_longer_than_max() {
         let key = "x".repeat(MAX_KEY_LEN + 1);
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\t{key}\nEND\n");
+        let line = format!("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\t{key}\nEND\n");
         assert!(parse_result_request(&line).is_err());
 
         let key = "x".repeat(MAX_KEY_LEN);
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\t{key}\nEND\n");
+        let line = format!("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\t{key}\nEND\n");
         assert!(parse_result_request(&line).is_ok());
-    }
-
-    #[test]
-    fn result_rejects_model_longer_than_max() {
-        let model = "m".repeat(MAX_MODEL_LEN + 1);
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nMODELS\t{model}\nEND\n");
-        assert!(parse_result_request(&line).is_err());
     }
 
     #[test]
     fn result_rejects_duplicate_result_header() {
         assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nRESULT j\nITEM a OK\nKEY\tsk\nEND\n")
+            parse_result_request("PROTOCOL 1\nRESULT j\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nEND\n")
                 .is_err()
         );
         assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nRESULT j\nEND\n")
+            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nRESULT j\nEND\n")
                 .is_err()
         );
     }
@@ -799,14 +730,14 @@ mod tests {
     fn result_rejects_more_than_eight_items() {
         let mut body = String::from("PROTOCOL 1\nRESULT j\n");
         for index in 0..=8 {
-            body.push_str(&format!("ITEM s{index} ERROR timeout\n"));
+            body.push_str(&format!("ITEM cli_a/s{index} ERROR timeout\n"));
         }
         body.push_str("END\n");
         assert!(parse_result_request(&body).is_err());
 
         let mut body = String::from("PROTOCOL 1\nRESULT j\n");
         for index in 0..8 {
-            body.push_str(&format!("ITEM s{index} ERROR timeout\n"));
+            body.push_str(&format!("ITEM cli_a/s{index} ERROR timeout\n"));
         }
         body.push_str("END\n");
         assert!(parse_result_request(&body).is_ok());
@@ -861,19 +792,19 @@ mod tests {
             "bad_request"
         );
         assert_eq!(
-            parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS a\nSUBSCRIPTIONS b\nEND\n")
+            parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a\nSUBSCRIPTIONS b\nEND\n")
                 .unwrap_err()
                 .code,
             "bad_request"
         );
         assert_eq!(
-            parse_result_request("PROTOCOL 1\nRESULT bad uid\nITEM a OK\nKEY\tsk\nEND\n")
+            parse_result_request("PROTOCOL 1\nRESULT bad uid\nITEM cli_a/a OK\nKEY\tsk\nEND\n")
                 .unwrap_err()
                 .code,
             "bad_request"
         );
         assert_eq!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a OK\nKEY\tsk\nKEY\tsk2\nEND\n")
+            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nKEY\tsk2\nEND\n")
                 .unwrap_err()
                 .code,
             "bad_request"
@@ -882,9 +813,10 @@ mod tests {
 
     #[test]
     fn unknown_key_like_field_is_an_unknown_field() {
-        let error =
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM a OK\nKEYBOARD x\nKEY\tsk\nEND\n")
-                .unwrap_err();
+        let error = parse_result_request(
+            "PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEYBOARD x\nKEY\tsk\nEND\n",
+        )
+        .unwrap_err();
         assert!(error.message.contains("unknown field line"));
     }
 

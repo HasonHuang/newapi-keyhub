@@ -5,7 +5,11 @@
 # subscription scripts, and sends one result. It uses POSIX sh only.
 set -eu
 
-AGENT_VERSION=0.1.0
+# Use byte-wise ASCII matching for names and shell case ranges.
+LC_ALL=C
+export LC_ALL
+
+AGENT_VERSION=0.2.0
 PROGRAM=keyhub-collect
 CONFIG_FILE=${KEYHUB_AGENT_ENV:-/etc/keyhub/agent.env}
 
@@ -16,8 +20,7 @@ HTTP_TIMEOUT_SECS=35
 SUBSCRIPTION_TIMEOUT_SECS=5
 MAX_SUBSCRIPTIONS_PER_JOB=8
 LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}/keyhub-agent-$(id -u).lock"
-SUBSCRIPTIONS_DIR=/etc/keyhub/subscriptions.d
-ENV_SUBSCRIPTIONS="ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY"
+SUBSCRIPTIONS_FILE=/etc/keyhub/subscriptions.conf
 RUN_BUDGET_SECS=120
 
 LOCK_OWNED=0
@@ -102,49 +105,73 @@ script_is_runnable() {
     return 0
 }
 
-models_valid() {
-    mv_rest=$1
-    case "$mv_rest" in
-        '' | ,* | *, | *,,*) return 1 ;;
+valid_subscription_name() {
+    case "$1" in
+        '' | */*/*) return 1 ;;
+        */*) ;;
+        *) return 1 ;;
     esac
-
-    mv_count=0
-    while :; do
-        case "$mv_rest" in
-            *,*)
-                mv_item=${mv_rest%%,*}
-                mv_rest=${mv_rest#*,}
-                ;;
-            *)
-                mv_item=$mv_rest
-                mv_rest=
-                ;;
-        esac
-        mv_item=$(printf '%s' "$mv_item" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-        if [ -z "$mv_item" ]; then
-            return 1
-        fi
-        if printf '%s' "$mv_item" | LC_ALL=C grep -q '[[:cntrl:]]'; then
-            return 1
-        fi
-        mv_count=$((mv_count + 1))
-        if [ -z "$mv_rest" ]; then
-            break
-        fi
-    done
-
-    if [ "$mv_count" -gt 32 ]; then
+    case "$1" in
+        *[!A-Za-z0-9._/-]*) return 1 ;;
+    esac
+    prefix=${1%%/*}
+    suffix=${1#*/}
+    case "$prefix" in
+        '' | *[!a-z0-9_-]*) return 1 ;;
+    esac
+    case "$prefix" in
+        [a-z0-9]*) ;;
+        *) return 1 ;;
+    esac
+    if [ "${#prefix}" -gt 32 ]; then
+        return 1
+    fi
+    valid_key "$suffix" || return 1
+    if [ "${#1}" -gt 97 ]; then
         return 1
     fi
     return 0
 }
 
-env_has() {
-    for candidate in $ENV_SUBSCRIPTIONS; do
-        if [ "$candidate" = "$1" ]; then
+valid_subscription_target() {
+    case "$1" in
+        env:*)
+            var=${1#env:}
+            case "$var" in
+                '' | [0-9]* | *[!A-Za-z0-9_]*) return 1 ;;
+            esac
+            ;;
+        /*)
+            case "$1" in
+                *" "*) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+subscription_target() { # subscription_name
+    target_name=$1
+    [ -r "$SUBSCRIPTIONS_FILE" ] || return 1
+    while IFS= read -r target_line || [ -n "$target_line" ]; do
+        target_line=$(printf '%s' "$target_line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$target_line" in
+            '' | '#'*) continue ;;
+        esac
+        case "$target_line" in
+            *=*) ;;
+            *) continue ;;
+        esac
+        target_key=${target_line%%=*}
+        target_value=${target_line#*=}
+        target_key=$(printf '%s' "$target_key" | sed 's/[[:space:]]*$//')
+        target_value=$(printf '%s' "$target_value" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        if [ "$target_key" = "$target_name" ]; then
+            printf '%s' "$target_value"
             return 0
         fi
-    done
+    done < "$SUBSCRIPTIONS_FILE"
     return 1
 }
 
@@ -213,6 +240,13 @@ load_config() {
         */) KEYHUB_URL=${KEYHUB_URL%/} ;;
     esac
 
+    if [ -z "${SUBSCRIPTIONS_FILE:-}" ]; then
+        SUBSCRIPTIONS_FILE=/etc/keyhub/subscriptions.conf
+    fi
+    if [ ! -f "$SUBSCRIPTIONS_FILE" ] || [ ! -r "$SUBSCRIPTIONS_FILE" ]; then
+        config_error "cannot read subscriptions file $SUBSCRIPTIONS_FILE"
+    fi
+
     check_range POLL_TIMEOUT_MS "$POLL_TIMEOUT_MS" 0 25000
     check_range HTTP_TIMEOUT_SECS "$HTTP_TIMEOUT_SECS" 1 120
     check_range SUBSCRIPTION_TIMEOUT_SECS "$SUBSCRIPTION_TIMEOUT_SECS" 1 30
@@ -245,25 +279,32 @@ read_token() {
 }
 
 discover_subscriptions() {
-    {
-        if [ -d "$SUBSCRIPTIONS_DIR" ]; then
-            for path in "$SUBSCRIPTIONS_DIR"/*.sh; do
-                if [ ! -f "$path" ]; then
-                    continue
-                fi
-                name=${path##*/}
-                key=${name%.sh}
-                if valid_key "$key"; then
-                    printf '%s\n' "$key"
-                fi
-            done
+    raw="$WORK_DIR/subscriptions.raw"
+    : > "$raw"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$line" in
+            '' | '#'*) continue ;;
+        esac
+        case "$line" in
+            *=*) ;;
+            *)
+                config_error "invalid subscription line: $line"
+                ;;
+        esac
+        name=${line%%=*}
+        target=${line#*=}
+        name=$(printf '%s' "$name" | sed 's/[[:space:]]*$//')
+        target=$(printf '%s' "$target" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        if ! valid_subscription_name "$name"; then
+            config_error "invalid subscription name: $name"
         fi
-        for key in $ENV_SUBSCRIPTIONS; do
-            if valid_key "$key"; then
-                printf '%s\n' "$key"
-            fi
-        done
-    } | LC_ALL=C sort -u | head -n "$MAX_SUBSCRIPTIONS_PER_JOB" > "$WORK_DIR/subscriptions"
+        if ! valid_subscription_target "$target"; then
+            config_error "invalid subscription target for $name"
+        fi
+        printf '%s\n' "$name" >> "$raw"
+    done < "$SUBSCRIPTIONS_FILE"
+    LC_ALL=C sort -u "$raw" | head -n "$MAX_SUBSCRIPTIONS_PER_JOB" > "$WORK_DIR/subscriptions"
 }
 
 acquire_lock() {
@@ -340,12 +381,25 @@ http_post() { # request_file url body_file
     CURL_RC=$curl_rc
 }
 
-classify_http() {
+classify_http() { # response_file
+    response_file=${1:-}
     if [ "$CURL_RC" -ne 0 ] || [ "$HTTP_CODE" = "000" ]; then
         return 5
     fi
     case "$HTTP_CODE" in
         200) return 0 ;;
+        400)
+            reason=
+            if [ -n "$response_file" ] && [ -f "$response_file" ]; then
+                reason=$(sed -n 's/^ERROR //p' "$response_file" 2>/dev/null | head -n 1)
+            fi
+            if [ -n "$reason" ]; then
+                warn "server rejected the request: $reason"
+            else
+                warn "server rejected the request: check subscription names and prefixes"
+            fi
+            return 5
+            ;;
         401 | 403) return 3 ;;
         404) return 2 ;;
         409) return 6 ;;
@@ -446,7 +500,7 @@ parse_poll_response() { # response_file mode
                 if [ "$#" -ne 2 ]; then
                     exit 5
                 fi
-                if ! valid_key "$1"; then
+                if ! valid_subscription_name "$1"; then
                     exit 5
                 fi
                 if [ "$action" = "collect" ]; then
@@ -517,7 +571,6 @@ parse_subscription_output() { # output_file
     out_file=$1
     ITEM_OK=0
     ITEM_KEY=
-    ITEM_MODELS=
     ITEM_ERROR=
 
     out_size=$(wc -c < "$out_file" | tr -d '[:space:]')
@@ -533,8 +586,6 @@ parse_subscription_output() { # output_file
 
     out_line_no=0
     out_key=
-    out_models=
-    out_have_models=0
     out_extra=0
     while IFS= read -r out_raw || [ -n "$out_raw" ]; do
         out_line=$(drop_cr "$out_raw")
@@ -547,12 +598,8 @@ parse_subscription_output() { # output_file
         if [ -z "$out_trimmed" ]; then
             continue
         fi
-        if [ "$out_have_models" -eq 1 ]; then
-            out_extra=1
-            break
-        fi
-        out_models=$out_trimmed
-        out_have_models=1
+        out_extra=1
+        break
     done < "$out_file"
 
     if [ "$out_extra" -eq 1 ]; then
@@ -571,33 +618,26 @@ parse_subscription_output() { # output_file
         ITEM_ERROR=bad_format
         return 0
     fi
-    if [ "$out_have_models" -eq 1 ]; then
-        if ! models_valid "$out_models"; then
-            ITEM_ERROR=bad_format
-            return 0
-        fi
-    fi
-
     ITEM_KEY=$out_key
-    if [ "$out_have_models" -eq 1 ]; then
-        ITEM_MODELS=$out_models
-    fi
     ITEM_OK=1
     return 0
 }
 
-process_subscription() { # subscription_key timeout_ms
-    src_key=$1
+process_subscription() { # subscription_name timeout_ms
+    src_name=$1
     src_timeout_ms=$2
     ITEM_OK=0
     ITEM_KEY=
-    ITEM_MODELS=
     ITEM_ERROR=
 
-    if ! valid_key "$src_key"; then
+    if ! valid_subscription_name "$src_name"; then
         ITEM_ERROR=bad_format
         return 0
     fi
+    src_target=$(subscription_target "$src_name") || {
+        ITEM_ERROR=not_found
+        return 0
+    }
 
     now=$(date +%s)
     elapsed=$((now - start))
@@ -622,38 +662,42 @@ process_subscription() { # subscription_key timeout_ms
         return 0
     fi
 
-    src_script="$SUBSCRIPTIONS_DIR/$src_key.sh"
     src_out="$WORK_DIR/subscription.out"
     src_err="$WORK_DIR/subscription.err"
-    if [ -f "$src_script" ]; then
-        if ! script_is_runnable "$src_script"; then
-            ITEM_ERROR=permission_denied
-            return 0
-        fi
-        : > "$src_out"
-        : > "$src_err"
-        WATCHDOG_FIRED="$WORK_DIR/watchdog-fired"
-        rm -f "$WATCHDOG_FIRED"
-        if run_with_timeout "$src_secs" "$src_script" > "$src_out" 2> "$src_err"; then
-            rc=0
-        else
-            rc=$?
-        fi
-    elif env_has "$src_key"; then
-        : > "$src_out"
-        if printenv "$src_key" > "$src_out" 2>/dev/null; then
-            rc=0
-        else
-            rc=$?
-        fi
-        if [ "$rc" -ne 0 ]; then
-            ITEM_ERROR=not_found
-            return 0
-        fi
-    else
-        ITEM_ERROR=not_found
-        return 0
-    fi
+    : > "$src_out"
+    : > "$src_err"
+    case "$src_target" in
+        env:*)
+            src_var=${src_target#env:}
+            if printenv "$src_var" > "$src_out" 2>/dev/null; then
+                rc=0
+            else
+                rc=1
+            fi
+            if [ "$rc" -ne 0 ]; then
+                ITEM_ERROR=not_found
+                return 0
+            fi
+            ;;
+        *)
+            src_script=$src_target
+            if [ ! -f "$src_script" ]; then
+                ITEM_ERROR=not_found
+                return 0
+            fi
+            if ! script_is_runnable "$src_script"; then
+                ITEM_ERROR=permission_denied
+                return 0
+            fi
+            WATCHDOG_FIRED="$WORK_DIR/watchdog-fired"
+            rm -f "$WATCHDOG_FIRED"
+            if run_with_timeout "$src_secs" "$src_script" > "$src_out" 2> "$src_err"; then
+                rc=0
+            else
+                rc=$?
+            fi
+            ;;
+    esac
 
     case "$rc" in
         0) parse_subscription_output "$src_out" ;;
@@ -784,9 +828,6 @@ collect_and_send() {
         process_subscription "$key" "$subscription_timeout"
         if [ "$ITEM_OK" -eq 1 ]; then
             printf 'ITEM %s OK\nKEY\t%s\n' "$key" "$ITEM_KEY" >> "$result_file"
-            if [ -n "$ITEM_MODELS" ]; then
-                printf 'MODELS\t%s\n' "$ITEM_MODELS" >> "$result_file"
-            fi
         else
             printf 'ITEM %s ERROR %s\n' "$key" "$ITEM_ERROR" >> "$result_file"
             failed=$((failed + 1))
@@ -798,17 +839,30 @@ collect_and_send() {
 }
 
 subscription_local_kind() {
-    if [ -f "$SUBSCRIPTIONS_DIR/$1.sh" ]; then
-        if script_is_runnable "$SUBSCRIPTIONS_DIR/$1.sh"; then
-            printf 'script'
-        else
-            printf 'script (permission error)'
-        fi
-    elif env_has "$1"; then
-        printf 'env'
-    else
+    target=$(subscription_target "$1") || {
         printf 'missing'
-    fi
+        return 0
+    }
+    case "$target" in
+        env:*)
+            if printenv "${target#env:}" > /dev/null 2>&1; then
+                printf 'env'
+            else
+                printf 'env (not set)'
+            fi
+            ;;
+        *)
+            if [ -f "$target" ]; then
+                if script_is_runnable "$target"; then
+                    printf 'script'
+                else
+                    printf 'script (permission error)'
+                fi
+            else
+                printf 'missing'
+            fi
+            ;;
+    esac
 }
 
 print_check_result() {
@@ -871,7 +925,7 @@ fi
 build_request
 
 http_post "$WORK_DIR/request.body" "$KEYHUB_URL/api/agent/v1/events" "$WORK_DIR/events.response"
-classify_http || exit $?
+classify_http "$WORK_DIR/events.response" || exit $?
 
 parse_poll_response "$WORK_DIR/events.response" "$MODE"
 handle_action

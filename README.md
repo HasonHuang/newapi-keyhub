@@ -28,7 +28,7 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 
 ## 主动采集
 
-主动采集是客户端拉取模式。KeyHub 不能连接客户端。在“设置 → 主动采集”中打开开关，并设置默认的单订阅超时、任务总预算和任务截止。然后在“采集客户端”登记客户端，保存一次性令牌。新增客户端时可以预置订阅。创建批次时可以选择订阅，也可以单独修改三个时间参数。批次页支持保存定时采集模板，按 Cron 周期自动创建批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端执行本地 `subscriptions.d` 脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
+主动采集是客户端拉取模式。KeyHub 不能连接客户端。在“设置 → 主动采集”中打开开关，并设置默认的单订阅执行时限、采集总时长和结果等待时限。然后在“采集客户端”登记客户端，保存一次性令牌。新增客户端时可以预置订阅。创建批次时可以选择订阅，也可以单独修改三个时间参数。批次页支持保存定时采集模板，按 Cron 周期自动创建批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端按 `subscriptions.conf` 映射执行本地脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
 
 ## 快速开始
 
@@ -181,6 +181,29 @@ docker build -t newapi-keyhub:local .
 - GitHub Release 的 `x86_64-unknown-linux-gnu` 资产使用 glibc，在 Ubuntu 上动态链接。目标机器需要兼容的 glibc。需要静态产物时，使用 Docker 构建。
 
 ## 从旧版本升级
+
+### 0.9.0：订阅单一名称与显式脚本映射（破坏性）
+
+数据库自动升级到 v8。升级后：
+
+- 每个订阅只保留完整订阅名。删除 `subscription_key` 和 `ingest_subscription` 两个名称。订阅名是 Key 的身份，也是规则的匹配值。
+- 删除客户端上报模型、`reported_models` 和 `models_mismatch` 警告。模型只由服务端维护。
+- 客户端详情支持新增订阅、删除订阅和删除客户端。
+- 客户端配置改为 `SUBSCRIPTIONS_FILE` 映射文件。订阅名与脚本文件名没有关系。
+- 管理台时间参数改名为“单订阅执行时限”“采集总时长”“结果等待时限”，说明改为含义和原因。
+- 管理 API 的集合字段 `subscription_names` 现在存放完整订阅名。旧字段 `subscription_keys` 会按新格式校验，不再静默忽略。
+- 定时采集模板里的旧订阅标识自动展开为完整订阅名。
+- 订阅更新接口改用订阅 ID：`PUT /api/admin/collect/clients/{id}/subscriptions/{subscription_id}`。
+- 新增接口：`POST /api/admin/collect/clients/{id}/subscriptions`、`DELETE /api/admin/collect/clients/{id}/subscriptions/{subscription_id}`、`DELETE /api/admin/collect/clients/{id}`。
+
+升级客户端：
+
+1. 安装 0.9.0 的 `keyhub-collect.sh`。
+2. 创建 `/etc/keyhub/subscriptions.conf`。每行写 `完整订阅名=脚本路径` 或 `完整订阅名=env:变量名`。
+3. 从旧脚本中删除输出模型的行。脚本只输出 Key。
+4. 在 `agent.env` 中设置 `SUBSCRIPTIONS_FILE`，并删除 `SUBSCRIPTIONS_DIR` 和 `ENV_SUBSCRIPTIONS`。
+
+详细格式见 [客户端说明](client/README.md)。
 
 ### 0.8.0：推送后启用全部密钥
 
@@ -718,6 +741,7 @@ POST /api/v1/keys
 - [ADR 0013：客户端拉取式主动采集](docs/adr/0013-client-pull-collection.md)
 - [ADR 0014：业务术语改为订阅与 API v6](docs/adr/0014-subscription-terminology-and-api-v6.md)
 - [ADR 0015：推送后启用全部密钥](docs/adr/0015-enable-all-keys-after-push.md)
+- [ADR 0016：订阅单一名称与显式脚本映射](docs/adr/0016-single-subscription-name.md)
 
 ## 已知限制
 

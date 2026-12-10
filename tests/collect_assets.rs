@@ -149,8 +149,10 @@ fn collect_js_uses_chinese_labels() {
         "客户端标识",
         "客户端版本",
         "订阅标识",
-        "完整订阅名",
-        "上报模型",
+        "订阅名称",
+        "单订阅执行时限",
+        "采集总时长",
+        "结果等待时限",
         "任务编号",
         "部分完成",
     ] {
@@ -171,7 +173,11 @@ fn collect_css_fixes_spacing_and_checkboxes() {
 
 #[test]
 fn collect_js_has_batch_parameter_fields() {
-    for label in ["单订阅超时（秒）", "任务总预算（秒）", "任务截止（秒）"] {
+    for label in [
+        "单订阅执行时限（秒）",
+        "采集总时长（秒）",
+        "结果等待时限（秒）",
+    ] {
         assert!(assets::COLLECT_JS.contains(label), "missing {label}");
     }
     assert!(assets::COLLECT_JS.contains("collectBatchParamFields"));
@@ -199,8 +205,9 @@ fn settings_page_has_collect_panel() {
 fn collect_js_renders_subscription_cards() {
     assert!(assets::COLLECT_JS.contains("subscription-card"));
     assert!(assets::COLLECT_JS.contains("一个订阅对应一个 Key"));
-    assert!(assets::COLLECT_JS.contains("完整订阅名"));
-    assert!(assets::COLLECT_JS.contains("客户端上报模型："));
+    assert!(assets::COLLECT_JS.contains("订阅名称由客户端配置决定"));
+    assert!(!assets::COLLECT_JS.contains("客户端上报模型"));
+    assert!(!assets::COLLECT_JS.contains("reported_models"));
     assert!(assets::STYLE_CSS.contains(".subscription-card"));
     assert!(assets::STYLE_CSS.contains(".subscription-toggle"));
 }
@@ -209,7 +216,7 @@ fn collect_js_renders_subscription_cards() {
 fn collect_js_has_predeclared_subscriptions_and_fingerprint() {
     assert!(assets::COLLECT_JS.contains("预置订阅"));
     assert!(assets::COLLECT_JS.contains("令牌指纹"));
-    assert!(assets::COLLECT_JS.contains("subscription_keys"));
+    assert!(assets::COLLECT_JS.contains("subscription_names"));
 }
 
 #[test]
@@ -283,4 +290,40 @@ fn index_html_uses_help_icons_for_long_explanations() {
     assert!(assets::INDEX_HTML.contains("授权不按规则记录。授权不会立即推送。"));
     assert!(assets::INDEX_HTML.contains("规则说明"));
     assert!(assets::INDEX_HTML.contains("授权说明"));
+}
+
+#[test]
+fn collect_js_supports_add_and_delete() {
+    assert!(assets::COLLECT_JS.contains("新增订阅"));
+    assert!(assets::COLLECT_JS.contains("删除订阅"));
+    assert!(assets::COLLECT_JS.contains("删除客户端"));
+    assert!(assets::COLLECT_JS.contains("client_busy"));
+    assert!(assets::COLLECT_JS.contains("/subscriptions/${subscription.id}"));
+}
+
+#[test]
+fn collect_js_uses_chip_inputs_for_models_and_subscription_names() {
+    assert!(assets::COLLECT_JS.contains("function collectChipField"));
+    assert!(assets::COLLECT_JS.contains("输入模型，Enter 添加"));
+    assert!(assets::COLLECT_JS.contains("输入订阅名称，Enter 添加"));
+    assert!(assets::COLLECT_JS.contains("chip-input"));
+    assert!(assets::STYLE_CSS.contains(".chip-input"));
+}
+
+#[test]
+fn collect_time_hints_explain_meaning_and_why() {
+    assert!(assets::COLLECT_JS.contains("一个订阅脚本最多执行多久"));
+    assert!(assets::COLLECT_JS.contains("一次任务里所有订阅共用的总时间"));
+    assert!(assets::COLLECT_JS.contains("服务端从创建任务起等待结果的总时限"));
+    assert!(assets::INDEX_HTML.contains("一个订阅脚本最多执行多久"));
+    assert!(assets::INDEX_HTML.contains("一次任务里所有订阅共用的总时间"));
+    assert!(assets::INDEX_HTML.contains("服务端从创建任务起等待结果的总时限"));
+}
+
+#[test]
+fn collect_chip_input_accepts_newlines_and_commits_atomically() {
+    assert!(assets::COLLECT_JS.contains(".split(/[,，、\\r\\n]+/)"));
+    assert!(assets::COLLECT_JS.contains("text.replace(/\\r?\\n+/g, '，')"));
+    assert!(assets::COLLECT_JS.contains("const additions = [];"));
+    assert!(assets::COLLECT_JS.contains("items.push(...additions);"));
 }

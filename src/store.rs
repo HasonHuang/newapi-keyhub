@@ -15,7 +15,7 @@ use crate::model::{
 use crate::validation::{NormalizedIngest, RuleBatchInput, RuleInput};
 
 pub const SETTING_SCHEDULES: &str = "push_schedules";
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
 pub const SETTING_PUSH_HISTORY_RETENTION: &str = "push_history_retention";
@@ -332,6 +332,90 @@ ALTER TABLE push_attempts
 ADD COLUMN enable_all_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE push_attempts
 ADD COLUMN enable_all_error TEXT;
+"#;
+
+const SCHEMA_V8: &str = r#"
+ALTER TABLE collect_batch_schedules
+RENAME COLUMN subscription_keys TO subscription_names;
+
+UPDATE collect_batch_schedules
+SET subscription_names = (
+    SELECT json_group_array(name)
+      FROM (
+          SELECT DISTINCT clients.slug || '/' || saved.value AS name
+            FROM json_each(collect_batch_schedules.client_ids) AS selected
+            JOIN collect_clients AS clients ON clients.id = selected.value
+            JOIN json_each(collect_batch_schedules.subscription_names) AS saved
+      )
+)
+WHERE subscription_names IS NOT NULL
+  AND json_valid(subscription_names) = 1
+  AND json_valid(client_ids) = 1;
+
+CREATE TABLE collect_subscriptions_v8 (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id       INTEGER NOT NULL REFERENCES collect_clients(id) ON DELETE CASCADE,
+    name            TEXT    NOT NULL,
+    models          TEXT,
+    enabled         INTEGER NOT NULL DEFAULT 0,
+    available       INTEGER NOT NULL DEFAULT 1,
+    last_seen_ms    INTEGER,
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL,
+    UNIQUE (client_id, name),
+    UNIQUE (name)
+);
+INSERT INTO collect_subscriptions_v8
+    (id, client_id, name, models, enabled, available,
+     last_seen_ms, created_at_ms, updated_at_ms)
+SELECT id, client_id, ingest_subscription, models, enabled, available,
+       last_seen_ms, created_at_ms, updated_at_ms
+  FROM collect_subscriptions;
+DROP TABLE collect_subscriptions;
+ALTER TABLE collect_subscriptions_v8 RENAME TO collect_subscriptions;
+CREATE INDEX ix_collect_subscriptions_client
+    ON collect_subscriptions(client_id, enabled);
+
+CREATE TABLE collect_job_items_v8 (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id               INTEGER NOT NULL REFERENCES collect_jobs(id) ON DELETE CASCADE,
+    name                 TEXT    NOT NULL,
+    status               TEXT    NOT NULL
+                                 CHECK (status IN ('success','failed','skipped')),
+    key_fingerprint      TEXT,
+    api_key_id           INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
+    replaced_api_key_id  INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
+    models               TEXT,
+    error_code           TEXT,
+    error                TEXT,
+    duration_ms          INTEGER,
+    created_at_ms        INTEGER NOT NULL,
+    UNIQUE (job_id, name)
+);
+INSERT INTO collect_job_items_v8
+    (id, job_id, name, status, key_fingerprint, api_key_id, replaced_api_key_id,
+     models, error_code, error, duration_ms, created_at_ms)
+SELECT id, job_id,
+       COALESCE(ingest_subscription, subscription_key),
+       status, key_fingerprint, api_key_id, replaced_api_key_id,
+       models, error_code, error, duration_ms, created_at_ms
+  FROM collect_job_items;
+DROP TABLE collect_job_items;
+ALTER TABLE collect_job_items_v8 RENAME TO collect_job_items;
+CREATE INDEX ix_collect_job_items_job
+    ON collect_job_items(job_id, status);
+
+UPDATE collect_jobs
+   SET requested_subscriptions = (
+       SELECT json_group_array(json_object(
+           'name', json_extract(value, '$.ingest_subscription'),
+           'models', json_extract(value, '$.models'),
+           'timeout_ms', json_extract(value, '$.timeout_ms')
+       ))
+         FROM json_each(collect_jobs.requested_subscriptions)
+   )
+ WHERE json_valid(requested_subscriptions) = 1
+   AND json_array_length(requested_subscriptions) > 0;
 "#;
 
 #[derive(Debug, Clone, Default)]
@@ -1587,6 +1671,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    let version = read_user_version(conn)?;
+    if version < 8 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V8)?;
+        tx.pragma_update(None, "user_version", 8)?;
+        tx.commit()?;
+    }
+
     // Repair rows written by an older binary after the v2 migration, or rows
     // with damaged models data. The model column remains the fallback.
     let repaired = conn.execute(
@@ -2246,6 +2338,9 @@ mod tests {
                 enabled INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE collect_clients (id INTEGER PRIMARY KEY, slug TEXT);
+            INSERT INTO collect_clients VALUES (1, 'cli');
+            INSERT INTO collect_clients VALUES (2, 'cli2');
             CREATE TABLE collect_sources (
                 id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL,
                 source_key TEXT NOT NULL, kind TEXT NOT NULL,
@@ -2265,10 +2360,13 @@ mod tests {
             );
             CREATE TABLE collect_job_items (
                 id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL,
-                source_key TEXT NOT NULL, ingest_source TEXT
+                source_key TEXT NOT NULL, ingest_source TEXT,
+                status TEXT NOT NULL, key_fingerprint TEXT, api_key_id INTEGER,
+                replaced_api_key_id INTEGER, models TEXT, error_code TEXT,
+                error TEXT, duration_ms INTEGER, created_at_ms INTEGER NOT NULL
             );
             CREATE TABLE collect_batch_schedules (
-                id INTEGER PRIMARY KEY, source_keys TEXT,
+                id INTEGER PRIMARY KEY, client_ids TEXT, source_keys TEXT,
                 source_timeout_ms INTEGER NOT NULL
             );
             CREATE TABLE collect_events (
@@ -2302,8 +2400,10 @@ mod tests {
             INSERT INTO collect_batches VALUES (1, 5000);
             INSERT INTO collect_jobs VALUES
                 (1, '[{"source_key":"a","ingest_source":"cli/a","models":["m"],"timeout_ms":5000}]');
-            INSERT INTO collect_job_items VALUES (1, 1, 'a', 'cli/a');
-            INSERT INTO collect_batch_schedules VALUES (1, '["a"]', 5000);
+            INSERT INTO collect_job_items VALUES
+                (1, 1, 'a', 'cli/a', 'success', NULL, NULL, NULL, '["m"]', NULL, NULL, NULL, 1);
+            INSERT INTO collect_batch_schedules VALUES (1, '[1]', '["a"]', 5000);
+            INSERT INTO collect_batch_schedules VALUES (2, '[1,2]', '["a","b"]', 5000);
             INSERT INTO collect_events VALUES
                 (1, 'source_updated', 'client=1 source=a');
             INSERT INTO settings VALUES ('collect_source_timeout_ms', '5000');
@@ -2322,12 +2422,31 @@ mod tests {
         assert!(column_exists(&conn, "api_keys", "subscription").unwrap());
         assert!(column_exists(&conn, "channel_rules", "subscription").unwrap());
         assert!(table_exists(&conn, "collect_subscriptions").unwrap());
-        assert!(column_exists(&conn, "collect_subscriptions", "subscription_key").unwrap());
-        assert!(column_exists(&conn, "collect_subscriptions", "ingest_subscription").unwrap());
+        assert!(column_exists(&conn, "collect_subscriptions", "name").unwrap());
+        assert!(!column_exists(&conn, "collect_subscriptions", "subscription_key").unwrap());
+        assert!(!column_exists(&conn, "collect_subscriptions", "ingest_subscription").unwrap());
         assert!(column_exists(&conn, "collect_batches", "subscription_timeout_ms").unwrap());
         assert!(column_exists(&conn, "collect_jobs", "requested_subscriptions").unwrap());
-        assert!(column_exists(&conn, "collect_job_items", "subscription_key").unwrap());
-        assert!(column_exists(&conn, "collect_batch_schedules", "subscription_keys").unwrap());
+        assert!(column_exists(&conn, "collect_job_items", "name").unwrap());
+        assert!(!column_exists(&conn, "collect_job_items", "subscription_key").unwrap());
+        assert!(column_exists(&conn, "collect_batch_schedules", "subscription_names").unwrap());
+        assert!(!column_exists(&conn, "collect_batch_schedules", "subscription_keys").unwrap());
+        let scheduled_names: String = conn
+            .query_row(
+                "SELECT subscription_names FROM collect_batch_schedules WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scheduled_names, "[\"cli/a\"]");
+        let shared_names: String = conn
+            .query_row(
+                "SELECT subscription_names FROM collect_batch_schedules WHERE id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_names, "[\"cli/a\",\"cli/b\",\"cli2/a\",\"cli2/b\"]");
 
         let key_source: String = conn
             .query_row("SELECT subscription FROM api_keys", [], |row| row.get(0))
@@ -2339,15 +2458,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rule_source, "legacy");
-        let source: (String, String) = conn
-            .query_row(
-                "SELECT subscription_key, ingest_subscription
-                   FROM collect_subscriptions",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let name: String = conn
+            .query_row("SELECT name FROM collect_subscriptions", [], |row| {
+                row.get(0)
+            })
             .unwrap();
-        assert_eq!(source, ("a".into(), "cli/a".into()));
+        assert_eq!(name, "cli/a");
         let requested: String = conn
             .query_row(
                 "SELECT requested_subscriptions FROM collect_jobs",
@@ -2355,9 +2471,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(requested.contains("\"subscription_key\""));
-        assert!(requested.contains("\"ingest_subscription\""));
-        assert!(!requested.contains("\"source_key\""));
+        assert!(requested.contains("\"name\""));
+        assert!(requested.contains("cli/a"));
+        assert!(!requested.contains("\"subscription_key\""));
+        assert!(!requested.contains("\"ingest_subscription\""));
         let event: (String, String) = conn
             .query_row("SELECT kind, detail FROM collect_events", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))

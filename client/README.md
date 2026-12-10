@@ -4,7 +4,7 @@
 
 每次 cron 运行只做一轮：长轮询、执行订阅、上报结果。它不留常驻进程。
 
-启用主动采集是管理 API 操作。当前版本的管理台没有启用开关。命令见 [docs/usage.md](../docs/usage.md) 的“14.1 启用功能”。
+在管理台的“设置 → 主动采集”中启用功能。步骤见 [docs/usage.md](../docs/usage.md) 的“主动采集”一章。
 
 ## 文件
 
@@ -12,24 +12,25 @@
 | --- | --- |
 | `keyhub-collect.sh` | 客户端主脚本 |
 | `agent.env.example` | 配置示例 |
-| `subscriptions.d.example/env.sh` | 订阅脚本示例 |
+| `subscriptions.conf.example` | 订阅映射示例 |
 | `test/run.sh` | 本地测试 |
 
 ## 安装
 
 1. 复制 `keyhub-collect.sh` 到 `/usr/local/bin/`。
-2. 创建配置目录和订阅目录。
+2. 创建配置目录和脚本目录。
 
 ```sh
-mkdir -p /etc/keyhub/subscriptions.d
-chmod 700 /etc/keyhub /etc/keyhub/subscriptions.d
+mkdir -p /etc/keyhub/scripts
+chmod 700 /etc/keyhub /etc/keyhub/scripts
 ```
 
-3. 复制配置示例。
+3. 复制配置示例和订阅映射示例。
 
 ```sh
 cp client/agent.env.example /etc/keyhub/agent.env
-chmod 600 /etc/keyhub/agent.env
+cp client/subscriptions.conf.example /etc/keyhub/subscriptions.conf
+chmod 600 /etc/keyhub/agent.env /etc/keyhub/subscriptions.conf
 ```
 
 4. 写入客户端令牌。令牌来自管理台。文件的权限必须为 `0600`。
@@ -62,11 +63,10 @@ sh /usr/local/bin/keyhub-collect.sh check
 | --- | --- | --- |
 | `POLL_TIMEOUT_MS` | `25000` | 长轮询等待时间，单位毫秒。 |
 | `HTTP_TIMEOUT_SECS` | `35` | curl 总超时，单位秒。 |
-| `SUBSCRIPTION_TIMEOUT_SECS` | `5` | 单个订阅的超时上限，单位秒。 |
+| `SUBSCRIPTION_TIMEOUT_SECS` | `5` | 单个订阅脚本的执行上限，单位秒。 |
 | `MAX_SUBSCRIPTIONS_PER_JOB` | `8` | 每次上报的订阅上限。范围为 `1..=8`。服务端最多接受 8 个。 |
 | `LOCK_DIR` | 运行时目录下的锁目录 | 防止两个实例同时运行。 |
-| `SUBSCRIPTIONS_DIR` | `/etc/keyhub/subscriptions.d` | 订阅脚本目录。 |
-| `ENV_SUBSCRIPTIONS` | `ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY` | 从环境变量读取的订阅标识。 |
+| `SUBSCRIPTIONS_FILE` | `/etc/keyhub/subscriptions.conf` | 订阅映射文件。 |
 | `RUN_BUDGET_SECS` | `120` | 单次运行预算，单位秒。用于清理残留锁。 |
 
 配置是 shell 语法。脚本用 `.` 读取它。请只让受信用户写入该文件。
@@ -75,11 +75,33 @@ sh /usr/local/bin/keyhub-collect.sh check
 
 ## 订阅
 
-订阅有两类。脚本优先。
+订阅映射文件把完整订阅名指向本地脚本或环境变量。格式：
+
+```text
+完整订阅名=脚本绝对路径
+完整订阅名=env:变量名
+```
+
+示例：
+
+```text
+mac/console=/etc/keyhub/scripts/get-key.sh
+mac/main=env:OPENAI_API_KEY
+```
+
+前缀 `mac` 必须是本客户端的 slug。一个客户端只接受自己的前缀。
+
+订阅名与脚本文件名没有关系。脚本可以放在任意目录，文件名任意。客户端只上报映射表中的订阅名。服务端不下发路径。
+
+映射规则：
+
+- 每行一个映射。空行和以 `#` 开头的行忽略。
+- 订阅名必须符合 `客户端标识/订阅标识`，且客户端标识必须是本客户端的 slug。
+- 脚本路径必须是绝对路径，且不能包含空格。
+- `env:` 后面的变量名只能包含字母、数字和下划线，且不能以数字开头。
+- 同一订阅名只取第一行。
 
 ### 脚本订阅
-
-把可执行文件放在 `$SUBSCRIPTIONS_DIR/<key>.sh`。`<key>` 必须匹配 `[A-Za-z0-9._-]{1,64}`。
 
 脚本必须满足以下条件。否则客户端上报 `permission_denied`。
 
@@ -88,15 +110,15 @@ sh /usr/local/bin/keyhub-collect.sh check
 - 所有者必须有执行权限。
 
 ```sh
-chown agent:agent /etc/keyhub/subscriptions.d/env.sh
-chmod 700 /etc/keyhub/subscriptions.d/env.sh
+chown agent:agent /etc/keyhub/scripts/get-key.sh
+chmod 700 /etc/keyhub/scripts/get-key.sh
 ```
 
 脚本的约定：
 
 - 退出码 `0` 表示成功。
 - 第一行输出 Key。脚本会去掉行尾空白。行首空格属于 Key。
-- 第二个非空行输出模型，用逗号分隔。这一行可以省略。
+- 只输出一行。额外的非空行会被当作多个 Key，并上报 `multiple_keys`。
 - 标准输出上限为 4 KiB。超过上限时上报 `too_large`。
 - 退出码 `1` 表示命令失败。
 - 退出码 `2` 表示输出格式错误。
@@ -111,12 +133,11 @@ chmod 700 /etc/keyhub/subscriptions.d/env.sh
 #!/bin/sh
 set -eu
 printf '%s\n' "$MY_API_KEY"
-printf '%s\n' "model-a,model-b"
 ```
 
 ### 环境变量订阅
 
-把变量名加入 `ENV_SUBSCRIPTIONS`。客户端用 `printenv` 读取它。变量为空时上报 `not_found`。
+映射目标写成 `env:变量名`。客户端用 `printenv` 读取它。变量为空或不存在时上报 `not_found`。
 
 环境变量订阅适合 systemd 或 launchd 注入密钥的场景。
 
@@ -132,8 +153,8 @@ keyhub-collect.sh check    # 发送 CHECK。它执行本地检查，不执行订
 
 ```text
 client: cli_ab12 active
-subscription console: available (local: script)
-subscription bedrock: missing (local: env)
+subscription mac/console: available (local: script)
+subscription mac/main: missing (local: env (not set))
 token file: ok
 config: ok
 ```
@@ -195,7 +216,7 @@ ExecStart=/usr/local/bin/keyhub-collect.sh run
 EnvironmentFile=-/etc/keyhub/agent.env
 ```
 
-服务单元使用专用用户。令牌文件、订阅目录、订阅脚本和运行目录必须属于 `keyhub-agent`。`/etc/keyhub` 与 `agent.token` 的权限为 `0700`、`0600`。如果使用 systemd 用户单元，请把服务放入对应用户的 `~/.config/systemd/user/`。
+服务单元使用专用用户。令牌文件、订阅映射文件、脚本和运行目录必须属于 `keyhub-agent`。`/etc/keyhub` 与 `agent.token` 的权限为 `0700`、`0600`。如果使用 systemd 用户单元，请把服务放入对应用户的 `~/.config/systemd/user/`。
 
 ```ini
 # /etc/systemd/system/keyhub-collect.timer
