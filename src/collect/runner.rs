@@ -568,6 +568,22 @@ mod tests {
     }
 
     #[test]
+    fn server_managed_subscription_is_delivered_before_the_first_report() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "x");
+        db.mark_all_collect_subscriptions_unavailable(client, 30)
+            .unwrap();
+        make_batch(&db, vec![client], &settings, 100);
+
+        let deliverable = take_next_job(&db, client, &["cli_a/x".into()], &settings, 1_000)
+            .unwrap()
+            .expect("the server-managed subscription must be deliverable");
+        assert_eq!(deliverable.subscriptions[0].name, "cli_a/x");
+    }
+
+    #[test]
     fn take_next_job_uses_job_budget() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();

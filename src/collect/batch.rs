@@ -112,19 +112,27 @@ pub fn create_batch(
         let mut subscriptions: Vec<_> = db
             .list_collect_subscriptions(client_id)?
             .into_iter()
-            .filter(|subscription| {
-                subscription.enabled && subscription.available && !subscription.models.is_empty()
-            })
+            .filter(|subscription| subscription.enabled && !subscription.models.is_empty())
             .collect();
+        let had_configured = !subscriptions.is_empty();
         if let Some(keys) = &input.subscription_names {
             subscriptions.retain(|subscription| keys.contains(&subscription.name));
         }
-        subscriptions.sort_by(|left, right| left.name.cmp(&right.name));
+        subscriptions.sort_by(|left, right| {
+            right
+                .available
+                .cmp(&left.available)
+                .then_with(|| left.name.cmp(&right.name))
+        });
         subscriptions.truncate(settings.max_subscriptions_per_job as usize);
         if subscriptions.is_empty() {
             skipped.push(SkippedClient {
                 client_id,
-                reason: "no_subscriptions",
+                reason: if had_configured {
+                    "no_selected_subscriptions"
+                } else {
+                    "no_subscriptions"
+                },
             });
             continue;
         }
@@ -252,6 +260,7 @@ pub fn recompute_batch(db: &Db, batch_id: i64, now_ms: i64) -> Result<CollectBat
     let has_active = jobs
         .iter()
         .any(|job| matches!(job.status, JobStatus::Queued | JobStatus::Delivered));
+    let has_partial = jobs.iter().any(|job| job.status == JobStatus::Partial);
 
     let status = if jobs.is_empty() {
         BatchStatus::Failed
@@ -259,7 +268,7 @@ pub fn recompute_batch(db: &Db, batch_id: i64, now_ms: i64) -> Result<CollectBat
         BatchStatus::Running
     } else if clients_ok == jobs.len() as i64 && batch.clients_skipped == 0 {
         BatchStatus::Success
-    } else if clients_ok == 0 {
+    } else if clients_ok == 0 && !has_partial {
         BatchStatus::Failed
     } else {
         BatchStatus::Partial
@@ -270,8 +279,16 @@ pub fn recompute_batch(db: &Db, batch_id: i64, now_ms: i64) -> Result<CollectBat
             .note
             .clone()
             .or_else(|| Some("no_eligible_clients".to_string()))
-    } else {
+    } else if batch.note.is_some() {
         batch.note.clone()
+    } else {
+        jobs.first()
+            .and_then(|job| job.error_code.as_deref())
+            .filter(|code| {
+                jobs.iter()
+                    .all(|job| job.error_code.as_deref() == Some(*code))
+            })
+            .map(str::to_string)
     };
 
     let started_at_ms = if status == BatchStatus::Running {
@@ -458,6 +475,52 @@ mod tests {
         assert_eq!(creation.batch.status, BatchStatus::Failed);
         assert_eq!(creation.batch.note, Some("disabled".to_string()));
         assert_eq!(creation.batch.finished_at_ms, Some(100));
+    }
+
+    #[test]
+    fn batch_includes_server_managed_subscriptions_without_a_report() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client.id, "x");
+        db.mark_all_collect_subscriptions_unavailable(client.id, 30)
+            .unwrap();
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(creation.jobs.len(), 1);
+        assert_eq!(creation.jobs[0].requested_subscriptions.len(), 1);
+        assert_eq!(creation.jobs[0].requested_subscriptions[0].name, "cli_a/x");
+    }
+
+    #[test]
+    fn batch_prefers_reported_subscriptions_when_truncating() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        for key in ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "z"] {
+            enable_subscription(&db, client.id, key);
+        }
+        db.mark_all_collect_subscriptions_unavailable(client.id, 30)
+            .unwrap();
+        db.upsert_collect_subscriptions(client.id, &["cli_a/z".into()], 40)
+            .unwrap();
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        let names: Vec<&str> = creation.jobs[0]
+            .requested_subscriptions
+            .iter()
+            .map(|subscription| subscription.name.as_str())
+            .collect();
+        assert!(names.contains(&"cli_a/z"));
+        assert!(!names.contains(&"cli_a/a8"));
     }
 
     #[test]
@@ -703,6 +766,23 @@ mod tests {
     }
 
     #[test]
+    fn create_batch_marks_filtered_out_client_with_a_distinct_reason() {
+        let db = Db::in_memory().unwrap();
+        let first = new_client(&db, "cli_a", 1);
+        let second = new_client(&db, "cli_b", 1);
+        enable_subscription(&db, first.id, "x");
+        enable_subscription(&db, second.id, "x");
+        let mut input = manual_batch(vec![first.id, second.id]);
+        input.subscription_names = Some(vec!["cli_a/x".into()]);
+        let creation = create_batch(&db, &input, &CollectSettings::default(), 100).unwrap();
+        assert_eq!(creation.jobs.len(), 1);
+        assert_eq!(creation.jobs[0].client_id, first.id);
+        assert_eq!(creation.skipped.len(), 1);
+        assert_eq!(creation.skipped[0].client_id, second.id);
+        assert_eq!(creation.skipped[0].reason, "no_selected_subscriptions");
+    }
+
+    #[test]
     fn recompute_all_success_marks_batch_success() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
@@ -771,6 +851,24 @@ mod tests {
     }
 
     #[test]
+    fn recompute_partial_job_marks_batch_partial() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        finish_job(&db, creation.jobs[0].id, JobStatus::Partial, 200);
+        let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
+        assert_eq!(batch.status, BatchStatus::Partial);
+        assert_eq!(batch.clients_failed, 1);
+    }
+
+    #[test]
     fn recompute_all_failed_marks_batch_failed() {
         let db = Db::in_memory().unwrap();
         let client = new_client(&db, "cli_a", 1);
@@ -817,6 +915,47 @@ mod tests {
         assert_eq!(batch.status, BatchStatus::Failed);
         assert_eq!(batch.note, Some("no_eligible_clients".to_string()));
         assert_eq!(batch.finished_at_ms, Some(100));
+    }
+
+    #[test]
+    fn recompute_uses_uniform_job_error_as_batch_note() {
+        let db = Db::in_memory().unwrap();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        db.fail_collect_job_no_available_subscriptions(creation.jobs[0].id, 200)
+            .unwrap();
+        let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
+        assert_eq!(batch.status, BatchStatus::Failed);
+        assert_eq!(batch.note, Some("no_available_subscriptions".to_string()));
+    }
+
+    #[test]
+    fn recompute_does_not_note_mixed_job_errors() {
+        let db = Db::in_memory().unwrap();
+        let first = new_client(&db, "cli_a", 1);
+        let second = new_client(&db, "cli_b", 1);
+        enable_subscription(&db, first.id, "x");
+        enable_subscription(&db, second.id, "x");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![first.id, second.id]),
+            &CollectSettings::default(),
+            100,
+        )
+        .unwrap();
+        db.fail_collect_job_no_available_subscriptions(creation.jobs[0].id, 200)
+            .unwrap();
+        finish_job(&db, creation.jobs[1].id, JobStatus::Failed, 200);
+        let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
+        assert_eq!(batch.status, BatchStatus::Failed);
+        assert_eq!(batch.note, None);
     }
 
     #[test]

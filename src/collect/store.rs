@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -444,6 +446,26 @@ impl Db {
                 params![client_id, now_ms],
             )?;
             Ok(())
+        })
+    }
+
+    /// Count enabled server-managed subscriptions with at least one model.
+    ///
+    /// Availability is not required. The result is keyed by client id.
+    pub fn collect_configured_subscription_counts(&self) -> Result<HashMap<i64, i64>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT client_id, COUNT(*) FROM collect_subscriptions
+                  WHERE enabled = 1
+                    AND models IS NOT NULL
+                    AND json_valid(models) = 1
+                    AND json_array_length(models) > 0
+                  GROUP BY client_id",
+            )?;
+            let counts = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            Ok(counts)
         })
     }
 

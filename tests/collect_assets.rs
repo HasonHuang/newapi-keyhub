@@ -205,7 +205,8 @@ fn settings_page_has_collect_panel() {
 fn collect_js_renders_subscription_cards() {
     assert!(assets::COLLECT_JS.contains("subscription-card"));
     assert!(assets::COLLECT_JS.contains("一个订阅对应一个 Key"));
-    assert!(assets::COLLECT_JS.contains("订阅名称由客户端配置决定"));
+    assert!(assets::COLLECT_JS.contains("订阅名称创建后不能修改"));
+    assert!(!assets::COLLECT_JS.contains("订阅名称由客户端配置决定"));
     assert!(!assets::COLLECT_JS.contains("客户端上报模型"));
     assert!(!assets::COLLECT_JS.contains("reported_models"));
     assert!(assets::STYLE_CSS.contains(".subscription-card"));
@@ -235,7 +236,15 @@ fn collect_js_links_batches_to_schedule_rows() {
 #[test]
 fn collect_js_creates_clients_from_picker_empty_state() {
     assert!(assets::COLLECT_JS.contains("onCreateClient"));
-    assert!(assets::COLLECT_JS.contains("createClientAndSelect"));
+    assert!(assets::COLLECT_JS.contains("createClientInline"));
+    assert!(assets::COLLECT_JS.contains("input.checked = selectable && selected.has"));
+    assert!(assets::COLLECT_JS.contains("allowUnreadyActive: true"));
+    assert!(assets::COLLECT_JS.contains("emptyHint: '先新增客户端并勾选，才能保存定时采集。'"));
+    let selectable = assets::COLLECT_JS.find("const selectable").unwrap();
+    let checked = assets::COLLECT_JS
+        .find("input.checked = selectable")
+        .unwrap();
+    assert!(selectable < checked);
     assert!(assets::COLLECT_JS.contains("新增采集客户端"));
 }
 
@@ -333,4 +342,9 @@ fn collect_ui_keeps_scroll_and_shows_batch_failure_reason() {
     assert!(assets::COLLECT_JS.contains("preserveScroll"));
     assert!(assets::COLLECT_JS.contains("collectBatchNote(batch.note)"));
     assert!(assets::COLLECT_JS.contains("collectSkipReason(item.reason)"));
+    assert!(assets::COLLECT_JS.contains("configured_subscription_count"));
+    assert!(assets::COLLECT_JS.contains("没有可采集客户端。先在客户端详情中添加订阅并启用。"));
+    assert!(assets::COLLECT_JS.contains("请启用客户端；已吊销的客户端需新建。"));
+    assert!(assets::COLLECT_JS.contains("所选订阅没有可执行项"));
+    assert!(assets::COLLECT_JS.contains("订阅不在客户端映射中"));
 }

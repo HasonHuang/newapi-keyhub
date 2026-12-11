@@ -52,13 +52,16 @@ const COLLECT_SKIP_REASON_LABELS = {
   disabled: '客户端已停用',
   revoked: '客户端已吊销',
   busy: '已有进行中的任务',
-  no_subscriptions: '没有可用订阅',
+  no_subscriptions: '没有已启用的订阅',
+  no_selected_subscriptions: '所选订阅没有可执行项',
   previous_batch_running: '上次定时批次仍在运行',
   create_failed: '创建批次失败',
 };
 
 const COLLECT_BATCH_NOTE_LABELS = {
   no_eligible_clients: '无可执行客户端',
+  no_available_subscriptions: '订阅不在客户端映射中',
+  server_restart: '服务重启，任务失败',
 };
 
 const COLLECT_KEY_MODE_LABELS = {
@@ -227,15 +230,25 @@ function collectClientPicker(clients, selectedIds = [], onChange = null, config 
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.value = String(client.id);
-    input.checked = selected.has(String(client.id));
-    input.disabled = client.status !== 'active';
+    const configuredCount = Number(client.configured_subscription_count) || 0;
+    const ready = client.status === 'active' && configuredCount > 0;
+    const selectable =
+      client.status === 'active' && (ready || config.allowUnreadyActive === true);
+    input.checked = selectable && selected.has(String(client.id));
+    input.disabled = !selectable;
     checkboxes.push(input);
     if (input.disabled) option.classList.add('is-disabled');
     if (onChange) input.addEventListener('change', onChange);
     const copy = collectEl('span');
+    const detail =
+      client.status !== 'active'
+        ? `${client.slug} · ${collectStatusLabel(client.status)}`
+        : ready
+          ? `${client.slug} · 已配置订阅 ${configuredCount}`
+          : `${client.slug} · 没有已启用的订阅`;
     copy.append(
       collectEl('strong', '', client.name),
-      collectEl('small', '', `${client.slug} · ${collectStatusLabel(client.status)}`),
+      collectEl('small', ready ? '' : 'collect-skip', detail),
     );
     option.append(input, copy);
     options.append(option);
@@ -247,7 +260,8 @@ function collectClientPicker(clients, selectedIds = [], onChange = null, config 
       collectEl(
         'p',
         'field-hint',
-        '先新增客户端。客户端完成首次上报并启用订阅后，才能创建批次。',
+        config.emptyHint ||
+          '先新增客户端。在客户端详情中添加并启用订阅后，才能创建批次。',
       ),
     );
     if (config.onCreateClient) {
@@ -723,7 +737,7 @@ function collectCreateDialog(onCreated = null) {
   const subscriptionsChip = collectChipField({
     id: 'collect-client-subscriptions',
     label: '预置订阅（可选）',
-    hint: '格式：客户端标识/订阅标识。创建后订阅为停用且不可用。客户端首次上报后变为可用。',
+    hint: '格式：客户端标识/订阅标识。预置订阅创建后为停用。启用并填写模型后，即可用于批次。',
     placeholder: '输入订阅名称，Enter 添加',
     maxItems: 32,
     maxLen: 97,
@@ -1166,7 +1180,7 @@ function collectSubscriptionsList(root, client, subscriptions) {
   const list = collectEl('div', 'subscription-list');
   if (!subscriptions.length) {
     list.append(
-      collectEl('p', 'table-placeholder', '暂无订阅。点击“新增订阅”，或等客户端上报。'),
+      collectEl('p', 'table-placeholder', '暂无订阅。点击“新增订阅”添加。客户端上报映射后也会自动新增。'),
     );
     return list;
   }
@@ -1188,7 +1202,7 @@ function collectSubscriptionCard(root, client, subscription, index) {
   const title = collectEl('h3', 'mono', subscription.name);
   const meta = collectEl('p', 'subscription-card-meta');
   meta.append(
-    collectBoolBadge(subscription.available, '客户端可用', '客户端不可用'),
+    collectBoolBadge(subscription.available, '客户端已上报', '客户端未上报'),
     collectBoolBadge(subscription.enabled, '已启用', '已停用'),
   );
   titleWrap.append(title, meta);
@@ -1218,7 +1232,7 @@ function collectSubscriptionCard(root, client, subscription, index) {
   const nameHint = collectEl(
     'p',
     'field-hint subscription-reported',
-    '订阅名称由客户端配置决定。修改名称请删除后重新添加。',
+    '订阅名称创建后不能修改。要改名请删除后重新添加。',
   );
   const saveButton = collectButton('保存订阅', 'btn-primary btn-sm', null, save);
   const deleteButton = collectButton('删除', 'btn-danger-ghost btn-sm', null, remove);
@@ -1634,13 +1648,15 @@ async function mountBatches(root) {
 
   function makeSchedulePicker(selectedIds) {
     return collectClientPicker(clients, selectedIds, updateScheduleSubmit, {
-      onCreateClient: () => createClientAndSelect('schedule'),
+      onCreateClient: () => createClientInline(),
+      allowUnreadyActive: true,
+      emptyHint: '先新增客户端并勾选，才能保存定时采集。',
     });
   }
 
   function makeBatchPicker(selectedIds) {
     return collectClientPicker(clients, selectedIds, updateSubmit, {
-      onCreateClient: () => createClientAndSelect('batch'),
+      onCreateClient: () => createClientInline(),
     });
   }
 
@@ -1654,17 +1670,13 @@ async function mountBatches(root) {
     batchPickerSlot.replaceChildren(clientPicker.node);
   }
 
-  function createClientAndSelect(target) {
+  function createClientInline() {
     collectCreateDialog(async (created) => {
       const client = created && created.client ? created.client : null;
       if (!client) return;
       clients.push(client);
-      const scheduleSelection = schedulePicker.selected();
-      const batchSelection = clientPicker.selected();
-      if (target === 'schedule') scheduleSelection.push(client.id);
-      else batchSelection.push(client.id);
-      installSchedulePicker(scheduleSelection);
-      installBatchPicker(batchSelection);
+      installSchedulePicker(schedulePicker.selected());
+      installBatchPicker(clientPicker.selected());
       updateScheduleSubmit();
       updateSubmit();
     });
@@ -1673,22 +1685,40 @@ async function mountBatches(root) {
   installSchedulePicker([]);
   installBatchPicker([]);
 
+  function readyClientCount() {
+    return clients.filter(
+      (client) =>
+        client.status === 'active' && (Number(client.configured_subscription_count) || 0) > 0,
+    ).length;
+  }
+
+  function activeClientCount() {
+    return clients.filter((client) => client.status === 'active').length;
+  }
+
+  function submitHintText(action, allowUnready = false) {
+    if (!clients.length) return `先新增采集客户端并勾选，才能${action}。`;
+    if (!activeClientCount()) {
+      return '没有启用状态的客户端。请启用客户端；已吊销的客户端需新建。';
+    }
+    if (!allowUnready && !readyClientCount()) {
+      return '没有可采集客户端。先在客户端详情中添加订阅并启用。';
+    }
+    return `勾选至少一个客户端后才能${action}。`;
+  }
+
   function updateScheduleSubmit() {
     const selectedCount = schedulePicker ? schedulePicker.selected().length : 0;
     scheduleSaveButton.disabled = selectedCount === 0;
     scheduleSubmitHint.hidden = selectedCount > 0;
-    scheduleSubmitHint.textContent = clients.length
-      ? '勾选至少一个客户端后才能保存。'
-      : '先新增采集客户端并勾选，才能保存。';
+    scheduleSubmitHint.textContent = submitHintText('保存', true);
   }
 
   function updateSubmit() {
     const selectedCount = clientPicker ? clientPicker.selected().length : 0;
     submitButton.disabled = selectedCount === 0;
     batchSubmitHint.hidden = selectedCount > 0;
-    batchSubmitHint.textContent = clients.length
-      ? '勾选至少一个客户端后才能创建。'
-      : '先新增采集客户端并勾选，才能创建批次。';
+    batchSubmitHint.textContent = submitHintText('创建批次');
   }
 
   /* ----- Schedule form and list ----- */
