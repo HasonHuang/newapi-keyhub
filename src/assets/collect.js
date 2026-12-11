@@ -88,7 +88,8 @@ function collectSkipReason(value) {
 }
 
 function collectBatchNote(value) {
-  return collectLabel(COLLECT_BATCH_NOTE_LABELS, value);
+  if (value === null || value === undefined || value === '') return '—';
+  return COLLECT_BATCH_NOTE_LABELS[value] || COLLECT_SKIP_REASON_LABELS[value] || String(value);
 }
 
 function collectKeyModeLabel(value) {
@@ -111,7 +112,8 @@ function collectErrorText(err, fallback = '操作失败。') {
     status: '状态',
   };
   if (err.field && fieldLabels[err.field]) {
-    return `${fieldLabels[err.field]}格式或取值不正确。`;
+    const detail = err.message ? ` ${err.message}` : '';
+    return `${fieldLabels[err.field]}格式或取值不正确。${detail}`;
   }
   if (err.status === 429 || err.code === 'rate_limited') {
     return '请求过于频繁，请稍后再试。';
@@ -731,11 +733,15 @@ function collectCreateDialog(onCreated = null) {
 
 /* ---------- Client detail ---------- */
 
-async function showClientDetail(root, clientId) {
+async function showClientDetail(root, clientId, options = {}) {
   if (!root) return;
+  const preserveScroll = Boolean(options.preserveScroll);
+  const scrollY = window.scrollY;
   const mountSeq = ++collectDetailMount;
   collectClientsMount += 1;
-  root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
+  if (!preserveScroll) {
+    root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
+  }
 
   let client;
   let subscriptions;
@@ -755,6 +761,9 @@ async function showClientDetail(root, clientId) {
 
   if (mountSeq !== collectDetailMount) return;
   renderClientDetail(root, client, Array.isArray(subscriptions) ? subscriptions : []);
+  if (preserveScroll) {
+    window.requestAnimationFrame(() => window.scrollTo(0, scrollY));
+  }
 }
 
 function renderClientDetail(root, client, subscriptions) {
@@ -909,7 +918,7 @@ function collectClientEditForm(root, client) {
         body,
       });
       toast('客户端已保存。');
-      await showClientDetail(root, client.id);
+      await showClientDetail(root, client.id, { preserveScroll: true });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
       errorNode.textContent = collectErrorText(err, '保存失败。');
@@ -1135,7 +1144,7 @@ function collectSubscriptionCreateDialog(root, client) {
           }
           closeModal();
           toast('订阅已添加。');
-          await showClientDetail(root, client.id);
+          await showClientDetail(root, client.id, { preserveScroll: true });
           return true;
         },
       },
@@ -1244,7 +1253,7 @@ function collectSubscriptionCard(root, client, subscription, index) {
         },
       );
       toast('订阅已保存。');
-      await showClientDetail(root, client.id);
+      await showClientDetail(root, client.id, { preserveScroll: true });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
       errorNode.textContent = collectErrorText(err, '保存失败。');
@@ -1268,7 +1277,7 @@ function collectSubscriptionCard(root, client, subscription, index) {
         method: 'DELETE',
       });
       toast('订阅已删除。');
-      await showClientDetail(root, client.id);
+      await showClientDetail(root, client.id, { preserveScroll: true });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
       toast(collectErrorText(err, '删除失败。'), 'error');
@@ -1972,6 +1981,11 @@ async function mountBatches(root) {
       if (batch.label) batchCell.append(collectEl('small', 'collect-batch-label', batch.label));
       const statusCell = document.createElement('td');
       statusCell.append(badge(batch.status));
+      if (batch.status === 'failed' && batch.note) {
+        statusCell.append(
+          collectEl('small', 'collect-batch-label', collectBatchNote(batch.note)),
+        );
+      }
       row.append(
         batchCell,
         collectTriggerCell(batch),
@@ -2086,8 +2100,13 @@ async function mountBatches(root) {
         ),
       );
       skipped.forEach((item) => {
+        const client = clients.find((known) => known.id === item.client_id);
         summaryNode.append(
-          collectEl('p', 'muted', `${item.client_id}: ${collectSkipReason(item.reason)}`),
+          collectEl(
+            'p',
+            'muted',
+            `${client ? client.name : item.client_id}: ${collectSkipReason(item.reason)}`,
+          ),
         );
       });
       labelInput.value = '';

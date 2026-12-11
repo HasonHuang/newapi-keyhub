@@ -327,3 +327,10 @@ fn collect_chip_input_accepts_newlines_and_commits_atomically() {
     assert!(assets::COLLECT_JS.contains("const additions = [];"));
     assert!(assets::COLLECT_JS.contains("items.push(...additions);"));
 }
+
+#[test]
+fn collect_ui_keeps_scroll_and_shows_batch_failure_reason() {
+    assert!(assets::COLLECT_JS.contains("preserveScroll"));
+    assert!(assets::COLLECT_JS.contains("collectBatchNote(batch.note)"));
+    assert!(assets::COLLECT_JS.contains("collectSkipReason(item.reason)"));
+}

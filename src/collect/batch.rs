@@ -140,6 +140,11 @@ pub fn create_batch(
     }
 
     let clients_skipped = skipped.len() as i64;
+    let failure_note = skipped
+        .first()
+        .map(|skipped| skipped.reason)
+        .filter(|reason| skipped.iter().all(|skipped| skipped.reason == *reason))
+        .unwrap_or("no_eligible_clients");
     let batch_id = db.with_conn(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -191,7 +196,7 @@ pub fn create_batch(
                 "UPDATE collect_batches
                     SET status = 'failed', note = ?2, finished_at_ms = ?3
                   WHERE id = ?1",
-                params![batch_id, "no_eligible_clients", now_ms],
+                params![batch_id, failure_note, now_ms],
             )?;
         }
 
@@ -451,7 +456,7 @@ mod tests {
         assert_eq!(creation.skipped.len(), 1);
         assert_eq!(creation.skipped[0].reason, "disabled");
         assert_eq!(creation.batch.status, BatchStatus::Failed);
-        assert_eq!(creation.batch.note, Some("no_eligible_clients".to_string()));
+        assert_eq!(creation.batch.note, Some("disabled".to_string()));
         assert_eq!(creation.batch.finished_at_ms, Some(100));
     }
 
