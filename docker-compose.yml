@@ -5,8 +5,9 @@ services:
     container_name: newapi-keyhub
     environment:
       BIND_ADDR: 0.0.0.0:8080
-      DATABASE_PATH: /data/newapi-keyhub.db
-      ADMIN_CREDENTIALS_PATH: /data/admin_initial_credentials.txt
+      # 首次启动的管理员令牌。至少 6 个字符。只在数据库还没有管理员令牌时使用。
+      # 留空时，服务端在数据卷中生成初始凭据文件。
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       # Serve under a URL prefix, for example /keyhub. Empty means the root path.
       BASE_PATH: ""
       # Change this for your deployment if needed.

@@ -3,6 +3,7 @@
 - 状态：已接受
 - 日期：2026-12-03
 - 适用版本：0.4.1
+- 注：本文记录行协议（protocol 1）。协议 2 见 [ADR 0018](0018-json-protocol-and-direct-report.md)。
 
 ## 背景
 

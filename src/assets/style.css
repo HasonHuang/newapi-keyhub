@@ -3681,20 +3681,6 @@ textarea:disabled {
   font-size: 12px;
 }
 
-.collect-batch-summary {
-  display: grid;
-  gap: 4px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-}
-
-.collect-batch-summary p {
-  margin: 0;
-  font-size: 12.5px;
-}
-
 .collect-push-preview {
   display: grid;
   gap: 10px;
@@ -3721,9 +3707,137 @@ textarea:disabled {
   background: var(--surface);
 }
 
-.collect-job-items-row td {
-  padding: 8px 12px;
+.collect-detail-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 0 20px 16px;
+}
+
+.collect-stat {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
+}
+
+.collect-stat-label {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.collect-stat-value {
+  font-size: 20px;
+  line-height: 1.2;
+}
+
+.collect-stat.is-failed .collect-stat-value {
+  color: var(--danger);
+}
+
+.collect-detail-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 24px;
+  margin: 0;
+  padding: 0 20px 16px;
+}
+
+.collect-detail-meta > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--hairline);
+  font-size: 13px;
+}
+
+.collect-detail-meta dt {
+  color: var(--text-muted);
+}
+
+.collect-detail-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.collect-job-list {
+  display: grid;
+  gap: 12px;
+  padding: 0 20px 20px;
+}
+
+.collect-job-card {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.collect-job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.collect-job-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.collect-job-title strong {
+  font-size: 14px;
+}
+
+.collect-job-title code {
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.collect-job-uid-label {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.collect-job-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin: 0;
+  padding: 0 16px 12px;
+  font-size: 12.5px;
+}
+
+.collect-job-meta > div {
+  display: flex;
+  gap: 6px;
+}
+
+.collect-job-meta dt {
+  color: var(--text-muted);
+}
+
+.collect-job-meta dd {
+  margin: 0;
+}
+
+.collect-job-card .collect-items-table {
+  border-top: 1px solid var(--hairline);
+}
+
+.collect-error-text {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .collect-items-table {
@@ -3838,6 +3952,23 @@ textarea:disabled {
 }
 
 @media (max-width: 720px) {
+  .collect-detail-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .collect-detail-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .collect-job-head {
+    align-items: flex-start;
+  }
+
+  .collect-job-title {
+    flex-direction: column;
+    gap: 2px;
+  }
+
   .subscription-card-body {
     grid-template-columns: 1fr;
   }

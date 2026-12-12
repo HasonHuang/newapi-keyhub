@@ -12,6 +12,7 @@ pub const SETTING_INGEST_TOKEN: &str = "ingest_token";
 pub const SETTING_CREDENTIALS_PATH: &str = "admin_credentials_path";
 pub const CREDENTIALS_FILENAME: &str = "admin_initial_credentials.txt";
 pub const CREDENTIALS_PATH_ENV: &str = "ADMIN_CREDENTIALS_PATH";
+pub const ADMIN_TOKEN_ENV: &str = "ADMIN_TOKEN";
 pub const MIN_TOKEN_LEN: usize = 6;
 const CREDENTIALS_MARKER: &str = "# NewAPI KeyHub initial admin credentials";
 
@@ -19,6 +20,13 @@ const CREDENTIALS_MARKER: &str = "# NewAPI KeyHub initial admin credentials";
 pub struct CredentialsCleanup {
     pub removed: Vec<PathBuf>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialCredentials {
+    Generated(PathBuf),
+    FromEnv,
+    Existing,
 }
 
 pub fn generate_token() -> String {
@@ -55,26 +63,59 @@ pub fn validate_admin_token(token: &str) -> Result<String> {
     Ok(token.to_string())
 }
 
-pub fn ensure_initial_credentials(db: &Db) -> Result<Option<PathBuf>> {
+pub fn ensure_initial_credentials(db: &Db) -> Result<InitialCredentials> {
+    let provided = std::env::var(ADMIN_TOKEN_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    ensure_initial_credentials_with(db, provided.as_deref())
+}
+
+pub fn ensure_initial_credentials_with(
+    db: &Db,
+    provided: Option<&str>,
+) -> Result<InitialCredentials> {
     let admin_hash = db.get_setting(SETTING_ADMIN_TOKEN_HASH)?;
-    let mut written = None;
+    let mut result = InitialCredentials::Existing;
 
     if admin_hash.as_deref().unwrap_or_default().is_empty() {
-        let token = generate_token();
-        let path = write_initial_credentials(&token)?;
-        if let Err(error) = db.set_admin_credentials(&hash_token(&token), &path.to_string_lossy()) {
-            let _ = std::fs::remove_file(&path);
-            return Err(error).context("cannot store the initial admin token");
+        match provided {
+            Some(token) => {
+                let token = validate_admin_token(token)?;
+                let ingest_token = ensure_ingest_token(db)?;
+                if ingest_token == token {
+                    bail!("管理员令牌不能与上报令牌相同");
+                }
+                db.set_setting(SETTING_ADMIN_TOKEN_HASH, &hash_token(&token))?;
+                result = InitialCredentials::FromEnv;
+            }
+            None => {
+                let token = generate_token();
+                let path = write_initial_credentials(&token)?;
+                if let Err(error) =
+                    db.set_admin_credentials(&hash_token(&token), &path.to_string_lossy())
+                {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error).context("cannot store the initial admin token");
+                }
+                result = InitialCredentials::Generated(path);
+            }
         }
-        written = Some(path);
     }
 
-    let ingest_token = db.get_setting(SETTING_INGEST_TOKEN)?;
-    if ingest_token.as_deref().unwrap_or_default().is_empty() {
-        db.set_setting(SETTING_INGEST_TOKEN, &generate_token())?;
-    }
+    ensure_ingest_token(db)?;
+    Ok(result)
+}
 
-    Ok(written)
+fn ensure_ingest_token(db: &Db) -> Result<String> {
+    if let Some(token) = db
+        .get_setting(SETTING_INGEST_TOKEN)?
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(token);
+    }
+    let token = generate_token();
+    db.set_setting(SETTING_INGEST_TOKEN, &token)?;
+    Ok(token)
 }
 
 pub fn set_admin_token(db: &Db, token: &str) -> Result<CredentialsCleanup> {
@@ -435,5 +476,47 @@ mod tests {
         let second = rotate_ingest_token(&db).unwrap();
         assert_ne!(first, second);
         assert_eq!(ingest_token(&db).unwrap().as_deref(), Some(second.as_str()));
+    }
+
+    #[test]
+    fn initial_admin_token_from_env_skips_the_credentials_file() {
+        let db = db();
+        let result = ensure_initial_credentials_with(&db, Some("env-admin-token")).unwrap();
+        assert_eq!(result, InitialCredentials::FromEnv);
+        let hash = db.get_setting(SETTING_ADMIN_TOKEN_HASH).unwrap().unwrap();
+        assert_eq!(hash, hash_token("env-admin-token"));
+        assert!(db.get_setting(SETTING_CREDENTIALS_PATH).unwrap().is_none());
+        assert!(db.get_setting(SETTING_INGEST_TOKEN).unwrap().is_some());
+    }
+
+    #[test]
+    fn initial_admin_token_from_env_does_not_replace_an_existing_token() {
+        let db = db();
+        db.set_setting(SETTING_ADMIN_TOKEN_HASH, &hash_token("existing-token"))
+            .unwrap();
+        let result = ensure_initial_credentials_with(&db, Some("new-env-token")).unwrap();
+        assert_eq!(result, InitialCredentials::Existing);
+        assert_eq!(
+            db.get_setting(SETTING_ADMIN_TOKEN_HASH).unwrap().unwrap(),
+            hash_token("existing-token")
+        );
+    }
+
+    #[test]
+    fn initial_admin_token_from_env_is_validated() {
+        let db = db();
+        let error = ensure_initial_credentials_with(&db, Some("short")).unwrap_err();
+        assert!(error.to_string().contains("至少"));
+        assert!(db.get_setting(SETTING_ADMIN_TOKEN_HASH).unwrap().is_none());
+    }
+
+    #[test]
+    fn initial_admin_token_from_env_must_differ_from_the_ingest_token() {
+        let db = db();
+        let ingest = "c".repeat(32);
+        db.set_setting(SETTING_INGEST_TOKEN, &ingest).unwrap();
+        let error = ensure_initial_credentials_with(&db, Some(&ingest)).unwrap_err();
+        assert!(error.to_string().contains("不能与上报令牌相同"));
+        assert!(db.get_setting(SETTING_ADMIN_TOKEN_HASH).unwrap().is_none());
     }
 }

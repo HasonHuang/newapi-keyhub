@@ -111,20 +111,26 @@ impl AppState {
 
 pub fn init_state(config: Config) -> Result<AppState> {
     let db = Db::open(&config.database_path)?;
-    let written = credentials::ensure_initial_credentials(&db)
+    let initial = credentials::ensure_initial_credentials(&db)
         .context("cannot initialize admin credentials")?;
-    let path = credentials::credentials_file_path(&db);
-    if written.is_some() {
-        tracing::info!(
-            path = %path.display(),
-            "initial admin token written. Read this file and log in."
-        );
-    } else {
-        tracing::info!(
-            path = %path.display(),
-            exists = path.exists(),
-            "admin credentials file"
-        );
+    match initial {
+        credentials::InitialCredentials::Generated(path) => {
+            tracing::info!(
+                path = %path.display(),
+                "initial admin token written. Read this file and log in."
+            );
+        }
+        credentials::InitialCredentials::FromEnv => {
+            tracing::info!("initial admin token loaded from ADMIN_TOKEN");
+        }
+        credentials::InitialCredentials::Existing => {
+            let path = credentials::credentials_file_path(&db);
+            if path.exists() {
+                tracing::info!(path = %path.display(), "admin credentials file");
+            } else {
+                tracing::info!("admin token is already configured");
+            }
+        }
     }
     AppState::new(config, db)
 }

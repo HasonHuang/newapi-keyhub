@@ -13,7 +13,7 @@
 
 这带来三个问题：
 
-1. 订阅标识与脚本文件名隐式绑定：`subscriptions.d/<subscription_key>.sh`。
+1. 订阅标识与脚本文件名隐式绑定。
 2. 管理员界面同时显示两个名称，职责不清。
 3. 客户端上报模型与服务端模型并存。两处数据可能不一致。
 
@@ -30,10 +30,10 @@
 
 ### 2. 客户端显式映射脚本
 
-客户端使用 `/etc/keyhub/subscriptions.conf`。每行一个映射：
+客户端使用订阅映射文件或 `KEYHUB_SUBSCRIPTIONS` 环境变量。每行一个映射：
 
 ```text
-anthropic/console=/etc/keyhub/scripts/get-anthropic.sh
+anthropic/console=/app/scripts/get-anthropic.sh
 openai/main=env:OPENAI_API_KEY
 ```
 
@@ -100,5 +100,6 @@ API 字段 `subscription_timeout_ms`、`budget_ms`、`job_deadline_secs` 保持�
 
 - [ADR 0013：客户端拉取式主动采集](0013-client-pull-collection.md)
 - [ADR 0014：业务术语改为订阅](0014-subscription-terminology-and-api-v6.md)
+- [ADR 0017：临时容器与单命令客户端](0017-ephemeral-client.md)
 - [客户端说明](../client/README.md)
-- [使用说明：主动采集](../usage.md)
+- [使用说明：采集客户端](../usage.md)

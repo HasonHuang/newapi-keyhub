@@ -1,5 +1,29 @@
+use serde::Deserialize;
+use serde_json::json;
+
 use crate::collect::subscription::validate_subscription_name;
 use crate::validation::MAX_KEY_LEN;
+
+/// Protocol version for the JSON agent API.
+pub const PROTOCOL_VERSION: u64 = 2;
+
+const MAX_AGENT_VERSION_LEN: usize = 64;
+const MAX_JOB_UID_LEN: usize = 128;
+const MAX_ITEMS: usize = 8;
+const MAX_SUBSCRIPTIONS_PER_POLL: usize = 32;
+
+const ITEM_ERROR_CODES: [&str; 10] = [
+    "not_found",
+    "permission_denied",
+    "timeout",
+    "too_large",
+    "bad_format",
+    "command_failed",
+    "unavailable",
+    "multiple_keys",
+    "missing_item",
+    "internal",
+];
 
 /// One protocol parse error.
 ///
@@ -26,58 +50,19 @@ fn error(code: &'static str, message: impl Into<String>) -> ProtocolError {
     }
 }
 
-const MAX_AGENT_VERSION_LEN: usize = 64;
-const MAX_JOB_UID_LEN: usize = 128;
-const MAX_ITEMS: usize = 8;
-const MAX_SUBSCRIPTIONS_PER_POLL: usize = 32;
+fn parse_json<T: for<'de> Deserialize<'de>>(input: &str) -> Result<T, ProtocolError> {
+    serde_json::from_str(input)
+        .map_err(|cause| error("bad_request", format!("invalid JSON: {cause}")))
+}
 
-const ITEM_ERROR_CODES: [&str; 10] = [
-    "not_found",
-    "permission_denied",
-    "timeout",
-    "too_large",
-    "bad_format",
-    "command_failed",
-    "unavailable",
-    "multiple_keys",
-    "missing_item",
-    "internal",
-];
-
-/// Split the request into body lines.
-///
-/// The function ignores empty lines. It removes one trailing `\r` per line.
-/// It checks the `PROTOCOL 1` header and the final `END`.
-fn envelope_lines(input: &str) -> Result<Vec<&str>, ProtocolError> {
-    let lines: Vec<&str> = input
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .filter(|line| !line.is_empty())
-        .collect();
-
-    if lines.is_empty() {
-        return Err(error(
-            "bad_request",
-            "request must start with PROTOCOL 1 and end with END",
-        ));
+fn check_protocol(protocol: u64) -> Result<(), ProtocolError> {
+    if protocol == PROTOCOL_VERSION {
+        return Ok(());
     }
-    if lines[0] != "PROTOCOL 1" {
-        let code = if lines[0].starts_with("PROTOCOL ") {
-            "protocol_unsupported"
-        } else {
-            "bad_request"
-        };
-        return Err(error(code, "first line must be PROTOCOL 1"));
-    }
-    if lines.len() < 2 || lines[lines.len() - 1] != "END" {
-        return Err(error("bad_request", "last line must be END"));
-    }
-
-    let body = &lines[1..lines.len() - 1];
-    if body.contains(&"END") {
-        return Err(error("bad_request", "END must be the last line"));
-    }
-    Ok(body.to_vec())
+    Err(error(
+        "protocol_unsupported",
+        format!("protocol must be {PROTOCOL_VERSION}"),
+    ))
 }
 
 fn contains_control(value: &str) -> bool {
@@ -107,6 +92,44 @@ fn is_item_error_code(code: &str) -> bool {
     ITEM_ERROR_CODES.contains(&code)
 }
 
+fn validate_key_value(value: &str) -> Result<(), ProtocolError> {
+    if value.is_empty() {
+        return Err(error("bad_request", "key must not be empty"));
+    }
+    if value.chars().count() > MAX_KEY_LEN {
+        return Err(error(
+            "bad_request",
+            format!("key must be at most {MAX_KEY_LEN} characters"),
+        ));
+    }
+    if contains_control(value) {
+        return Err(error(
+            "bad_request",
+            "key must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_subscriptions(values: Vec<String>) -> Result<Vec<String>, ProtocolError> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in values {
+        validate_subscription_name(&key)
+            .map_err(|cause| error("bad_request", format!("invalid subscription name: {cause}")))?;
+        if keys.iter().any(|known| known == &key) {
+            continue;
+        }
+        if keys.len() >= MAX_SUBSCRIPTIONS_PER_POLL {
+            return Err(error(
+                "bad_request",
+                format!("at most {MAX_SUBSCRIPTIONS_PER_POLL} subscriptions are allowed"),
+            ));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollMode {
     Poll,
@@ -121,115 +144,46 @@ pub struct PollRequest {
     pub subscriptions: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PollRequestJson {
+    protocol: u64,
+    action: PollActionJson,
+    #[serde(default)]
+    agent_version: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    subscriptions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PollActionJson {
+    Poll,
+    Check,
+}
+
 pub fn parse_poll_request(input: &str) -> Result<PollRequest, ProtocolError> {
-    let body = envelope_lines(input)?;
-    let mut mode = None;
-    let mut wait_ms = 0_u64;
-    let mut agent_version = None;
-    let mut subscriptions = None;
+    let request: PollRequestJson = parse_json(input)?;
+    check_protocol(request.protocol)?;
 
-    for line in body {
-        let (verb, rest) = match line.split_once(' ') {
-            Some((verb, rest)) => (verb, Some(rest)),
-            None => (line, None),
-        };
-
-        match verb {
-            "POLL" => {
-                if mode.is_some() {
-                    return Err(error(
-                        "bad_request",
-                        "POLL or CHECK must appear exactly once",
-                    ));
-                }
-                let Some(value) = rest else {
-                    return Err(error("bad_request", "POLL needs a wait in milliseconds"));
-                };
-                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(error(
-                        "bad_request",
-                        "POLL wait must be an unsigned decimal",
-                    ));
-                }
-                wait_ms = value
-                    .parse::<u64>()
-                    .map_err(|_| error("bad_request", "POLL wait is too large"))?;
-                mode = Some(PollMode::Poll);
-            }
-            "CHECK" => {
-                if mode.is_some() {
-                    return Err(error(
-                        "bad_request",
-                        "POLL or CHECK must appear exactly once",
-                    ));
-                }
-                if rest.is_some() {
-                    return Err(error("bad_request", "CHECK takes no arguments"));
-                }
-                mode = Some(PollMode::Check);
-            }
-            "AGENT_VERSION" => {
-                if agent_version.is_some() {
-                    return Err(error(
-                        "bad_request",
-                        "AGENT_VERSION must appear at most once",
-                    ));
-                }
-                let Some(value) = rest else {
-                    return Err(error("bad_request", "AGENT_VERSION needs a value"));
-                };
-                validate_token(value, MAX_AGENT_VERSION_LEN, "AGENT_VERSION")?;
-                agent_version = Some(value.to_string());
-            }
-            "SUBSCRIPTIONS" => {
-                if subscriptions.is_some() {
-                    return Err(error(
-                        "bad_request",
-                        "SUBSCRIPTIONS must appear at most once",
-                    ));
-                }
-                let keys = match rest {
-                    None => Vec::new(),
-                    Some(rest) => {
-                        let mut keys: Vec<String> = Vec::new();
-                        for key in rest.split(' ') {
-                            validate_subscription_name(key).map_err(|cause| {
-                                error(
-                                    "bad_request",
-                                    format!("invalid SUBSCRIPTIONS name: {cause}"),
-                                )
-                            })?;
-                            if !keys.iter().any(|known| known == key) {
-                                if keys.len() >= MAX_SUBSCRIPTIONS_PER_POLL {
-                                    return Err(error(
-                                        "bad_request",
-                                        format!(
-                                            "at most {MAX_SUBSCRIPTIONS_PER_POLL} SUBSCRIPTIONS keys are allowed"
-                                        ),
-                                    ));
-                                }
-                                keys.push(key.to_string());
-                            }
-                        }
-                        keys
-                    }
-                };
-                subscriptions = Some(keys);
-            }
-            _ => {
-                return Err(error("bad_request", format!("unknown field line: {line}")));
-            }
-        }
+    if let Some(version) = request.agent_version.as_deref() {
+        validate_token(version, MAX_AGENT_VERSION_LEN, "agent_version")?;
     }
-
-    let Some(mode) = mode else {
-        return Err(error("bad_request", "POLL or CHECK is required"));
+    let subscriptions = match request.subscriptions {
+        Some(values) => Some(validate_subscriptions(values)?),
+        None => None,
+    };
+    let (mode, wait_ms) = match request.action {
+        PollActionJson::Poll => (PollMode::Poll, request.timeout_ms.unwrap_or(0)),
+        PollActionJson::Check => (PollMode::Check, 0),
     };
 
     Ok(PollRequest {
         mode,
         wait_ms,
-        agent_version,
+        agent_version: request.agent_version,
         subscriptions,
     })
 }
@@ -267,45 +221,57 @@ pub enum PollResponse {
 }
 
 pub fn render_poll_response(response: &PollResponse) -> String {
-    let mut output = String::from("PROTOCOL 1\n");
-    match response {
-        PollResponse::Idle => output.push_str("IDLE\n"),
+    let value = match response {
+        PollResponse::Idle => json!({
+            "protocol": PROTOCOL_VERSION,
+            "action": "idle",
+        }),
         PollResponse::Collect {
             batch_id,
             job_uid,
             budget_ms,
             deadline_ms,
             subscriptions,
-        } => {
-            output.push_str(&format!(
-                "COLLECT {batch_id} {job_uid} {budget_ms} {deadline_ms}\n"
-            ));
-            for subscription in subscriptions {
-                output.push_str(&format!(
-                    "SUBSCRIPTION {} {}\n",
-                    subscription.name, subscription.timeout_ms
-                ));
-            }
-        }
+        } => json!({
+            "protocol": PROTOCOL_VERSION,
+            "action": "collect",
+            "batch_id": batch_id,
+            "job_uid": job_uid,
+            "budget_ms": budget_ms,
+            "deadline_ms": deadline_ms,
+            "subscriptions": subscriptions
+                .iter()
+                .map(|subscription| json!({
+                    "name": subscription.name,
+                    "timeout_ms": subscription.timeout_ms,
+                }))
+                .collect::<Vec<_>>(),
+        }),
         PollResponse::Check {
             client_slug,
             status,
             subscriptions,
-        } => {
-            output.push_str(&format!("OK {client_slug} {status}\n"));
-            for subscription in subscriptions {
-                let state = if subscription.available {
-                    "available"
-                } else {
-                    "missing"
-                };
-                output.push_str(&format!("SUBSCRIPTION {} {state}\n", subscription.name));
-            }
-        }
-        PollResponse::Error { code } => output.push_str(&format!("ERROR {code}\n")),
-    }
-    output.push_str("END\n");
-    output
+        } => json!({
+            "protocol": PROTOCOL_VERSION,
+            "action": "check",
+            "client": {
+                "slug": client_slug,
+                "status": status,
+            },
+            "subscriptions": subscriptions
+                .iter()
+                .map(|subscription| json!({
+                    "name": subscription.name,
+                    "state": if subscription.available { "available" } else { "missing" },
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        PollResponse::Error { code } => json!({
+            "protocol": PROTOCOL_VERSION,
+            "error": code,
+        }),
+    };
+    value.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,160 +293,119 @@ pub struct ResultRequest {
     pub items: Vec<ResultItem>,
 }
 
-pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError> {
-    let body = envelope_lines(input)?;
-    let mut job_uid: Option<String> = None;
-    let mut items: Vec<ResultItem> = Vec::new();
-    let mut current: Option<ResultItem> = None;
-    let mut has_key = false;
-
-    for line in body {
-        if line.starts_with("ITEM ") {
-            let item = parse_item_line(line)?;
-
-            if let Some(previous) = current.take() {
-                finish_item(&previous, has_key)?;
-                items.push(previous);
-            }
-            if items.len() >= MAX_ITEMS {
-                return Err(error(
-                    "bad_request",
-                    format!("at most {MAX_ITEMS} ITEM lines are allowed"),
-                ));
-            }
-            if items.iter().any(|known| known.name == item.name) {
-                return Err(error(
-                    "bad_request",
-                    format!("duplicate ITEM {}", item.name),
-                ));
-            }
-            current = Some(item);
-            has_key = false;
-            continue;
-        }
-
-        if line == "RESULT" || line.starts_with("RESULT ") {
-            if job_uid.is_some() {
-                return Err(error("bad_request", "RESULT must appear exactly once"));
-            }
-            if current.is_some() || !items.is_empty() {
-                return Err(error("bad_request", "RESULT must come before ITEM"));
-            }
-            let Some(value) = line.strip_prefix("RESULT ") else {
-                return Err(error("bad_request", "RESULT needs a job uid"));
-            };
-            validate_token(value, MAX_JOB_UID_LEN, "RESULT")?;
-            job_uid = Some(value.to_string());
-            continue;
-        }
-
-        if let Some(value) = line.strip_prefix("KEY\t") {
-            let Some(item) = current.as_mut() else {
-                return Err(error("bad_request", "KEY must follow an OK ITEM"));
-            };
-            if matches!(&item.status, ResultItemStatus::Error { .. }) {
-                return Err(error("bad_request", "ERROR item must not have KEY"));
-            }
-            if has_key {
-                return Err(error("bad_request", "ITEM must have exactly one KEY"));
-            }
-            validate_key_value(value)?;
-            item.key = Some(value.to_string());
-            has_key = true;
-            continue;
-        }
-
-        // Legacy clients can send one MODELS line. The server ignores it.
-        if line.starts_with("MODELS\t") {
-            if current.is_none() {
-                return Err(error("bad_request", "MODELS must follow an OK ITEM"));
-            }
-            continue;
-        }
-
-        return Err(error("bad_request", format!("unknown field line: {line}")));
-    }
-
-    if let Some(item) = current.take() {
-        finish_item(&item, has_key)?;
-        items.push(item);
-    }
-
-    let Some(job_uid) = job_uid else {
-        return Err(error("bad_request", "RESULT is required"));
-    };
-
-    Ok(ResultRequest { job_uid, items })
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendRequestJson {
+    protocol: u64,
+    job_uid: String,
+    items: Vec<ResultItemJson>,
 }
 
-fn parse_item_line(line: &str) -> Result<ResultItem, ProtocolError> {
-    let Some(rest) = line.strip_prefix("ITEM ") else {
-        return Err(error("bad_request", "malformed ITEM line"));
-    };
-    let parts: Vec<&str> = rest.split(' ').collect();
-    let Some(name) = parts.first().copied() else {
-        return Err(error("bad_request", "ITEM needs a subscription name"));
-    };
-    validate_subscription_name(name).map_err(|cause| {
-        error(
-            "bad_request",
-            format!("invalid ITEM subscription name: {cause}"),
-        )
-    })?;
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultItemJson {
+    subscription: String,
+    status: ResultItemStatusJson,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
 
-    let status = match parts.get(1).copied() {
-        Some("OK") if parts.len() == 2 => ResultItemStatus::Ok,
-        Some("ERROR") if parts.len() == 3 => {
-            let code = parts[2];
-            if !is_item_error_code(code) {
-                return Err(error(
-                    "bad_request",
-                    format!("unknown item error code: {code}"),
-                ));
-            }
-            ResultItemStatus::Error {
-                code: code.to_string(),
-            }
-        }
-        _ => {
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ResultItemStatusJson {
+    Ok,
+    Error,
+}
+
+pub fn parse_result_request(input: &str) -> Result<ResultRequest, ProtocolError> {
+    let request: SendRequestJson = parse_json(input)?;
+    check_protocol(request.protocol)?;
+    validate_token(&request.job_uid, MAX_JOB_UID_LEN, "job_uid")?;
+    if request.items.len() > MAX_ITEMS {
+        return Err(error(
+            "bad_request",
+            format!("at most {MAX_ITEMS} items are allowed"),
+        ));
+    }
+
+    let mut items: Vec<ResultItem> = Vec::with_capacity(request.items.len());
+    for item in request.items {
+        validate_subscription_name(&item.subscription)
+            .map_err(|cause| error("bad_request", format!("invalid subscription name: {cause}")))?;
+        if items.iter().any(|known| known.name == item.subscription) {
             return Err(error(
                 "bad_request",
-                "ITEM must be `ITEM <name> OK` or `ITEM <name> ERROR <code>`",
+                format!("duplicate item {}", item.subscription),
             ));
         }
-    };
 
-    Ok(ResultItem {
-        name: name.to_string(),
-        status,
-        key: None,
+        let (status, key) = match item.status {
+            ResultItemStatusJson::Ok => {
+                if item.error.is_some() {
+                    return Err(error("bad_request", "ok item must not have error"));
+                }
+                let Some(key) = item.key else {
+                    return Err(error("bad_request", "ok item must have key"));
+                };
+                validate_key_value(&key)?;
+                (ResultItemStatus::Ok, Some(key))
+            }
+            ResultItemStatusJson::Error => {
+                if item.key.is_some() {
+                    return Err(error("bad_request", "error item must not have key"));
+                }
+                let Some(code) = item.error else {
+                    return Err(error("bad_request", "error item must have error"));
+                };
+                if !is_item_error_code(&code) {
+                    return Err(error(
+                        "bad_request",
+                        format!("unknown item error code: {code}"),
+                    ));
+                }
+                (ResultItemStatus::Error { code }, None)
+            }
+        };
+
+        items.push(ResultItem {
+            name: item.subscription,
+            status,
+            key,
+        });
+    }
+
+    Ok(ResultRequest {
+        job_uid: request.job_uid,
+        items,
     })
 }
 
-fn finish_item(item: &ResultItem, has_key: bool) -> Result<(), ProtocolError> {
-    if matches!(&item.status, ResultItemStatus::Ok) && !has_key {
-        return Err(error("bad_request", "OK item must have exactly one KEY"));
-    }
-    Ok(())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportRequest {
+    pub subscription: String,
+    pub key: String,
 }
 
-fn validate_key_value(value: &str) -> Result<(), ProtocolError> {
-    if value.is_empty() {
-        return Err(error("bad_request", "KEY must not be empty"));
-    }
-    if value.chars().count() > MAX_KEY_LEN {
-        return Err(error(
-            "bad_request",
-            format!("KEY must be at most {MAX_KEY_LEN} characters"),
-        ));
-    }
-    if contains_control(value) {
-        return Err(error(
-            "bad_request",
-            "KEY must not contain control characters",
-        ));
-    }
-    Ok(())
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportRequestJson {
+    protocol: u64,
+    subscription: String,
+    key: String,
+}
+
+pub fn parse_report_request(input: &str) -> Result<ReportRequest, ProtocolError> {
+    let request: ReportRequestJson = parse_json(input)?;
+    check_protocol(request.protocol)?;
+    validate_subscription_name(&request.subscription)
+        .map_err(|cause| error("bad_request", format!("invalid subscription name: {cause}")))?;
+    validate_key_value(&request.key)?;
+    Ok(ReportRequest {
+        subscription: request.subscription,
+        key: request.key,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,132 +415,79 @@ pub enum ResultResponse {
 }
 
 pub fn render_result_response(response: &ResultResponse) -> String {
-    let mut output = String::from("PROTOCOL 1\n");
-    match response {
-        ResultResponse::Ok => output.push_str("OK\n"),
-        ResultResponse::Error { code } => output.push_str(&format!("ERROR {code}\n")),
-    }
-    output.push_str("END\n");
-    output
+    let value = match response {
+        ResultResponse::Ok => json!({
+            "protocol": PROTOCOL_VERSION,
+            "action": "ok",
+        }),
+        ResultResponse::Error { code } => json!({
+            "protocol": PROTOCOL_VERSION,
+            "error": code,
+        }),
+    };
+    value.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    fn parse(value: &str) -> Value {
+        serde_json::from_str(value).unwrap()
+    }
 
     #[test]
     fn parses_poll_and_check() {
         let poll = parse_poll_request(
-            "PROTOCOL 1\nPOLL 25000\nAGENT_VERSION 0.1.0\nSUBSCRIPTIONS cli_a/a cli_a/b\nEND\n",
+            r#"{"protocol":2,"action":"poll","agent_version":"0.4.0","timeout_ms":25000,"subscriptions":["cli_a/a","cli_a/b"]}"#,
         )
         .unwrap();
         assert_eq!(poll.mode, PollMode::Poll);
         assert_eq!(poll.wait_ms, 25000);
+        assert_eq!(poll.agent_version.as_deref(), Some("0.4.0"));
         assert_eq!(poll.subscriptions.unwrap(), vec!["cli_a/a", "cli_a/b"]);
-        let check = parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a\nEND\n").unwrap();
+
+        let check =
+            parse_poll_request(r#"{"protocol":2,"action":"check","subscriptions":["cli_a/a"]}"#)
+                .unwrap();
         assert_eq!(check.mode, PollMode::Check);
+        assert_eq!(check.wait_ms, 0);
+        assert_eq!(check.subscriptions.unwrap(), vec!["cli_a/a"]);
     }
 
     #[test]
-    fn rejects_missing_protocol_end_and_unknown_verb() {
-        assert!(parse_poll_request("POLL 0\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nPOLL 0\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nWAT\nEND\n").is_err());
-    }
-
-    #[test]
-    fn parses_result_and_requires_key_for_ok() {
-        let req = parse_result_request(
-            "PROTOCOL 1\nRESULT job_1\nITEM cli_a/a OK\nKEY\tsk-1\nMODELS\tm1,m2\nITEM cli_a/b ERROR not_found\nEND\n",
-        )
-        .unwrap();
-        assert_eq!(req.items.len(), 2);
-        assert_eq!(req.items[0].key.as_deref(), Some("sk-1"));
-        assert!(parse_result_request("PROTOCOL 1\nRESULT job_1\nITEM cli_a/a OK\nEND\n").is_err());
-    }
-
-    #[test]
-    fn rejects_control_chars_and_duplicate_items() {
-        assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\r1\nEND\n")
-                .is_err()
-        );
-        assert!(
-            parse_result_request(
-                "PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nITEM cli_a/a OK\nKEY\tsk\nEND\n"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn renders_poll_responses_exactly() {
+    fn rejects_bad_protocol_json_and_fields() {
         assert_eq!(
-            render_poll_response(&PollResponse::Idle),
-            "PROTOCOL 1\nIDLE\nEND\n"
+            parse_poll_request(r#"{"protocol":1,"action":"poll"}"#)
+                .unwrap_err()
+                .code,
+            "protocol_unsupported"
         );
         assert_eq!(
-            render_poll_response(&PollResponse::Collect {
-                batch_id: 12,
-                job_uid: "job_01J8Z3M9".into(),
-                budget_ms: 54321,
-                deadline_ms: 1795888015601,
-                subscriptions: vec![
-                    JobSubscription {
-                        name: "cli_ab12/claude-main".into(),
-                        timeout_ms: 5000,
-                    },
-                    JobSubscription {
-                        name: "cli_ab12/codex-main".into(),
-                        timeout_ms: 5000,
-                    },
-                ],
-            }),
-            "PROTOCOL 1\nCOLLECT 12 job_01J8Z3M9 54321 1795888015601\nSUBSCRIPTION cli_ab12/claude-main 5000\nSUBSCRIPTION cli_ab12/codex-main 5000\nEND\n"
+            parse_poll_request("PROTOCOL 1\nCHECK\nEND\n")
+                .unwrap_err()
+                .code,
+            "bad_request"
         );
         assert_eq!(
-            render_poll_response(&PollResponse::Check {
-                client_slug: "cli_ab12".into(),
-                status: "active".into(),
-                subscriptions: vec![
-                    CheckSubscription {
-                        name: "cli_ab12/claude-main".into(),
-                        available: true,
-                    },
-                    CheckSubscription {
-                        name: "cli_ab12/codex-main".into(),
-                        available: false,
-                    },
-                ],
-            }),
-            "PROTOCOL 1\nOK cli_ab12 active\nSUBSCRIPTION cli_ab12/claude-main available\nSUBSCRIPTION cli_ab12/codex-main missing\nEND\n"
+            parse_poll_request(r#"{"protocol":2,"action":"wat"}"#)
+                .unwrap_err()
+                .code,
+            "bad_request"
         );
         assert_eq!(
-            render_poll_response(&PollResponse::Error {
-                code: "bad_request".into()
-            }),
-            "PROTOCOL 1\nERROR bad_request\nEND\n"
+            parse_poll_request(r#"{"protocol":2,"action":"check","extra":1}"#)
+                .unwrap_err()
+                .code,
+            "bad_request"
         );
     }
 
     #[test]
-    fn renders_result_responses_exactly() {
-        assert_eq!(
-            render_result_response(&ResultResponse::Ok),
-            "PROTOCOL 1\nOK\nEND\n"
-        );
-        assert_eq!(
-            render_result_response(&ResultResponse::Error {
-                code: "bad_request".into()
-            }),
-            "PROTOCOL 1\nERROR bad_request\nEND\n"
-        );
-    }
-
-    #[test]
-    fn subscriptions_are_deduplicated_in_order() {
+    fn subscriptions_are_deduplicated_and_limited() {
         let request = parse_poll_request(
-            "PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/b cli_a/a cli_a/b cli_a/c cli_a/a\nEND\n",
+            r#"{"protocol":2,"action":"check","subscriptions":["cli_a/b","cli_a/a","cli_a/b","cli_a/c","cli_a/a"]}"#,
         )
         .unwrap();
         assert_eq!(
@@ -623,160 +495,137 @@ mod tests {
             vec!["cli_a/b", "cli_a/a", "cli_a/c"]
         );
 
-        let empty = parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS\nEND\n").unwrap();
-        assert_eq!(empty.subscriptions.unwrap(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn subscriptions_with_invalid_key_are_rejected() {
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a/b\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS ok ../x\nEND\n").is_err());
-    }
-
-    #[test]
-    fn poll_rejects_too_many_subscriptions() {
-        let keys: Vec<String> = (0..=MAX_SUBSCRIPTIONS_PER_POLL)
+        let values: Vec<String> = (0..=MAX_SUBSCRIPTIONS_PER_POLL)
             .map(|index| format!("cli_a/s{index}"))
             .collect();
-        let body = format!("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS {}\nEND\n", keys.join(" "));
-
-        let error = parse_poll_request(&body).unwrap_err();
-
-        assert_eq!(error.code, "bad_request");
+        let body = json!({
+            "protocol": 2,
+            "action": "check",
+            "subscriptions": values,
+        })
+        .to_string();
+        assert_eq!(parse_poll_request(&body).unwrap_err().code, "bad_request");
     }
 
     #[test]
-    fn poll_and_check_conflict_and_cannot_repeat() {
-        assert!(parse_poll_request("PROTOCOL 1\nPOLL 0\nCHECK\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nPOLL 0\nPOLL 0\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nCHECK\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nEND\n").is_err());
-    }
-
-    #[test]
-    fn poll_rejects_signed_and_non_numeric_waits() {
-        assert!(parse_poll_request("PROTOCOL 1\nPOLL -1\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nPOLL abc\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nPOLL 18446744073709551616\nEND\n").is_err());
-    }
-
-    #[test]
-    fn rejects_bad_envelopes() {
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\n").is_err());
-        assert!(parse_poll_request("CHECK\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 2\nCHECK\nEND\n").is_err());
-        assert!(parse_poll_request("PROTOCOL 1\nCHECK\nEND\nWAT\n").is_err());
-    }
-
-    #[test]
-    fn result_rejects_unknown_body_verb() {
-        assert!(parse_result_request("PROTOCOL 1\nRESULT j\nWAT\nEND\n").is_err());
-        assert!(parse_result_request("PROTOCOL 1\nITEM cli_a/a OK\nKEY\tsk\nEND\n").is_err());
-    }
-
-    #[test]
-    fn error_item_rejects_key() {
-        assert!(
-            parse_result_request(
-                "PROTOCOL 1\nRESULT j\nITEM cli_a/a ERROR timeout\nKEY\tsk\nEND\n"
-            )
-            .is_err()
+    fn invalid_subscription_names_are_rejected() {
+        assert_eq!(
+            parse_poll_request(r#"{"protocol":2,"action":"check","subscriptions":["cli_a/a/b"]}"#)
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_poll_request(r#"{"protocol":2,"action":"check","subscriptions":["../x"]}"#)
+                .unwrap_err()
+                .code,
+            "bad_request"
         );
     }
 
     #[test]
-    fn legacy_models_line_is_ignored() {
-        let parsed = parse_result_request(
-            "PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nMODELS\tm1,m2\nEND\n",
+    fn parses_result_and_requires_key_for_ok() {
+        let request = parse_result_request(
+            r#"{"protocol":2,"job_uid":"job_1","items":[{"subscription":"cli_a/a","status":"ok","key":"sk-1"},{"subscription":"cli_a/b","status":"error","error":"not_found"}]}"#,
         )
         .unwrap();
-        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(request.items.len(), 2);
+        assert_eq!(request.items[0].key.as_deref(), Some("sk-1"));
+        assert_eq!(
+            request.items[1].status,
+            ResultItemStatus::Error {
+                code: "not_found".into()
+            }
+        );
+
+        assert_eq!(
+            parse_result_request(
+                r#"{"protocol":2,"job_uid":"job_1","items":[{"subscription":"cli_a/a","status":"ok"}]}"#
+            )
+            .unwrap_err()
+            .code,
+            "bad_request"
+        );
+        assert_eq!(
+            parse_result_request(
+                r#"{"protocol":2,"job_uid":"job_1","items":[{"subscription":"cli_a/a","status":"error","key":"sk"}]}"#
+            )
+            .unwrap_err()
+            .code,
+            "bad_request"
+        );
     }
 
     #[test]
-    fn result_rejects_unknown_error_code() {
-        assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a ERROR nope\nEND\n").is_err()
+    fn result_rejects_duplicates_bad_codes_and_control_chars() {
+        assert_eq!(
+            parse_result_request(
+                r#"{"protocol":2,"job_uid":"job_1","items":[{"subscription":"cli_a/a","status":"error","error":"timeout"},{"subscription":"cli_a/a","status":"error","error":"timeout"}]}"#
+            )
+            .unwrap_err()
+            .code,
+            "bad_request"
         );
-        assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a ERROR MIXED\nEND\n").is_err()
+        assert_eq!(
+            parse_result_request(
+                r#"{"protocol":2,"job_uid":"job_1","items":[{"subscription":"cli_a/a","status":"error","error":"nope"}]}"#
+            )
+            .unwrap_err()
+            .code,
+            "bad_request"
         );
-    }
-
-    #[test]
-    fn result_rejects_key_longer_than_max() {
-        let key = "x".repeat(MAX_KEY_LEN + 1);
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\t{key}\nEND\n");
-        assert!(parse_result_request(&line).is_err());
-
-        let key = "x".repeat(MAX_KEY_LEN);
-        let line = format!("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\t{key}\nEND\n");
-        assert!(parse_result_request(&line).is_ok());
-    }
-
-    #[test]
-    fn result_rejects_duplicate_result_header() {
-        assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nEND\n")
-                .is_err()
-        );
-        assert!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nRESULT j\nEND\n")
-                .is_err()
+        assert_eq!(
+            parse_result_request(
+                r#"{"protocol":2,"job_uid":"job_1","items":[{"subscription":"cli_a/a","status":"ok","key":"sk\n1"}]}"#
+            )
+            .unwrap_err()
+            .code,
+            "bad_request"
         );
     }
 
     #[test]
     fn result_rejects_more_than_eight_items() {
-        let mut body = String::from("PROTOCOL 1\nRESULT j\n");
-        for index in 0..=8 {
-            body.push_str(&format!("ITEM cli_a/s{index} ERROR timeout\n"));
-        }
-        body.push_str("END\n");
-        assert!(parse_result_request(&body).is_err());
-
-        let mut body = String::from("PROTOCOL 1\nRESULT j\n");
-        for index in 0..8 {
-            body.push_str(&format!("ITEM cli_a/s{index} ERROR timeout\n"));
-        }
-        body.push_str("END\n");
-        assert!(parse_result_request(&body).is_ok());
+        let items: Vec<Value> = (0..=MAX_ITEMS)
+            .map(|index| {
+                json!({
+                    "subscription": format!("cli_a/s{index}"),
+                    "status": "error",
+                    "error": "timeout",
+                })
+            })
+            .collect();
+        let body = json!({
+            "protocol": 2,
+            "job_uid": "job_1",
+            "items": items,
+        })
+        .to_string();
+        assert_eq!(parse_result_request(&body).unwrap_err().code, "bad_request");
     }
 
     #[test]
-    fn version_mismatch_uses_its_own_code() {
+    fn parses_report_request() {
+        let request =
+            parse_report_request(r#"{"protocol":2,"subscription":"cli_a/a","key":"sk-1"}"#)
+                .unwrap();
+        assert_eq!(request.subscription, "cli_a/a");
+        assert_eq!(request.key, "sk-1");
+
         assert_eq!(
-            parse_poll_request("PROTOCOL 2\nCHECK\nEND\n")
+            parse_report_request(r#"{"protocol":1,"subscription":"cli_a/a","key":"sk-1"}"#)
                 .unwrap_err()
                 .code,
             "protocol_unsupported"
         );
         assert_eq!(
-            parse_result_request("PROTOCOL 0\nRESULT j\nEND\n")
-                .unwrap_err()
-                .code,
-            "protocol_unsupported"
-        );
-    }
-
-    #[test]
-    fn envelope_errors_use_bad_request() {
-        assert_eq!(
-            parse_poll_request("CHECK\nEND\n").unwrap_err().code,
-            "bad_request"
-        );
-        assert_eq!(
-            parse_poll_request("PROTOCOL 1\nCHECK\n").unwrap_err().code,
-            "bad_request"
-        );
-        assert_eq!(
-            parse_poll_request("PROTOCOL 1\nCHECK\nEND\nWAT\n")
+            parse_report_request(r#"{"protocol":2,"subscription":"bad","key":"sk-1"}"#)
                 .unwrap_err()
                 .code,
             "bad_request"
         );
         assert_eq!(
-            parse_poll_request("PROTOCOL 1\nCHECK\nEND\nEND\n")
+            parse_report_request(r#"{"protocol":2,"subscription":"cli_a/a"}"#)
                 .unwrap_err()
                 .code,
             "bad_request"
@@ -784,46 +633,74 @@ mod tests {
     }
 
     #[test]
-    fn field_errors_use_bad_request() {
-        assert_eq!(
-            parse_poll_request("PROTOCOL 1\nPOLL 0\nAGENT_VERSION a\nAGENT_VERSION b\nEND\n")
-                .unwrap_err()
-                .code,
-            "bad_request"
-        );
-        assert_eq!(
-            parse_poll_request("PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a\nSUBSCRIPTIONS b\nEND\n")
-                .unwrap_err()
-                .code,
-            "bad_request"
-        );
-        assert_eq!(
-            parse_result_request("PROTOCOL 1\nRESULT bad uid\nITEM cli_a/a OK\nKEY\tsk\nEND\n")
-                .unwrap_err()
-                .code,
-            "bad_request"
-        );
-        assert_eq!(
-            parse_result_request("PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEY\tsk\nKEY\tsk2\nEND\n")
-                .unwrap_err()
-                .code,
-            "bad_request"
-        );
+    fn renders_poll_responses_as_json() {
+        let idle = parse(&render_poll_response(&PollResponse::Idle));
+        assert_eq!(idle["protocol"], 2);
+        assert_eq!(idle["action"], "idle");
+
+        let collect = parse(&render_poll_response(&PollResponse::Collect {
+            batch_id: 12,
+            job_uid: "job_01J8Z3M9".into(),
+            budget_ms: 54321,
+            deadline_ms: 1_795_888_015_601,
+            subscriptions: vec![
+                JobSubscription {
+                    name: "cli_ab12/claude-main".into(),
+                    timeout_ms: 5000,
+                },
+                JobSubscription {
+                    name: "cli_ab12/codex-main".into(),
+                    timeout_ms: 4000,
+                },
+            ],
+        }));
+        assert_eq!(collect["protocol"], 2);
+        assert_eq!(collect["action"], "collect");
+        assert_eq!(collect["batch_id"], 12);
+        assert_eq!(collect["job_uid"], "job_01J8Z3M9");
+        assert_eq!(collect["budget_ms"], 54321);
+        assert_eq!(collect["deadline_ms"], 1_795_888_015_601_i64);
+        assert_eq!(collect["subscriptions"][0]["name"], "cli_ab12/claude-main");
+        assert_eq!(collect["subscriptions"][0]["timeout_ms"], 5000);
+        assert_eq!(collect["subscriptions"][1]["timeout_ms"], 4000);
+
+        let check = parse(&render_poll_response(&PollResponse::Check {
+            client_slug: "cli_ab12".into(),
+            status: "active".into(),
+            subscriptions: vec![
+                CheckSubscription {
+                    name: "cli_ab12/claude-main".into(),
+                    available: true,
+                },
+                CheckSubscription {
+                    name: "cli_ab12/codex-main".into(),
+                    available: false,
+                },
+            ],
+        }));
+        assert_eq!(check["action"], "check");
+        assert_eq!(check["client"]["slug"], "cli_ab12");
+        assert_eq!(check["client"]["status"], "active");
+        assert_eq!(check["subscriptions"][0]["state"], "available");
+        assert_eq!(check["subscriptions"][1]["state"], "missing");
+
+        let error = parse(&render_poll_response(&PollResponse::Error {
+            code: "bad_request".into(),
+        }));
+        assert_eq!(error["protocol"], 2);
+        assert_eq!(error["error"], "bad_request");
     }
 
     #[test]
-    fn unknown_key_like_field_is_an_unknown_field() {
-        let error = parse_result_request(
-            "PROTOCOL 1\nRESULT j\nITEM cli_a/a OK\nKEYBOARD x\nKEY\tsk\nEND\n",
-        )
-        .unwrap_err();
-        assert!(error.message.contains("unknown field line"));
-    }
+    fn renders_result_responses_as_json() {
+        let ok = parse(&render_result_response(&ResultResponse::Ok));
+        assert_eq!(ok["protocol"], 2);
+        assert_eq!(ok["action"], "ok");
 
-    #[test]
-    fn poll_zero_is_valid() {
-        let request = parse_poll_request("PROTOCOL 1\nPOLL 0\nEND\n").unwrap();
-        assert_eq!(request.mode, PollMode::Poll);
-        assert_eq!(request.wait_ms, 0);
+        let error = parse(&render_result_response(&ResultResponse::Error {
+            code: "bad_request".into(),
+        }));
+        assert_eq!(error["protocol"], 2);
+        assert_eq!(error["error"], "bad_request");
     }
 }

@@ -10,6 +10,7 @@ fake_fail() {
 out_file=
 data_file=
 url=
+config_file=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o)
@@ -17,6 +18,13 @@ while [ "$#" -gt 0 ]; do
                 fake_fail "-o needs a value"
             fi
             out_file=$2
+            shift 2
+            ;;
+        --config)
+            if [ "$#" -lt 2 ]; then
+                fake_fail "--config needs a value"
+            fi
+            config_file=$2
             shift 2
             ;;
         -w)
@@ -70,10 +78,20 @@ if [ -z "$url" ]; then
     fake_fail "missing URL"
 fi
 
+if [ -n "$config_file" ]; then
+    if ! grep -q '^header = "Authorization: Bearer ' "$config_file"; then
+        fake_fail "missing Authorization header"
+    fi
+    if [ -n "${FAKE_CAPTURE_DIR:-}" ]; then
+        cp "$config_file" "$FAKE_CAPTURE_DIR/curl.conf"
+    fi
+fi
+
 kind=other
 case "$url" in
     */events) kind=events ;;
     */send) kind=send ;;
+    */report) kind=report ;;
 esac
 
 code=${FAKE_HTTP_CODE:-200}
@@ -98,6 +116,19 @@ case "$kind" in
         fi
         if [ -n "${FAKE_CAPTURE_DIR:-}" ] && [ -n "$data_file" ] && [ -f "$data_file" ]; then
             cp "$data_file" "$FAKE_CAPTURE_DIR/send.body"
+        fi
+        ;;
+    report)
+        if [ -n "${FAKE_REPORT_HTTP_CODE:-}" ]; then
+            code=$FAKE_REPORT_HTTP_CODE
+        fi
+        if [ -n "$out_file" ]; then
+            printf '%s' "${FAKE_REPORT_RESPONSE:-}" > "$out_file"
+        fi
+        if [ -n "${FAKE_CAPTURE_DIR:-}" ] && [ -n "$data_file" ] && [ -f "$data_file" ]; then
+            cat "$data_file" >> "$FAKE_CAPTURE_DIR/report.bodies"
+            printf '\n' >> "$FAKE_CAPTURE_DIR/report.bodies"
+            cp "$data_file" "$FAKE_CAPTURE_DIR/report.body"
         fi
         ;;
     *)

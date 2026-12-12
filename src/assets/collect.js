@@ -41,6 +41,19 @@ const COLLECT_ITEM_STATUS_LABELS = {
   skipped: '已跳过',
 };
 
+const COLLECT_ITEM_ERROR_LABELS = {
+  not_found: '未找到脚本或 Key',
+  permission_denied: '脚本无执行权限',
+  command_failed: '脚本执行失败',
+  bad_format: '输出格式错误',
+  multiple_keys: '输出多个 Key',
+  timeout: '执行超时',
+  too_large: '输出过大',
+  unavailable: '客户端未上报该订阅',
+  missing_item: '客户端未返回该订阅',
+  internal: '服务端内部错误',
+};
+
 const COLLECT_TRIGGER_LABELS = {
   manual: '手动',
   retry: '重试',
@@ -124,7 +137,7 @@ function collectErrorText(err, fallback = '操作失败。') {
   if (err.code === 'duplicate_record') return '记录已存在。';
   if (err.code === 'confirm_partial_required') return '本批次需要确认后才能推送。';
   if (err.code === 'previous_batch_running') return '上次定时批次仍在运行。';
-  if (err.code === 'collect_disabled') return '主动采集当前已关闭。';
+  if (err.code === 'collect_disabled') return '采集客户端当前已关闭。';
   if (err.code === 'client_busy') return '客户端有进行中的任务。先取消批次再删除。';
   if (err.status === 404) return '记录不存在。';
   return err.message || fallback;
@@ -216,7 +229,13 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     });
   }
 
-  return { node: wrap, read, setValues };
+  function reset() {
+    definitions.forEach((definition) => {
+      inputs[definition.key].value = String(definition.fallback);
+    });
+  }
+
+  return { node: wrap, read, setValues, reset };
 }
 
 function collectClientPicker(clients, selectedIds = [], onChange = null, config = {}) {
@@ -1606,8 +1625,6 @@ async function mountBatches(root) {
   const errorNode = collectEl('p', 'field-error', '');
   errorNode.setAttribute('role', 'alert');
   errorNode.hidden = true;
-  const summaryNode = collectEl('div', 'collect-batch-summary');
-  summaryNode.hidden = true;
 
   const formActions = collectEl('div', 'form-actions');
   const submitButton = button('创建批次', 'btn-primary', createBatch);
@@ -1615,7 +1632,7 @@ async function mountBatches(root) {
   batchSubmitHint.hidden = true;
   formActions.append(submitButton, batchSubmitHint);
 
-  form.append(grid, batchParams.node, batchPickerSlot, errorNode, summaryNode, formActions);
+  form.append(grid, batchParams.node, batchPickerSlot, errorNode, formActions);
   batchFormPanel.append(batchFormHeading.node, form);
 
   const listScroll = collectEl('div', 'table-scroll');
@@ -2120,28 +2137,21 @@ async function mountBatches(root) {
       });
       const jobs = Array.isArray(created.jobs) ? created.jobs : [];
       const skipped = Array.isArray(created.skipped) ? created.skipped : [];
-      summaryNode.replaceChildren();
-      summaryNode.hidden = false;
-      summaryNode.append(
-        collectEl(
-          'p',
-          'field-success',
-          `已创建 #${created.batch.id}：任务 ${jobs.length}，跳过 ${skipped.length}。`,
-        ),
-      );
-      skipped.forEach((item) => {
-        const client = clients.find((known) => known.id === item.client_id);
-        summaryNode.append(
-          collectEl(
-            'p',
-            'muted',
-            `${client ? client.name : item.client_id}: ${collectSkipReason(item.reason)}`,
-          ),
-        );
-      });
+      const summary = `已创建 #${created.batch.id}：任务 ${jobs.length}，跳过 ${skipped.length}。`;
+      if (skipped.length) {
+        const reasons = skipped.map((item) => {
+          const client = clients.find((known) => known.id === item.client_id);
+          return `${client ? client.name : item.client_id} ${collectSkipReason(item.reason)}`;
+        });
+        toast(`${summary} ${reasons.join('；')}`, 'warning');
+      } else {
+        toast(summary);
+      }
       labelInput.value = '';
       subscriptionField.setValues([]);
       clientPicker.setSelected([]);
+      batchParams.reset();
+      closeBatchForm();
       await refresh();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
@@ -2162,22 +2172,28 @@ async function mountBatches(root) {
 
 /* ---------- Batch detail ---------- */
 
-async function mountBatchDetail(root, id) {
+async function mountBatchDetail(root, id, options = {}) {
   if (!root) return;
   stopBatchTimer();
+  const preserveScroll = Boolean(options.preserveScroll);
   const mountSeq = collectBatchMount;
-  root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
+  if (!preserveScroll) {
+    root.replaceChildren(collectEl('p', 'table-placeholder', '加载中…'));
+  }
 
   let detail;
   let detailSchedules = [];
+  let detailClients = [];
   try {
     const results = await Promise.all([
       adminApi(`/collect/batches/${id}`),
       adminApi('/collect/schedules').catch(() => null),
+      adminApi('/collect/clients').catch(() => []),
     ]);
     detail = results[0];
     detailSchedules =
       results[1] && Array.isArray(results[1].items) ? results[1].items : [];
+    detailClients = Array.isArray(results[2]) ? results[2] : [];
   } catch (err) {
     if (mountSeq !== collectBatchMount) return;
     if (err instanceof ApiError && err.status === 401) return;
@@ -2224,13 +2240,23 @@ async function mountBatchDetail(root, id) {
     collectEl('h2', '', title),
     collectEl('p', '', triggerParts.join(' · ')),
   );
+  const clientById = new Map(detailClients.map((client) => [client.id, client]));
   infoHead.append(infoHeading, badge(batch.status));
-  const infoList = document.createElement('dl');
-  infoList.className = 'mini-list';
-  collectDefinition(infoList, '成功', String(batch.clients_ok));
-  collectDefinition(infoList, '失败', String(batch.clients_failed));
-  collectDefinition(infoList, '跳过', String(batch.clients_skipped));
-  collectDefinition(infoList, '总数', String(batch.clients_total));
+  const stats = collectEl('div', 'collect-detail-stats');
+  [
+    ['成功', batch.clients_ok, 'ok'],
+    ['失败', batch.clients_failed, 'failed'],
+    ['跳过', batch.clients_skipped, 'skipped'],
+    ['总数', batch.clients_total, 'total'],
+  ].forEach(([label, value, kind]) => {
+    const stat = collectEl('div', `collect-stat is-${kind}`);
+    stat.append(
+      collectEl('span', 'collect-stat-label', label),
+      collectEl('strong', 'collect-stat-value', String(value)),
+    );
+    stats.append(stat);
+  });
+  const infoList = collectEl('dl', 'collect-detail-meta');
   if (batch.schedule_id) {
     collectDefinition(
       infoList,
@@ -2250,7 +2276,7 @@ async function mountBatchDetail(root, id) {
   collectDefinition(infoList, '创建时间', fmtTime(batch.created_at_ms));
   collectDefinition(infoList, '完成时间', fmtTime(batch.finished_at_ms));
   if (batch.note) collectDefinition(infoList, '备注', collectBatchNote(batch.note));
-  infoPanel.append(infoHead, infoList);
+  infoPanel.append(infoHead, stats, infoList);
 
   const actionBar = collectEl('div', 'toolbar');
   const actionFields = collectEl('div', 'toolbar-fields');
@@ -2260,39 +2286,31 @@ async function mountBatchDetail(root, id) {
   actionBar.append(actionFields, actionButtons);
 
   const jobsPanel = section('任务结果');
-  const jobsScroll = collectEl('div', 'table-scroll');
-  const jobsTable = collectEl('table', 'data-table');
-  jobsTable.append(collectEl('caption', 'sr-only', '采集任务'));
-  const jobsHead = document.createElement('thead');
-  const jobsHeadRow = document.createElement('tr');
-  [
-    '客户端',
-    '任务编号',
-    '状态',
-    '尝试',
-    '送达时间',
-    '结果截止时间',
-    '完成时间',
-    '错误码',
-  ].forEach((label) => {
-    const th = collectEl('th', '', label);
-    th.scope = 'col';
-    jobsHeadRow.append(th);
-  });
-  jobsHead.append(jobsHeadRow);
-  const jobsBody = document.createElement('tbody');
+  const jobList = collectEl('div', 'collect-job-list');
   if (!jobs.length) {
-    jobsBody.append(collectPlaceholderRow(8, '没有任务。'));
+    jobList.append(collectEl('p', 'table-placeholder', '没有任务。'));
   } else {
     jobs.forEach((entry) => {
-      renderJobRows(jobsBody, entry);
+      jobList.append(renderJobCard(entry, clientById));
     });
   }
-  jobsTable.append(jobsHead, jobsBody);
-  jobsScroll.append(jobsTable);
-  jobsPanel.append(jobsScroll);
+  jobsPanel.append(jobList);
 
-  root.append(toolbar, infoPanel, actionBar, jobsPanel);
+  // Capture the position after the request. The user can scroll while the
+  // request is in flight. Restoring the old position would move the page back.
+  const scrollY = window.scrollY;
+  root.replaceChildren(toolbar, infoPanel, actionBar, jobsPanel);
+  const restoreScroll = () => {
+    const html = document.documentElement;
+    const behavior = html.style.scrollBehavior;
+    html.style.scrollBehavior = 'auto';
+    window.scrollTo(0, scrollY);
+    html.style.scrollBehavior = behavior;
+  };
+  if (preserveScroll) {
+    restoreScroll();
+    window.requestAnimationFrame(restoreScroll);
+  }
   renderActions();
 
   if (
@@ -2302,12 +2320,12 @@ async function mountBatchDetail(root, id) {
     collectBatchTimer = window.setTimeout(() => {
       collectBatchTimer = null;
       if (mountSeq !== collectBatchMount) return;
-      mountBatchDetail(root, id);
+      mountBatchDetail(root, id, { preserveScroll: true });
     }, 3000);
   }
 
   function reload() {
-    return mountBatchDetail(root, id);
+    return mountBatchDetail(root, id, { preserveScroll: true });
   }
 
   function renderPushSuccess(summary) {
@@ -2464,30 +2482,33 @@ async function mountBatchDetail(root, id) {
   }
 }
 
-function renderJobRows(tbody, entry) {
+function renderJobCard(entry, clientById) {
   const job = entry.job || {};
   const items = Array.isArray(entry.items) ? entry.items : [];
-  const row = document.createElement('tr');
-  const statusCell = document.createElement('td');
-  statusCell.append(badge(job.status));
-  row.append(
-    collectTextCell(String(job.client_id)),
-    collectTextCell(job.job_uid || '—', 'mono'),
-    statusCell,
-    collectTextCell(String(job.attempt)),
-    collectTextCell(fmtTime(job.delivered_at_ms)),
-    collectTextCell(fmtTime(job.deadline_at_ms)),
-    collectTextCell(fmtTime(job.finished_at_ms)),
-    collectTextCell(job.error_code || '—'),
+  const card = collectEl('article', 'collect-job-card');
+  const head = collectEl('header', 'collect-job-head');
+  const title = collectEl('div', 'collect-job-title');
+  const client = clientById.get(job.client_id);
+  title.append(
+    collectEl('strong', '', client ? client.name : `客户端 ${job.client_id}`),
+    collectEl('span', 'collect-job-uid-label', '任务编号'),
+    collectEl('code', 'mono', job.job_uid || '—'),
   );
+  head.append(title, badge(job.status));
 
-  const itemsRow = document.createElement('tr');
-  itemsRow.className = 'collect-job-items-row';
-  const itemsCell = document.createElement('td');
-  itemsCell.colSpan = 8;
-  itemsCell.append(renderJobItems(items));
-  itemsRow.append(itemsCell);
-  tbody.append(row, itemsRow);
+  const meta = collectEl('dl', 'collect-job-meta');
+  const facts = [
+    ['尝试', String(job.attempt)],
+    ['送达', fmtTime(job.delivered_at_ms)],
+    ['结果截止', fmtTime(job.deadline_at_ms)],
+    ['完成', fmtTime(job.finished_at_ms)],
+  ];
+  if (job.error_code) facts.push(['原因', collectBatchNote(job.error_code)]);
+  if (job.error) facts.push(['详情', job.error]);
+  facts.forEach(([label, value]) => collectDefinition(meta, label, value));
+
+  card.append(head, meta, renderJobItems(items));
+  return card;
 }
 
 function renderJobItems(items) {
@@ -2495,7 +2516,7 @@ function renderJobItems(items) {
   table.append(collectEl('caption', 'sr-only', '采集结果'));
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['订阅名称', '状态', '错误码', 'Key 指纹', '模型'].forEach((label) => {
+  ['订阅', '状态', '模型', 'KEY 指纹', '错误'].forEach((label) => {
     const th = collectEl('th', '', label);
     th.scope = 'col';
     headRow.append(th);
@@ -2509,12 +2530,25 @@ function renderJobItems(items) {
       const row = document.createElement('tr');
       const statusCell = document.createElement('td');
       statusCell.append(badge(item.status));
+      const errorCell = document.createElement('td');
+      errorCell.append(
+        collectEl(
+          'span',
+          '',
+          item.error_code
+            ? collectLabel(COLLECT_ITEM_ERROR_LABELS, item.error_code)
+            : '—',
+        ),
+      );
+      if (item.error) {
+        errorCell.append(collectEl('small', 'collect-error-text', item.error));
+      }
       row.append(
         collectTextCell(item.name || '—', 'mono'),
         statusCell,
-        collectTextCell(item.error_code || '—'),
+        collectTextCell(collectJoin(item.models) || '—'),
         collectTextCell(item.key_fingerprint || '—', 'mono'),
-        collectTextCell(collectJoin(item.models)),
+        errorCell,
       );
       tbody.append(row);
     });

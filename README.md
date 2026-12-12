@@ -11,7 +11,7 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 ## 功能
 
 - 上报接口：接收 API Key、订阅、模型。
-- 主动采集：登记客户端，人工或定时创建批次。客户端用长轮询领取任务，执行本地订阅脚本并上报结果。结果复用现有上报流程。批次可以单独设置订阅超时、总预算和截止时间。
+- 采集客户端：登记客户端，人工或定时创建批次。客户端用长轮询领取任务，执行本地订阅脚本并上报结果。客户端也可以用 `report` 直接上报订阅 Key。结果复用现有上报流程。批次可以单独设置订阅超时、总预算和截止时间。
 - 同一订阅只保留最新 Key。旧 Key 自动作废，并保留历史。
 - 推送规则：订阅 + 模型 → NewAPI 渠道 ID。支持通配符 `*`。
 - 每条规则必选写入方式：覆盖（`replace`）或追加（`append`）。
@@ -26,9 +26,9 @@ API Key 收集与分发服务。Rust 编写。Web 管理台使用原生 HTML、C
 - 静态页头、深色/浅色主题、响应式布局、键盘可达。
 - 单一可执行文件。前端资源嵌入二进制。数据库为本地 SQLite 文件。
 
-## 主动采集
+## 采集客户端
 
-主动采集是客户端拉取模式。KeyHub 不能连接客户端。在“设置 → 主动采集”中打开开关，并设置默认的单订阅执行时限、采集总时长和结果等待时限。然后在“采集客户端”登记客户端，保存一次性令牌。新增客户端时可以预置订阅。创建批次时可以选择订阅，也可以单独修改三个时间参数。批次页支持保存定时采集模板，按 Cron 周期自动创建批次。客户端运行 `client/keyhub-collect.sh`，由 cron、launchd 或 systemd timer 每 30 秒触发一次。客户端发起长轮询，服务端在响应中下发任务。客户端按 `subscriptions.conf` 映射执行本地脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。完整步骤见 [docs/usage.md](docs/usage.md) 的“主动采集”一章。
+采集客户端有两种工作方式。第一种是客户端拉取模式：KeyHub 不能连接客户端。在“设置 → 采集客户端”中打开开关，并设置默认的单订阅执行时限、采集总时长和结果等待时限。然后在“采集客户端”登记客户端，保存一次性令牌。新增客户端时可以预置订阅。创建批次时可以选择订阅，也可以单独修改三个时间参数。批次页支持保存定时采集模板，按 Cron 周期自动创建批次。客户端运行 `client/keyhub-collect.sh`。它是一条命令：执行一轮、领任务、跑脚本、上报、退出。可以用 cron、systemd、Kubernetes CronJob、Compose `loop` 或 CI 触发。配置优先用环境变量，也可以用文件。不需要 `/etc`、systemd 或持久磁盘。客户端按映射执行本地脚本并上报结果。结果进入现有上报流程。采集完成后，管理员在批次页确认并推送。推送仍需要预览和渠道授权。第二种是直接上报模式：客户端运行 `report` 命令，按映射逐个上报订阅 Key。它不领取批次，适合每 4 到 8 小时上报一次的容器或 CI。完整步骤见 [docs/usage.md](docs/usage.md) 的“采集客户端”一章。
 
 ## 快速开始
 
@@ -39,9 +39,15 @@ cargo build --release
 ./target/release/newapi-keyhub
 ```
 
-首次启动会生成管理员令牌，并写入可执行文件同级目录的 `admin_initial_credentials.txt`。如果该目录不可写，文件回退到当前工作目录。也可以用 `ADMIN_CREDENTIALS_PATH` 指定路径。文件权限为 `0600`，内容不写日志。启动日志会打印凭据文件路径，但不打印令牌。
+首次启动可以设置 `ADMIN_TOKEN` 指定管理员令牌。至少 6 个字符，不能含空白。设置后不生成凭据文件。示例：
 
-直接运行 release 二进制时，文件位于 `target/release/admin_initial_credentials.txt`：
+```bash
+ADMIN_TOKEN='your-admin-token' ./target/release/newapi-keyhub
+```
+
+不设置 `ADMIN_TOKEN` 时，首次启动会生成管理员令牌，并写入可执行文件同级目录的 `admin_initial_credentials.txt`。如果该目录不可写，文件回退到当前工作目录。也可以用 `ADMIN_CREDENTIALS_PATH` 指定路径。文件权限为 `0600`，内容不写日志。启动日志会打印凭据文件路径，但不打印令牌。
+
+不设置 `ADMIN_TOKEN` 时，直接运行 release 二进制，文件位于 `target/release/admin_initial_credentials.txt`：
 
 ```bash
 cat target/release/admin_initial_credentials.txt
@@ -49,7 +55,7 @@ cat target/release/admin_initial_credentials.txt
 
 如果把二进制复制到当前目录并运行 `./newapi-keyhub`，文件为 `./admin_initial_credentials.txt`。
 
-打开 `http://localhost:8080/`，输入文件中的管理员令牌。
+打开 `http://localhost:8080/`，输入 `ADMIN_TOKEN` 或文件中的管理员令牌。
 
 登录后进入“设置”，填写 NewAPI Host 与推送令牌。保存后立即生效，不需要重启。上报令牌也在设置页查看或轮换。然后到“渠道授权”页预览并授权目标渠道。授权不会立即推送。推送前可在概览或规则页点击“预览推送”核对 Key 和渠道结果。
 
@@ -64,11 +70,13 @@ docker pull hason666/newapi-keyhub:latest
 docker run -d --name newapi-keyhub \
   -p 8080:8080 \
   -v newapi-keyhub-data:/data \
+  -e ADMIN_TOKEN='your-admin-token' \
   -e TZ=Asia/Shanghai \
   --restart unless-stopped \
   hason666/newapi-keyhub:latest
-docker exec newapi-keyhub cat /data/admin_initial_credentials.txt
 ```
+
+`ADMIN_TOKEN` 只在数据库还没有管理员令牌时使用。不设置时，首次启动生成 `/data/admin_initial_credentials.txt`。查看命令：`docker exec newapi-keyhub cat /data/admin_initial_credentials.txt`。
 
 管理台地址：`http://localhost:8080/`。
 
@@ -87,13 +95,14 @@ docker exec newapi-keyhub cat /data/admin_initial_credentials.txt
 #### 本地构建镜像
 
 ```bash
-docker compose up -d --build
-docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt
+ADMIN_TOKEN='your-admin-token' docker compose up -d --build
 ```
+
+Compose 使用 `ADMIN_TOKEN` 初始化管理员令牌。未设置时，服务端在 `/data/admin_initial_credentials.txt` 生成令牌。数据库已有管理员令牌时忽略该变量。
 
 镜像使用构建机的 CPU 架构。Apple Silicon 生成 `linux/arm64`，x86 主机生成 `linux/amd64`。已有旧架构容器时，执行 `docker compose up -d --force-recreate` 替换。
 
-容器内使用 `/data/admin_initial_credentials.txt`，由命名卷持久化。Compose 不使用 `.env` 作为应用配置，也没有引用 `.env` 变量。项目中的 `.env` 只用于本地真实 NewAPI 测试脚本。
+数据库位于命名卷 `/data` 中。Compose 从 shell 或 `.env` 读取 `${ADMIN_TOKEN}`。空值不生效。其他 `.env` 变量不传给应用。
 
 容器内的 `localhost` 指向容器自身。设置页中的 NewAPI Host 应使用 `http://host.docker.internal:3000`。Compose 已配置 `extra_hosts`。
 
@@ -175,8 +184,8 @@ docker build -t newapi-keyhub:local .
 ### 注意事项
 
 - `dist/` 和 `target/` 已在 `.gitignore` 中。产物不进版本库。
-- 运行时配置全部来自环境变量：`BIND_ADDR`、`BASE_PATH`、`DATABASE_PATH`、`ADMIN_CREDENTIALS_PATH`、`TZ`。详见[配置](#配置)。子路径部署见[反向代理与子路径](#反向代理与子路径)。
-- 首次启动在可执行文件同级目录生成 `admin_initial_credentials.txt`。分发产物时不要复制此文件。
+- 运行时配置全部来自环境变量：`BIND_ADDR`、`BASE_PATH`、`DATABASE_PATH`、`ADMIN_TOKEN`、`ADMIN_CREDENTIALS_PATH`、`TZ`。详见[配置](#配置)。子路径部署见[反向代理与子路径](#反向代理与子路径)。
+- 不设置 `ADMIN_TOKEN` 时，首次启动在可执行文件同级目录生成 `admin_initial_credentials.txt`。分发产物时不要复制此文件。
 - Docker 镜像和本地 Docker 构建的 Linux 产物使用 musl，静态链接。目标机器不需要安装 glibc 或 OpenSSL。
 - GitHub Release 的 `x86_64-unknown-linux-gnu` 资产使用 glibc，在 Ubuntu 上动态链接。目标机器需要兼容的 glibc。需要静态产物时，使用 Docker 构建。
 
@@ -216,7 +225,7 @@ docker build -t newapi-keyhub:local .
 - 每个订阅只保留完整订阅名。删除 `subscription_key` 和 `ingest_subscription` 两个名称。订阅名是 Key 的身份，也是规则的匹配值。
 - 删除客户端上报模型、`reported_models` 和 `models_mismatch` 警告。模型只由服务端维护。
 - 客户端详情支持新增订阅、删除订阅和删除客户端。
-- 客户端配置改为 `SUBSCRIPTIONS_FILE` 映射文件。订阅名与脚本文件名没有关系。
+- 客户端配置改为 `KEYHUB_SUBSCRIPTIONS_FILE` 映射文件。订阅名与脚本文件名没有关系。
 - 管理台时间参数改名为“单订阅执行时限”“采集总时长”“结果等待时限”，说明改为含义和原因。
 - 管理 API 的集合字段 `subscription_names` 现在存放完整订阅名。旧字段 `subscription_keys` 会按新格式校验，不再静默忽略。
 - 定时采集模板里的旧订阅标识自动展开为完整订阅名。
@@ -226,9 +235,9 @@ docker build -t newapi-keyhub:local .
 升级客户端：
 
 1. 安装 0.9.0 的 `keyhub-collect.sh`。
-2. 创建 `/etc/keyhub/subscriptions.conf`。每行写 `完整订阅名=脚本路径` 或 `完整订阅名=env:变量名`。
+2. 创建订阅映射文件。每行写 `完整订阅名`、`完整订阅名=脚本路径` 或 `完整订阅名=env:变量名`。
 3. 从旧脚本中删除输出模型的行。脚本只输出 Key。
-4. 在 `agent.env` 中设置 `SUBSCRIPTIONS_FILE`，并删除 `SUBSCRIPTIONS_DIR` 和 `ENV_SUBSCRIPTIONS`。
+4. 用 `KEYHUB_AGENT_ENV` 指定配置文件。在文件中设置 `KEYHUB_SUBSCRIPTIONS_FILE`。
 
 详细格式见 [客户端说明](client/README.md)。
 
@@ -256,8 +265,6 @@ docker build -t newapi-keyhub:local .
 - 管理 API 字段 `source` 改为 `subscription`。采集接口的 `source_key` 改为 `subscription_key`，`ingest_source` 改为 `ingest_subscription`，`source_keys` 改为 `subscription_keys`，`source_timeout_ms` 改为 `subscription_timeout_ms`。
 - 统计字段 `sources` 改为 `subscriptions`。
 - 客户端协议 `SOURCES` 改为 `SUBSCRIPTIONS`，`SOURCE` 改为 `SUBSCRIPTION`。
-- 客户端环境变量改为 `SUBSCRIPTIONS_DIR`、`ENV_SUBSCRIPTIONS`、`SUBSCRIPTION_TIMEOUT_SECS`、`MAX_SUBSCRIPTIONS_PER_JOB`。
-- 客户端脚本目录改为 `subscriptions.d`。
 
 详见 [ADR 0014](docs/adr/0014-subscription-terminology-and-api-v6.md)。
 
@@ -265,6 +272,7 @@ docker build -t newapi-keyhub:local .
 
 1. 启动新版本。数据库自动迁移到当前版本。
 2. 读取新的管理员令牌：
+   - 启动时设置了 `ADMIN_TOKEN`：使用该值。
    - 本机：可执行文件目录或 `ADMIN_CREDENTIALS_PATH` 的 `admin_initial_credentials.txt`。
    - Docker：`docker compose exec newapi-keyhub cat /data/admin_initial_credentials.txt`。
 3. 登录设置页，重新填写 NewAPI Host 和推送令牌。
@@ -274,7 +282,7 @@ docker build -t newapi-keyhub:local .
 
 迁移保留已有 Key、规则、推送记录和渠道授权。旧规则和旧授权默认使用覆盖（`replace`）。修改 Host 后授权清空，规则和写入方式保留。
 
-旧 `.env` 中的 `ADMIN_TOKEN`、`INGEST_TOKEN`、`NEWAPI_HOST`、`NEWAPI_TOKEN` 和 `NEWAPI_CHANNEL_ID` 不再生效。
+旧 `.env` 中的 `INGEST_TOKEN`、`NEWAPI_HOST`、`NEWAPI_TOKEN` 和 `NEWAPI_CHANNEL_ID` 不再生效。`ADMIN_TOKEN` 不再作为运行时令牌。新版本的 `ADMIN_TOKEN` 只用于首次初始化。
 
 ### 破坏性变更
 
@@ -290,21 +298,22 @@ docker build -t newapi-keyhub:local .
 
 ## 配置
 
-应用不读取 `.env` 文件。以下环境变量只包含非秘密启动参数：
+应用不读取 `.env` 文件。以下环境变量是启动参数。`ADMIN_TOKEN` 是秘密，只在首次初始化时使用。
 
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `BIND_ADDR` | 否 | `0.0.0.0:8080` | HTTP 监听地址。 |
 | `BASE_PATH` | 否 | 空 | 所有路由的 URL 前缀。例如 `/keyhub`。可写为 `keyhub`、`keyhub/`、`/keyhub` 或 `/keyhub/`，服务统一为 `/keyhub`。只允许 ASCII 字母、数字、`-`、`_`、`.`、`~`。空值或 `/` 表示根路径。 |
 | `DATABASE_PATH` | 否 | `data/newapi-keyhub.db` | SQLite 文件路径。 |
-| `ADMIN_CREDENTIALS_PATH` | 否 | 可执行文件目录 | 首次管理员凭据文件路径。 |
+| `ADMIN_TOKEN` | 否 | 无 | 首次启动的管理员令牌。至少 6 个字符，不能含空白。数据库已有管理员令牌时忽略。 |
+| `ADMIN_CREDENTIALS_PATH` | 否 | 可执行文件目录 | 首次管理员凭据文件路径。只在未设置 `ADMIN_TOKEN` 时使用。 |
 | `PUSH_SCHEDULES` | 否 | `00:00:00` | 仅首次初始化数据库时使用。之后以管理台配置为准。 |
 | `NEWAPI_TIMEOUT_SECS` | 否 | `15` | 单次 NewAPI 请求超时。 |
 | `PUSH_MAX_ATTEMPTS` | 否 | `3` | 总尝试次数。3 表示 1 次初始 + 2 次重试。 |
 | `PUSH_RETRY_DELAY_MS` | 否 | `300` | 首次重试间隔。之后按指数增加。 |
 | `TZ` | 否 | 系统时区 | 调度使用的时区。Docker 镜像包含 tzdata。 |
 
-NewAPI Host、NewAPI 推送令牌、管理员令牌和上报令牌保存在数据库，由管理台管理。
+NewAPI Host、NewAPI 推送令牌、管理员令牌和上报令牌保存在数据库，由管理台管理。`ADMIN_TOKEN` 只在数据库还没有管理员令牌时读取一次。
 
 配置错误时服务拒绝启动。这包括：非法监听地址、非法调度表达式、非法 `BASE_PATH`（例如空段、`.`、`..` 或不允许的字符）。
 
@@ -613,7 +622,7 @@ final = R ∪ A
 | --- | --- |
 | `GET /api/admin/me` | 验证令牌。 |
 | `GET /api/admin/stats` | 概览、配置、渠道授权汇总、下次推送。 |
-| `GET/PUT /api/admin/settings` | 读取或保存 NewAPI Host 与令牌。GET 同时返回上报令牌。空 `newapi_token` 保留已保存令牌；非空值替换令牌。`clear_newapi_token: true` 仍可用于 API 清除。设置 `newapi_token` 和 `clear_newapi_token: true` 不能同时提交；同时提交返回 400。Host 变更清除全部渠道授权。清除令牌保留授权。 |
+| `GET/PUT /api/admin/settings` | 读取或保存 NewAPI Host 与令牌。GET 同时返回上报令牌。空 `newapi_token` 保留已保存令牌；非空值替换令牌。`clear_newapi_token: true` 仍可用于 API 清除。设置 `newapi_token` 和 `clear_newapi_token: true` 不能同时提交；同时提交返回 400。Host 变更后，原 Host 的渠道授权失效；改回原 Host 时恢复（期间未在新 Host 上授权）。清除令牌保留授权。 |
 | `POST /api/admin/newapi/test` | 测试 NewAPI 连接。body 可带 `newapi_host` 和 `newapi_token`；缺省值使用已保存设置。返回渠道数，不保存设置。连接失败返回 502。 |
 | `POST /api/admin/admin-token` | 修改管理员令牌。body `{"new_token":"..."}`。 |
 | `POST /api/admin/ingest-token/rotate` | 轮换上报令牌。旧令牌立即失效。 |
@@ -657,7 +666,7 @@ final = R ∪ A
 
 ## 安全
 
-- 首次启动自动生成管理员令牌和上报令牌。管理员令牌写入 `admin_initial_credentials.txt`，权限 `0600`。服务不把令牌写入日志。
+- 首次启动使用 `ADMIN_TOKEN` 或自动生成管理员令牌。不设置 `ADMIN_TOKEN` 时，令牌写入 `admin_initial_credentials.txt`，权限 `0600`。服务不把令牌写入日志。
 - 管理员令牌只保存 SHA-256 哈希，比较使用常量时间。修改后旧令牌立即失效。
 - 上报令牌保存在数据库，设置页可以查看和轮换。轮换后旧令牌立即失效。
 - NewAPI 推送令牌保存在数据库，设置页不回显。令牌留空表示保留；输入新令牌表示替换。
@@ -666,7 +675,7 @@ final = R ∪ A
 - 授权前必须预览匹配 Key。没有匹配 Key 时可以提前授权，使用启用规则推导的预授权方式。
 - 覆盖授权可用于覆盖和追加。追加授权不能用于覆盖。当前覆盖、授权追加时，推送跳过并记录失败。
 - 推送不能授权。`confirm_channels` 已移除。
-- 修改 NewAPI Host 会清空全部渠道授权，防止把授权用到另一个 NewAPI 实例。规则和写入方式保留。
+- 修改 NewAPI Host 后，现有渠道授权只对原 Host 有效，防止把授权用到另一个 NewAPI 实例。改回原 Host 时授权恢复（期间未在新 Host 上授权）。规则和写入方式保留。
 - 清除 NewAPI 令牌（API）保留渠道授权。重新保存同一 Host 的令牌后继续使用。
 - 追加不删除旧 Key。有覆盖命中时，追加规则不能保护旧 Key。
 - 上报响应不返回 Key。管理 API 返回完整 Key，仅限已认证管理员。
@@ -769,6 +778,8 @@ POST /api/v1/keys
 - [ADR 0014：业务术语改为订阅与 API v6](docs/adr/0014-subscription-terminology-and-api-v6.md)
 - [ADR 0015：推送后启用全部密钥](docs/adr/0015-enable-all-keys-after-push.md)
 - [ADR 0016：订阅单一名称与显式脚本映射](docs/adr/0016-single-subscription-name.md)
+- [ADR 0017：临时容器与单命令客户端](docs/adr/0017-ephemeral-client.md)
+- [ADR 0018：JSON 协议与客户端直接上报](docs/adr/0018-json-protocol-and-direct-report.md)
 
 ## 已知限制
 
@@ -782,5 +793,5 @@ POST /api/v1/keys
 - 作废 Key 不会立即从 NewAPI 移除。下一次覆盖推送会移除它；如果没有任何有效 Key，需要在 NewAPI 侧处理残留。
 - 通配规则与具体规则叠加。配置时请检查预览。
 - 管理员令牌使用 SHA-256 存储，不是内存困难哈希。请使用随机高熵令牌。
-- 修改 NewAPI Host 后必须重新授权渠道。正在运行的推送继续使用旧配置，下一次操作使用新配置。
+- 修改 NewAPI Host 后，原 Host 的授权不再生效；改回原 Host 时恢复（期间未在新 Host 上授权）。正在运行的推送继续使用旧配置，下一次操作使用新配置。
 - 管理台界面用逗号分隔多个模型，模型名本身含逗号时请直接调用 API 使用字符串或单元素数组。

@@ -16,12 +16,13 @@ use crate::collect::ingest::{ApplyError, apply_result};
 use crate::collect::model::{ClientStatus, CollectClient};
 use crate::collect::protocol::{
     CheckSubscription, JobSubscription, PollMode, PollResponse, ResultResponse, parse_poll_request,
-    parse_result_request, render_poll_response, render_result_response,
+    parse_report_request, parse_result_request, render_poll_response, render_result_response,
 };
 use crate::collect::runner::{DeliverableJob, take_next_job};
 use crate::collect::settings::CollectSettings;
 use crate::collect::subscription::validate_owned_subscription_name;
 use crate::state::AppState;
+use crate::validation::validate_ingest;
 
 const POLL_BODY_LIMIT: usize = 8 * 1024;
 const ROUTER_BODY_LIMIT: usize = 128 * 1024;
@@ -33,6 +34,7 @@ pub fn agent_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/events", post(events))
         .route("/send", post(send))
+        .route("/report", post(report))
         .layer(DefaultBodyLimit::max(ROUTER_BODY_LIMIT))
         .route_layer(middleware::from_fn_with_state(state, require_agent))
 }
@@ -319,6 +321,103 @@ async fn send(
     }
 }
 
+async fn report(
+    State(state): State<AppState>,
+    Extension(client): Extension<CollectClient>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            return protocol_error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request");
+        }
+        Err(_) => return protocol_error(StatusCode::BAD_REQUEST, "bad_request"),
+    };
+    match handle_report(&state, &client, &body).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "agent report failed");
+            protocol_error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+async fn handle_report(
+    state: &AppState,
+    client: &CollectClient,
+    body: &[u8],
+) -> anyhow::Result<Response> {
+    if body.len() > POLL_BODY_LIMIT {
+        return Ok(protocol_error(StatusCode::PAYLOAD_TOO_LARGE, "bad_request"));
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Ok(protocol_error(StatusCode::BAD_REQUEST, "bad_request"));
+    };
+    let request = match parse_report_request(text) {
+        Ok(request) => request,
+        Err(error) => return Ok(protocol_error(parse_status(error.code), error.code)),
+    };
+
+    let now = crate::now_ms();
+    state.db.touch_collect_client_seen(client.id, now)?;
+    if validate_owned_subscription_name(&client.slug, &request.subscription).is_err() {
+        return report_failure(state, client, "bad_request", now);
+    }
+    let Some(subscription) = state
+        .db
+        .list_collect_subscriptions(client.id)?
+        .into_iter()
+        .find(|subscription| subscription.name == request.subscription)
+    else {
+        return report_failure(state, client, "subscription_not_configured", now);
+    };
+    if !subscription.enabled || subscription.models.is_empty() {
+        return report_failure(state, client, "subscription_not_configured", now);
+    }
+    let normalized = match validate_ingest(&request.key, &request.subscription, subscription.models)
+    {
+        Ok(normalized) => normalized,
+        Err(error) if error.field == "key" => {
+            tracing::warn!(%error, "agent report has an invalid key");
+            return report_failure(state, client, "bad_format", now);
+        }
+        Err(error) => {
+            tracing::error!(%error, "agent report has an invalid subscription model");
+            return report_failure(state, client, "internal", now);
+        }
+    };
+
+    state.db.ingest_key(normalized, now)?;
+    state.db.upsert_collect_subscriptions(
+        client.id,
+        std::slice::from_ref(&request.subscription),
+        now,
+    )?;
+    state.db.touch_collect_client_success(client.id, now)?;
+    state
+        .db
+        .set_collect_client_result(client.id, true, None, now)?;
+    Ok(result_response(StatusCode::OK, &ResultResponse::Ok))
+}
+
+/// Record one rejected report and return its protocol error.
+fn report_failure(
+    state: &AppState,
+    client: &CollectClient,
+    code: &str,
+    now_ms: i64,
+) -> anyhow::Result<Response> {
+    state
+        .db
+        .set_collect_client_result(client.id, false, Some(code), now_ms)?;
+    let status = if code == "internal" {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    Ok(protocol_error(status, code))
+}
+
 fn result_response(status: StatusCode, response: &ResultResponse) -> Response {
     protocol_response(status, render_result_response(response))
 }
@@ -358,7 +457,7 @@ fn protocol_response(status: StatusCode, body: String) -> Response {
     let mut response = (status, body).into_response();
     response.headers_mut().insert(
         CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
+        HeaderValue::from_static("application/json; charset=utf-8"),
     );
     response
         .headers_mut()
@@ -393,6 +492,7 @@ mod tests {
 
     const EVENTS: &str = "/api/agent/v1/events";
     const SEND: &str = "/api/agent/v1/send";
+    const REPORT: &str = "/api/agent/v1/report";
 
     fn test_state(enabled: bool) -> (AppState, String, i64) {
         let db = Db::in_memory().unwrap();
@@ -502,7 +602,7 @@ mod tests {
         let mut builder = HttpRequest::builder()
             .method(Method::POST)
             .uri(path)
-            .header(CONTENT_TYPE, "text/plain; charset=utf-8");
+            .header(CONTENT_TYPE, "application/json");
         if let Some(token) = token {
             builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -521,10 +621,38 @@ mod tests {
         )
     }
 
-    fn assert_text_no_store(headers: &HeaderMap) {
+    fn body_json(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).unwrap_or_else(|error| panic!("invalid JSON {body}: {error}"))
+    }
+
+    /// Poll or check request body. `subscriptions` is absent when `None`.
+    fn events_body(action: &str, timeout_ms: u64, subscriptions: Option<&[&str]>) -> String {
+        let mut value = serde_json::json!({
+            "protocol": 2,
+            "action": action,
+        });
+        if action == "poll" {
+            value["timeout_ms"] = serde_json::json!(timeout_ms);
+        }
+        if let Some(subscriptions) = subscriptions {
+            value["subscriptions"] = serde_json::json!(subscriptions);
+        }
+        value.to_string()
+    }
+
+    fn send_body(job_uid: &str, items: serde_json::Value) -> String {
+        serde_json::json!({
+            "protocol": 2,
+            "job_uid": job_uid,
+            "items": items,
+        })
+        .to_string()
+    }
+
+    fn assert_json_no_store(headers: &HeaderMap) {
         assert_eq!(
             headers.get(CONTENT_TYPE).unwrap(),
-            "text/plain; charset=utf-8"
+            "application/json; charset=utf-8"
         );
         assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-store");
     }
@@ -541,15 +669,31 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nCHECK\nSUBSCRIPTIONS cli_a/a cli_a/b\nEND\n",
+            &events_body("check", 0, Some(&["cli_a/a", "cli_a/b"])),
         )
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_text_no_store(&headers);
+        assert_json_no_store(&headers);
+        let body = body_json(&body);
+        assert_eq!(body["protocol"], 2);
+        assert_eq!(body["action"], "check");
+        assert_eq!(body["client"]["slug"], "cli_a");
+        assert_eq!(body["client"]["status"], "active");
+        let states: Vec<(&str, &str)> = body["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|subscription| {
+                (
+                    subscription["name"].as_str().unwrap(),
+                    subscription["state"].as_str().unwrap(),
+                )
+            })
+            .collect();
         assert_eq!(
-            body,
-            "PROTOCOL 1\nOK cli_a active\nSUBSCRIPTION cli_a/a available\nSUBSCRIPTION cli_a/b available\nEND\n"
+            states,
+            vec![("cli_a/a", "available"), ("cli_a/b", "available")]
         );
         let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
         assert!(
@@ -607,19 +751,21 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS cli_a/a\nEND\n",
+            &events_body("poll", 0, Some(&["cli_a/a"])),
         )
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            body.contains("\nSUBSCRIPTION cli_a/a 5000\n"),
-            "unexpected body: {body}"
-        );
-        assert!(
-            !body.contains("\nSUBSCRIPTION cli_a/b "),
-            "b must not be delivered: {body}"
-        );
+        let body = body_json(&body);
+        assert_eq!(body["action"], "collect");
+        let names: Vec<&str> = body["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|subscription| subscription["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["cli_a/a"]);
+        assert_eq!(body["subscriptions"][0]["timeout_ms"], 5000);
         let items = db.collect_job_items(job_id).unwrap();
         let b = items
             .iter()
@@ -639,12 +785,17 @@ mod tests {
         let app = crate::api::router(state);
 
         let started = std::time::Instant::now();
-        let (status, _, body) =
-            call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 10000\nEND\n").await;
+        let (status, _, body) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            &events_body("poll", 10000, None),
+        )
+        .await;
         let elapsed = started.elapsed();
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
+        assert_eq!(body_json(&body)["action"], "idle");
         assert!(
             elapsed >= Duration::from_millis(40),
             "returned too early: {elapsed:?}"
@@ -664,8 +815,8 @@ mod tests {
         let (status, headers, body) = call(&app, EVENTS, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -674,11 +825,11 @@ mod tests {
         let app = crate::api::router(state);
 
         let (status, headers, body) =
-            call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+            call(&app, EVENTS, Some(&token), &events_body("poll", 0, None)).await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["action"], "idle");
     }
 
     #[tokio::test]
@@ -695,7 +846,7 @@ mod tests {
                 &poll_app,
                 EVENTS,
                 Some(&poll_token),
-                "PROTOCOL 1\nPOLL 5000\nEND\n",
+                &events_body("poll", 5000, None),
             )
             .await
         });
@@ -706,10 +857,7 @@ mod tests {
 
         let (status, _, body) = handle.await.unwrap();
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            body.starts_with("PROTOCOL 1\nCOLLECT "),
-            "unexpected body: {body}"
-        );
+        assert_eq!(body_json(&body)["action"], "collect");
         let jobs = db.collect_batch_jobs(batch_id).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Delivered);
     }
@@ -726,22 +874,22 @@ mod tests {
                 &poll_app,
                 EVENTS,
                 Some(&poll_token),
-                "PROTOCOL 1\nPOLL 5000\nEND\n",
+                &events_body("poll", 5000, None),
             )
             .await
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let (status, headers, body) =
-            call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 5000\nEND\n").await;
+            call(&app, EVENTS, Some(&token), &events_body("poll", 5000, None)).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nERROR already_polling\nEND\n");
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["error"], "already_polling");
 
         state.collect_hub.notify(client_id);
         let (first_status, _, first_body) = handle.await.unwrap();
         assert_eq!(first_status, StatusCode::OK);
-        assert_eq!(first_body, "PROTOCOL 1\nIDLE\nEND\n");
+        assert_eq!(body_json(&first_body)["action"], "idle");
     }
 
     #[tokio::test]
@@ -749,7 +897,8 @@ mod tests {
         let (state, token, _) = test_state(false);
         let app = crate::api::router(state);
 
-        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, body) =
+            call(&app, EVENTS, Some(&token), &events_body("poll", 0, None)).await;
 
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.is_empty());
@@ -759,31 +908,31 @@ mod tests {
     async fn unauthorized_returns_401_and_disabled_returns_403() {
         let (state, token, client_id) = test_state(true);
         let app = crate::api::router(state.clone());
+        let poll = events_body("poll", 0, None);
 
-        let (status, _, body) = call(&app, EVENTS, None, "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, body) = call(&app, EVENTS, None, &poll).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
+        assert_eq!(body_json(&body)["error"], "unauthorized");
 
-        let (status, _, body) =
-            call(&app, EVENTS, Some("bad-token"), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, body) = call(&app, EVENTS, Some("bad-token"), &poll).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
+        assert_eq!(body_json(&body)["error"], "unauthorized");
 
         state
             .db
             .set_collect_client_status(client_id, ClientStatus::Disabled, crate::now_ms())
             .unwrap();
-        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, body) = call(&app, EVENTS, Some(&token), &poll).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body, "PROTOCOL 1\nERROR disabled\nEND\n");
+        assert_eq!(body_json(&body)["error"], "disabled");
 
         state
             .db
             .set_collect_client_status(client_id, ClientStatus::Revoked, crate::now_ms())
             .unwrap();
-        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, body) = call(&app, EVENTS, Some(&token), &poll).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
+        assert_eq!(body_json(&body)["error"], "unauthorized");
     }
 
     #[tokio::test]
@@ -792,7 +941,7 @@ mod tests {
         let db = state.db.clone();
         let app = crate::api::router(state);
 
-        let (status, _, _) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, _) = call(&app, EVENTS, Some(&token), &events_body("poll", 0, None)).await;
         assert_eq!(status, StatusCode::OK);
 
         let stored = db.collect_client_by_slug("cli_a").unwrap().unwrap();
@@ -803,25 +952,31 @@ mod tests {
     async fn poll_body_over_8k_returns_413() {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
-        let body = format!("PROTOCOL 1\nPOLL 0\n{}\nEND\n", "x".repeat(9_000));
+        let body = format!(
+            r#"{{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["cli_a/{}"]}}"#,
+            "x".repeat(9_000)
+        );
 
         let (status, headers, body) = call(&app, EVENTS, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
     async fn agent_body_limit_overrides_the_api_limit() {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
-        let body = format!("PROTOCOL 1\nPOLL 0\n{}\nEND\n", "x".repeat(70_000));
+        let body = format!(
+            r#"{{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["cli_a/{}"]}}"#,
+            "x".repeat(70_000)
+        );
 
         let (status, _, body) = call(&app, EVENTS, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -829,14 +984,14 @@ mod tests {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
 
+        let poll = events_body("poll", 0, None);
         for _ in 0..POLL_RATE_LIMIT {
-            let (status, _, _) =
-                call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+            let (status, _, _) = call(&app, EVENTS, Some(&token), &poll).await;
             assert_eq!(status, StatusCode::OK);
         }
-        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, body) = call(&app, EVENTS, Some(&token), &poll).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -845,20 +1000,20 @@ mod tests {
         let db = state.db.clone();
         let app = crate::api::router(state);
 
+        let poll = events_body("poll", 0, None);
         for _ in 0..POLL_RATE_LIMIT {
-            let (status, _, _) =
-                call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+            let (status, _, _) = call(&app, EVENTS, Some(&token), &poll).await;
             assert_eq!(status, StatusCode::OK);
         }
         let (status, _, body) = call(
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nPOLL 0\nAGENT_VERSION 9.9.9\nEND\n",
+            r#"{"protocol":2,"action":"poll","timeout_ms":0,"agent_version":"9.9.9"}"#,
         )
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_eq!(body_json(&body)["error"], "bad_request");
 
         let stored = db.collect_client(client_id).unwrap().unwrap();
         assert_eq!(stored.agent_version, None);
@@ -869,10 +1024,16 @@ mod tests {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
 
-        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 2\nPOLL 0\nEND\n").await;
+        let (status, _, body) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            r#"{"protocol":1,"action":"poll","timeout_ms":0}"#,
+        )
+        .await;
 
         assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
-        assert_eq!(body, "PROTOCOL 1\nERROR protocol_unsupported\nEND\n");
+        assert_eq!(body_json(&body)["error"], "protocol_unsupported");
     }
 
     #[tokio::test]
@@ -883,7 +1044,7 @@ mod tests {
         let (status, _, body) = call(&app, EVENTS, Some(&token), "nope\n").await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -895,12 +1056,12 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS cli_b/a\nEND\n",
+            &events_body("poll", 0, Some(&["cli_b/a"])),
         )
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -914,9 +1075,10 @@ mod tests {
             .unwrap();
         let app = crate::api::router(state);
 
-        let (status, _, body) = call(&app, EVENTS, Some(&token), "PROTOCOL 1\nPOLL 0\nEND\n").await;
+        let (status, _, body) =
+            call(&app, EVENTS, Some(&token), &events_body("poll", 0, None)).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, "PROTOCOL 1\nIDLE\nEND\n");
+        assert_eq!(body_json(&body)["action"], "idle");
 
         let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
         let a = subscriptions
@@ -941,7 +1103,7 @@ mod tests {
             &app,
             EVENTS,
             Some(&token),
-            "PROTOCOL 1\nPOLL 0\nAGENT_VERSION 0.1.0\nEND\n",
+            r#"{"protocol":2,"action":"poll","timeout_ms":0,"agent_version":"0.1.0"}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -958,12 +1120,15 @@ mod tests {
         let uid = delivered_job_uid(&db, client_id, &["a"]);
         let app = crate::api::router(state);
 
-        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM cli_a/a OK\nKEY\tsk-1\nEND\n");
-        let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
+        let request = send_body(
+            &uid,
+            serde_json::json!([{"subscription": "cli_a/a", "status": "ok", "key": "sk-1"}]),
+        );
+        let (status, headers, body) = call(&app, SEND, Some(&token), &request).await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nOK\nEND\n");
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["action"], "ok");
         let keys = db
             .list_keys(&KeyFilter {
                 limit: 10,
@@ -983,12 +1148,15 @@ mod tests {
         let uid = delivered_job_uid(&db, client_id, &["a"]);
         let app = crate::api::router(state);
 
-        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM cli_a/c OK\nKEY\tsk-2\nEND\n");
-        let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
+        let request = send_body(
+            &uid,
+            serde_json::json!([{"subscription": "cli_a/c", "status": "ok", "key": "sk-2"}]),
+        );
+        let (status, headers, body) = call(&app, SEND, Some(&token), &request).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nERROR unexpected_subscription\nEND\n");
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["error"], "unexpected_subscription");
         assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
     }
 
@@ -1000,7 +1168,7 @@ mod tests {
         let (status, _, body) = call(&app, SEND, Some(&token), "nope\n").await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -1012,8 +1180,8 @@ mod tests {
         let (status, headers, body) = call(&app, SEND, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_text_no_store(&headers);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -1021,23 +1189,31 @@ mod tests {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
 
-        let body = "PROTOCOL 2\nRESULT job\nITEM a OK\nKEY\tsk-1\nEND\n";
-        let (status, _, body) = call(&app, SEND, Some(&token), body).await;
+        let body = serde_json::json!({
+            "protocol": 1,
+            "job_uid": "job",
+            "items": [{"subscription": "cli_a/a", "status": "ok", "key": "sk-1"}],
+        })
+        .to_string();
+        let (status, _, body) = call(&app, SEND, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
-        assert_eq!(body, "PROTOCOL 1\nERROR protocol_unsupported\nEND\n");
+        assert_eq!(body_json(&body)["error"], "protocol_unsupported");
     }
 
     #[tokio::test]
     async fn send_body_over_8k_is_not_a_413() {
         let (state, token, _) = test_state(true);
         let app = crate::api::router(state);
-        let body = format!("PROTOCOL 1\nRESULT job\n{}\nEND\n", "x".repeat(100_000));
+        let body = format!(
+            r#"{{"protocol":2,"job_uid":"job","items":"{}"}}"#,
+            "x".repeat(100_000)
+        );
 
         let (status, _, body) = call(&app, SEND, Some(&token), &body).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, "PROTOCOL 1\nERROR bad_request\nEND\n");
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 
     #[tokio::test]
@@ -1056,11 +1232,14 @@ mod tests {
         .unwrap();
         let app = crate::api::router(state);
 
-        let body = format!("PROTOCOL 1\nRESULT {uid}\nITEM cli_a/a OK\nKEY\tsk-1\nEND\n");
-        let (status, _, body) = call(&app, SEND, Some(&token), &body).await;
+        let request = send_body(
+            &uid,
+            serde_json::json!([{"subscription": "cli_a/a", "status": "ok", "key": "sk-1"}]),
+        );
+        let (status, _, body) = call(&app, SEND, Some(&token), &request).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, "PROTOCOL 1\nERROR job_expired\nEND\n");
+        assert_eq!(body_json(&body)["error"], "job_expired");
         assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
     }
 
@@ -1069,9 +1248,207 @@ mod tests {
         let (state, _, _) = test_state(true);
         let app = crate::api::router(state);
 
-        let (status, _, body) = call(&app, SEND, None, "PROTOCOL 1\nRESULT j\nEND\n").await;
+        let (status, _, body) = call(
+            &app,
+            SEND,
+            None,
+            r#"{"protocol":2,"job_uid":"j","items":[]}"#,
+        )
+        .await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body, "PROTOCOL 1\nERROR unauthorized\nEND\n");
+        assert_eq!(body_json(&body)["error"], "unauthorized");
+    }
+
+    fn report_body(subscription: &str, key: &str) -> String {
+        serde_json::json!({
+            "protocol": 2,
+            "subscription": subscription,
+            "key": key,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn report_ingests_key_and_updates_client() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_subscription(&db, client_id, "a");
+        db.mark_collect_subscriptions_missing(client_id, &[full("a")], 2_500)
+            .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, headers, body) = call(
+            &app,
+            REPORT,
+            Some(&token),
+            &report_body("cli_a/a", "  sk-1  "),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["action"], "ok");
+        let keys = db.list_keys(&KeyFilter::default()).unwrap().0;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, "sk-1");
+        assert_eq!(keys[0].models, vec!["m"]);
+
+        let subscription = db
+            .list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == full("a"))
+            .unwrap();
+        assert!(subscription.available);
+        let stored = db.collect_client(client_id).unwrap().unwrap();
+        assert!(stored.last_success_ms.is_some());
+        assert_eq!(stored.last_error_code, None);
+    }
+
+    #[tokio::test]
+    async fn report_requires_an_enabled_subscription() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_subscription(&db, client_id, "a");
+        let subscription = db
+            .list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == full("a"))
+            .unwrap();
+        db.update_collect_subscription(
+            client_id,
+            subscription.id,
+            &CollectSubscriptionPatch {
+                enabled: Some(false),
+                models: None,
+            },
+            3_000,
+        )
+        .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, _, body) =
+            call(&app, REPORT, Some(&token), &report_body("cli_a/a", "sk-1")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "subscription_not_configured");
+        assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
+
+        let stored = db.collect_client(client_id).unwrap().unwrap();
+        assert_eq!(
+            stored.last_error_code.as_deref(),
+            Some("subscription_not_configured")
+        );
+
+        let (status, _, body) = call(
+            &app,
+            REPORT,
+            Some(&token),
+            &report_body("cli_a/missing", "sk-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "subscription_not_configured");
+    }
+
+    #[tokio::test]
+    async fn report_rejects_a_foreign_subscription_name() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) =
+            call(&app, REPORT, Some(&token), &report_body("cli_b/a", "sk-1")).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "bad_request");
+    }
+
+    #[tokio::test]
+    async fn report_rejects_an_empty_or_invalid_key() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_subscription(&db, client_id, "a");
+        let app = crate::api::router(state);
+
+        let (status, _, body) =
+            call(&app, REPORT, Some(&token), &report_body("cli_a/a", "  ")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "bad_format");
+
+        let (status, _, body) = call(
+            &app,
+            REPORT,
+            Some(&token),
+            &report_body("cli_a/a", "sk\u{1}bad"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "bad_request");
+        assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn report_protocol_version_mismatch_returns_426() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(
+            &app,
+            REPORT,
+            Some(&token),
+            r#"{"protocol":1,"subscription":"cli_a/a","key":"sk-1"}"#,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(body_json(&body)["error"], "protocol_unsupported");
+    }
+
+    #[tokio::test]
+    async fn report_requires_authentication() {
+        let (state, _, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, REPORT, None, &report_body("cli_a/a", "sk-1")).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body_json(&body)["error"], "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn report_is_hidden_when_collect_is_disabled() {
+        let (state, token, _) = test_state(false);
+        let app = crate::api::router(state);
+
+        let (status, _, body) =
+            call(&app, REPORT, Some(&token), &report_body("cli_a/a", "sk-1")).await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn report_malformed_body_returns_400() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(&app, REPORT, Some(&token), "nope").await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "bad_request");
+    }
+
+    #[tokio::test]
+    async fn report_body_over_8k_returns_413() {
+        let (state, token, _) = test_state(true);
+        let app = crate::api::router(state);
+        let body = report_body("cli_a/a", &"x".repeat(9_000));
+
+        let (status, headers, body) = call(&app, REPORT, Some(&token), &body).await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["error"], "bad_request");
     }
 }

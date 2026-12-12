@@ -744,7 +744,7 @@ async fn put_settings(
     let host_changed = host
         .as_deref()
         .is_some_and(|host| host != old_host.trim_end_matches('/'));
-    let cleared = state
+    let scoped = state
         .db
         .update_newapi_settings(
             host.as_deref().filter(|_| host_changed),
@@ -756,7 +756,7 @@ async fn put_settings(
     if host_changed {
         tracing::info!(
             host_changed = true,
-            approvals_cleared = cleared,
+            approvals_scoped = scoped,
             "NewAPI host updated"
         );
     }
@@ -1767,8 +1767,8 @@ mod tests {
                     .method(Method::POST)
                     .uri("/keyhub/api/agent/v1/events")
                     .header(AUTHORIZATION, format!("Bearer {agent_token}"))
-                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Body::from("PROTOCOL 1\nCHECK\nEND\n"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"protocol":2,"action":"check"}"#))
                     .unwrap(),
             )
             .await
@@ -1783,8 +1783,8 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/agent/v1/events")
                     .header(AUTHORIZATION, format!("Bearer {agent_token}"))
-                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Body::from("PROTOCOL 1\nCHECK\nEND\n"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"protocol":2,"action":"check"}"#))
                     .unwrap(),
             )
             .await
@@ -3163,7 +3163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn newapi_settings_save_clear_and_host_change_reset_approvals() {
+    async fn newapi_settings_save_clear_and_host_change_scope_approvals() {
         let mock = MockNewApi::start().await;
         let state = test_state(&mock);
         state

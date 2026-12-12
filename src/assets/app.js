@@ -34,7 +34,7 @@ const VIEWS = {
   },
   'collect-clients': {
     title: '采集客户端',
-    subtitle: '管理主动采集客户端、令牌与订阅。',
+    subtitle: '管理采集客户端、令牌与订阅。',
   },
   'collect-batches': {
     title: '采集批次',
@@ -2139,7 +2139,7 @@ function renderCollectSettings(settings) {
   const isEnabled = Boolean(settings.enabled);
   enabled.classList.toggle('is-on', isEnabled);
   enabled.setAttribute('aria-checked', String(isEnabled));
-  enabled.setAttribute('aria-label', isEnabled ? '停用主动采集' : '启用主动采集');
+  enabled.setAttribute('aria-label', isEnabled ? '停用采集客户端' : '启用采集客户端');
   $('#collect-settings-subscription-timeout').value = String(
     Math.round((Number(settings.subscription_timeout_ms) || 5000) / 1000),
   );
@@ -2162,7 +2162,7 @@ function toggleCollectSettings() {
   const next = button.getAttribute('aria-checked') !== 'true';
   button.classList.toggle('is-on', next);
   button.setAttribute('aria-checked', String(next));
-  button.setAttribute('aria-label', next ? '停用主动采集' : '启用主动采集');
+  button.setAttribute('aria-label', next ? '停用采集客户端' : '启用采集客户端');
 }
 
 async function saveCollectSettings() {
@@ -2386,7 +2386,7 @@ async function saveNewapiSettings() {
   if (hostChanged) {
     const confirmed = await confirmAction({
       title: '修改 NewAPI Host？',
-      message: '修改 NewAPI Host 会清除全部渠道授权。是否继续？',
+      message: '修改 NewAPI Host 后，现有渠道授权只对原 Host 有效。改回原 Host 时会恢复。是否继续？',
       confirmLabel: '继续保存',
       danger: true,
     });
@@ -2398,7 +2398,13 @@ async function saveNewapiSettings() {
 
   try {
     state.settings = await adminApi('/settings', { method: 'PUT', body });
-    toast(token ? 'NewAPI 令牌已替换。' : 'NewAPI 连接设置已保存。');
+    toast(
+      token
+        ? 'NewAPI 令牌已替换。'
+        : hostChanged
+          ? 'NewAPI Host 已修改，请检查渠道授权。'
+          : 'NewAPI 连接设置已保存。',
+    );
     await loadSettings(state.viewSeq);
     loadStatsQuietly();
     loadAuthorizations().catch(() => {});
@@ -2609,10 +2615,17 @@ async function loadAuthorizations(seq = state.viewSeq, refresh = false) {
   if (!refresh && state.view === 'channels' && !state.channelAuthLoaded && !state.channelAuthError) {
     setTablePlaceholder('#channels-tbody', 7);
   }
-  const [authResult, channelsResult] = await Promise.allSettled([
+  const [authResult] = await Promise.allSettled([
     adminApi('/channels/authorizations'),
-    adminApi('/newapi/channels'),
   ]);
+  let channelsResult;
+  if (authResult.status === 'rejected') {
+    channelsResult = { status: 'rejected', reason: authResult.reason };
+  } else if (authResult.value && authResult.value.newapi_configured) {
+    [channelsResult] = await Promise.allSettled([adminApi('/newapi/channels')]);
+  } else {
+    channelsResult = { status: 'fulfilled', value: { items: [] } };
+  }
   if (authSeq !== state.channelAuthSeq || seq !== state.viewSeq) return;
 
   const keepOldAuth = refresh && state.channelAuthLoaded;

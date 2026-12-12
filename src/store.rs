@@ -17,6 +17,7 @@ use crate::validation::{NormalizedIngest, RuleBatchInput, RuleInput};
 pub const SETTING_SCHEDULES: &str = "push_schedules";
 pub const SCHEMA_VERSION: i64 = 8;
 pub const SETTING_NEWAPI_HOST: &str = "newapi_host";
+pub const SETTING_NEWAPI_APPROVED_HOST: &str = "newapi_approved_host";
 pub const SETTING_NEWAPI_TOKEN: &str = "newapi_token";
 pub const SETTING_PUSH_HISTORY_RETENTION: &str = "push_history_retention";
 
@@ -1375,6 +1376,9 @@ impl Db {
 
     pub fn approved_channels(&self) -> Result<Vec<ChannelApproval>> {
         let conn = self.lock();
+        if !approvals_match_current_host(&conn)? {
+            return Ok(Vec::new());
+        }
         let mut stmt = conn.prepare("SELECT * FROM channel_approvals ORDER BY channel_id")?;
         Ok(stmt
             .query_map([], map_approval)?
@@ -1495,6 +1499,12 @@ impl Db {
             return Err(anyhow::Error::new(ApprovalConflict::KeyModeChanged(mode)));
         }
 
+        // Approvals from another host must not carry over. The first approval
+        // on a new host discards the old rows.
+        if !approvals_match_current_host(&tx)? {
+            tx.execute("DELETE FROM channel_approvals", [])?;
+        }
+
         let existing_mode: Option<String> = tx
             .query_row(
                 "SELECT approved_key_mode FROM channel_approvals WHERE channel_id = ?1",
@@ -1529,6 +1539,13 @@ impl Db {
                 mode.as_str()
             ],
         )?;
+        // Bind the approvals to this host. A later host change makes them
+        // inactive without deleting the rows, so changing back restores them.
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SETTING_NEWAPI_APPROVED_HOST, current_host],
+        )?;
         let approval = tx.query_row(
             "SELECT * FROM channel_approvals WHERE channel_id = ?1",
             params![channel_id],
@@ -1551,21 +1568,30 @@ impl Db {
         Ok(conn.execute("DELETE FROM channel_approvals", [])?)
     }
 
-    /// Save a new NewAPI host and clear channel approvals in one transaction.
     /// Apply NewAPI host and token changes in one transaction.
     ///
     /// `host`: `Some` writes the value. `token`: `Some` writes a non-empty
-    /// value when `clear_token` is false. `clear_approvals` deletes all
-    /// channel approvals. Returns the number of deleted approvals.
+    /// value when `clear_token` is false. `host_changed` makes existing
+    /// approvals inactive for the new host. The rows stay in the table, so
+    /// changing back to the approved host restores them. Returns the number
+    /// of approvals that became inactive.
     pub fn update_newapi_settings(
         &self,
         host: Option<&str>,
         token: Option<&str>,
         clear_token: bool,
-        clear_approvals: bool,
+        host_changed: bool,
     ) -> Result<usize> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old_host: String = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_NEWAPI_HOST],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
         if let Some(host) = host {
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -1585,13 +1611,32 @@ impl Db {
                 params![SETTING_NEWAPI_TOKEN, token],
             )?;
         }
-        let cleared = if clear_approvals {
-            tx.execute("DELETE FROM channel_approvals", [])?
+        let scoped = if host_changed {
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM channel_approvals", [], |row| {
+                row.get(0)
+            })?;
+            if count > 0 {
+                let approved_host: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = ?1",
+                        params![SETTING_NEWAPI_APPROVED_HOST],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if approved_host.is_none() {
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![SETTING_NEWAPI_APPROVED_HOST, normalized_host(&old_host)],
+                    )?;
+                }
+            }
+            count as usize
         } else {
             0
         };
         tx.commit()?;
-        Ok(cleared)
+        Ok(scoped)
     }
 
     pub fn schedules(&self) -> Result<Option<Vec<String>>> {
@@ -1843,6 +1888,32 @@ fn read_user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
+fn setting_value(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn normalized_host(value: &str) -> &str {
+    value.trim().trim_end_matches('/')
+}
+
+/// Return true when the stored approvals belong to the current NewAPI host.
+///
+/// Approvals without a host binding are legacy rows. They stay valid until the
+/// next host change, which binds them to the old host.
+fn approvals_match_current_host(conn: &Connection) -> Result<bool> {
+    let current = setting_value(conn, SETTING_NEWAPI_HOST)?.unwrap_or_default();
+    let Some(approved) = setting_value(conn, SETTING_NEWAPI_APPROVED_HOST)? else {
+        return Ok(true);
+    };
+    Ok(normalized_host(&approved) == normalized_host(&current))
+}
+
 /// Read the plan inputs on an existing connection.
 ///
 /// `Db::plan_snapshot` calls this helper under one lock. A transaction can
@@ -1862,10 +1933,15 @@ fn plan_snapshot_conn(conn: &Connection) -> Result<PlanSnapshot> {
         .query_map([], map_rule)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut approval_stmt = conn.prepare("SELECT * FROM channel_approvals ORDER BY channel_id")?;
-    let approvals = approval_stmt
-        .query_map([], map_approval)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let approvals = if approvals_match_current_host(conn)? {
+        let mut approval_stmt =
+            conn.prepare("SELECT * FROM channel_approvals ORDER BY channel_id")?;
+        approval_stmt
+            .query_map([], map_approval)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
 
     Ok(PlanSnapshot {
         keys,
@@ -2650,7 +2726,7 @@ mod tests {
     }
 
     #[test]
-    fn update_newapi_settings_is_atomic_and_clears_approvals() {
+    fn update_newapi_settings_is_atomic_and_scopes_approvals() {
         let db = db();
         db.approve_channels(&[2, 3], KeyMode::Replace, 1_000)
             .unwrap();
@@ -2671,6 +2747,24 @@ mod tests {
 
         db.update_newapi_settings(None, None, true, false).unwrap();
         assert!(db.get_setting(SETTING_NEWAPI_TOKEN).unwrap().is_none());
+    }
+
+    #[test]
+    fn host_round_trip_restores_approvals() {
+        let db = db();
+        db.set_setting(SETTING_NEWAPI_HOST, "https://a.example")
+            .unwrap();
+        db.approve_channels(&[2], KeyMode::Replace, 1_000).unwrap();
+        db.set_setting(SETTING_NEWAPI_APPROVED_HOST, "https://a.example")
+            .unwrap();
+
+        db.update_newapi_settings(Some("https://b.example"), None, false, true)
+            .unwrap();
+        assert!(db.approved_channel_ids().unwrap().is_empty());
+
+        db.update_newapi_settings(Some("https://a.example"), None, false, true)
+            .unwrap();
+        assert_eq!(db.approved_channel_ids().unwrap().len(), 1);
     }
 
     #[test]
@@ -3502,6 +3596,34 @@ mod tests {
             .approve_channel_checked(3, "https://newapi.example", KeyMode::Replace, true, 9_000)
             .unwrap();
         assert_eq!(approval.approved_key_mode, KeyMode::Replace);
+    }
+
+    #[test]
+    fn approving_on_a_new_host_discards_old_approvals() {
+        let db = db();
+        db.set_setting(SETTING_NEWAPI_HOST, "https://a.example")
+            .unwrap();
+        db.ingest_key(input("sk-a", "src", "m1"), 1_000).unwrap();
+        db.create_rule(rule("src", "m1", 2), 1_000).unwrap();
+        db.create_rule(rule("src", "m1", 3), 1_000).unwrap();
+        db.approve_channel_checked(2, "https://a.example", KeyMode::Replace, true, 2_000)
+            .unwrap();
+        db.approve_channel_checked(3, "https://a.example", KeyMode::Replace, true, 2_100)
+            .unwrap();
+
+        db.update_newapi_settings(Some("https://b.example"), None, false, true)
+            .unwrap();
+        assert!(db.approved_channel_ids().unwrap().is_empty());
+
+        db.approve_channel_checked(2, "https://b.example", KeyMode::Replace, true, 3_000)
+            .unwrap();
+        let ids: Vec<i64> = db.approved_channel_ids().unwrap().into_iter().collect();
+        assert_eq!(ids, vec![2]);
+
+        // The old host approvals were discarded, so returning to A is empty.
+        db.update_newapi_settings(Some("https://a.example"), None, false, true)
+            .unwrap();
+        assert!(db.approved_channel_ids().unwrap().is_empty());
     }
 
     #[test]

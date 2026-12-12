@@ -104,13 +104,13 @@ pub async fn call(
     (status, value)
 }
 
-/// Send one agent protocol request as plain text.
+/// Send one agent protocol request as JSON text.
 pub async fn call_text(app: &TestApp, path: &str, token: &str, body: &str) -> (StatusCode, String) {
     let request = Request::builder()
         .method(Method::POST)
         .uri(path)
         .header(AUTHORIZATION, format!("Bearer {token}"))
-        .header(CONTENT_TYPE, "text/plain")
+        .header(CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .expect("request");
     let response = app.router.clone().oneshot(request).await.expect("response");

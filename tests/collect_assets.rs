@@ -110,6 +110,12 @@ fn collect_js_shows_client_presence() {
 }
 
 #[test]
+fn collect_js_labels_all_item_errors() {
+    assert!(assets::COLLECT_JS.contains("missing_item: '客户端未返回该订阅'"));
+    assert!(assets::COLLECT_JS.contains("internal: '服务端内部错误'"));
+}
+
+#[test]
 fn collect_js_keeps_revoked_clients_revoked() {
     assert!(assets::COLLECT_JS.contains("client.status === 'revoked'"));
     assert!(assets::COLLECT_JS.contains("revokedOption"));
@@ -347,4 +353,43 @@ fn collect_ui_keeps_scroll_and_shows_batch_failure_reason() {
     assert!(assets::COLLECT_JS.contains("请启用客户端；已吊销的客户端需新建。"));
     assert!(assets::COLLECT_JS.contains("所选订阅没有可执行项"));
     assert!(assets::COLLECT_JS.contains("订阅不在客户端映射中"));
+}
+
+#[test]
+fn app_js_skips_newapi_channels_until_configured() {
+    assert!(assets::APP_JS.contains("newapi_configured"));
+    let gate = assets::APP_JS
+        .find("authResult.value && authResult.value.newapi_configured")
+        .expect("newapi configured gate");
+    let call = assets::APP_JS
+        .find("adminApi('/newapi/channels')")
+        .expect("channels call");
+    assert!(gate < call);
+}
+
+#[test]
+fn collect_js_closes_batch_form_after_create() {
+    assert!(assets::COLLECT_JS.contains("batchParams.reset()"));
+    assert!(assets::COLLECT_JS.contains("closeBatchForm();"));
+}
+
+#[test]
+fn collect_js_keeps_batch_detail_scroll() {
+    assert!(assets::COLLECT_JS.contains("mountBatchDetail(root, id, { preserveScroll: true })"));
+    assert!(assets::COLLECT_JS.contains("window.scrollTo(0, scrollY)"));
+}
+
+#[test]
+fn collect_js_renders_job_cards() {
+    assert!(assets::COLLECT_JS.contains("renderJobCard"));
+    assert!(assets::COLLECT_JS.contains("collect-job-card"));
+    assert!(!assets::COLLECT_JS.contains("collect-job-items-row"));
+    assert!(assets::COLLECT_JS.contains("detailClients"));
+}
+
+#[test]
+fn style_css_has_batch_detail_cards() {
+    assert!(assets::STYLE_CSS.contains(".collect-detail-stats"));
+    assert!(assets::STYLE_CSS.contains(".collect-job-card"));
+    assert!(!assets::STYLE_CSS.contains(".collect-job-items-row"));
 }

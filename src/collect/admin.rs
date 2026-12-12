@@ -1591,8 +1591,10 @@ mod tests {
         let request = Request::builder()
             .method(Method::POST)
             .uri("/api/agent/v1/events")
-            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from("PROTOCOL 1\nPOLL 0\nEND\n"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"protocol":2,"action":"poll","timeout_ms":0}"#,
+            ))
             .unwrap();
         app.clone().oneshot(request).await.unwrap().status()
     }
@@ -3130,8 +3132,10 @@ mod tests {
                 .method(Method::POST)
                 .uri("/api/agent/v1/events")
                 .header(AUTHORIZATION, format!("Bearer {poll_token}"))
-                .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(Body::from("PROTOCOL 1\nPOLL 5000\nEND\n"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"protocol":2,"action":"poll","timeout_ms":5000}"#,
+                ))
                 .unwrap();
             let response = poll_app.clone().oneshot(request).await.unwrap();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -3151,10 +3155,8 @@ mod tests {
         let poll_body = poll.await.unwrap();
         let elapsed = started.elapsed();
 
-        assert!(
-            poll_body.starts_with("PROTOCOL 1\nCOLLECT "),
-            "unexpected poll body: {poll_body}"
-        );
+        let poll_body: Value = serde_json::from_str(&poll_body).unwrap();
+        assert_eq!(poll_body["action"], "collect");
         assert!(
             elapsed < Duration::from_secs(2),
             "the poll did not wake early: {elapsed:?}"
