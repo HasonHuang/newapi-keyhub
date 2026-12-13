@@ -2154,27 +2154,33 @@ const COLLECT_SETTINGS_RULES = [
   {
     input: '#collect-settings-subscription-timeout',
     error: '#collect-settings-subscription-error',
-    min: 1,
-    max: 30,
-    message: '单订阅执行时限必须在 1 到 30 秒之间。',
+    label: '单订阅执行时限',
   },
   {
     input: '#collect-settings-budget',
     error: '#collect-settings-budget-error',
-    min: 1,
-    max: 300,
-    message: '采集总时长必须在 1 到 300 秒之间。',
+    label: '采集总时长',
   },
   {
     input: '#collect-settings-deadline',
     error: '#collect-settings-deadline-error',
-    min: 60,
-    max: 4200,
-    message: '结果等待时限必须在 60 到 4200 秒之间。',
+    label: '结果等待时限',
   },
 ];
 const COLLECT_TIMING_EXPIRER_SECS = 1;
 const COLLECT_TIMING_GRACE_FALLBACK_SECS = 10;
+
+function collectSettingsRuleBounds(rule) {
+  const input = $(rule.input);
+  return {
+    min: Number.parseFloat(input ? input.min : ''),
+    max: Number.parseFloat(input ? input.max : ''),
+  };
+}
+
+function collectSettingsRuleMessage(rule, min, max) {
+  return `${rule.label}必须在 ${min} 到 ${max} 秒之间。`;
+}
 
 function clearCollectSettingsFieldErrors() {
   COLLECT_SETTINGS_RULES.forEach((rule) => {
@@ -2188,44 +2194,57 @@ function clearCollectSettingsFieldErrors() {
   });
 }
 
-function setCollectSettingsFieldError(rule) {
+function setCollectSettingsFieldError(rule, message, focus) {
   const input = $(rule.input);
   const error = $(rule.error);
   if (error) {
-    error.textContent = rule.message;
+    error.textContent = message;
     error.hidden = false;
   }
   if (input) {
     input.setAttribute('aria-invalid', 'true');
-    input.focus();
+    if (focus) input.focus();
   }
 }
 
 function collectWaitAsText(seconds) {
-  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
   const rest = seconds % 60;
+  if (hours > 0) return `${hours} 小时 ${minutes} 分 ${rest} 秒`;
   if (minutes === 0) return `${seconds} 秒`;
   if (rest === 0) return `${minutes} 分钟`;
   return `${minutes} 分 ${rest} 秒`;
 }
 
-function updateCollectTimingSummary() {
+function updateCollectTimingSummary(graceOverride) {
   const input = $('#collect-settings-deadline');
   if (!input) return;
   const parsed = Number(input.value);
-  const deadline = Number.isInteger(parsed) && parsed > 0 ? parsed : 180;
-  const graceNode = $('#collect-settings-grace-value');
-  const grace = Number(graceNode ? graceNode.textContent : NaN);
-  const graceSecs = Number.isFinite(grace) && grace >= 0
-    ? grace
+  const min = Number.parseFloat(input.min);
+  const max = Number.parseFloat(input.max);
+  const valid = Number.isInteger(parsed) && parsed >= min && parsed <= max;
+  const result = $('#collect-timing-result');
+  const invalid = $('#collect-timing-invalid');
+  if (result) result.hidden = !valid;
+  if (invalid) {
+    invalid.textContent = `结果等待时限需在 ${min} 到 ${max} 秒之间，公式才会显示。`;
+    invalid.hidden = valid;
+  }
+  if (!valid) return;
+  const configuredGrace = graceOverride ?? Number(
+    (state.collectSettings || {}).result_grace_secs,
+  );
+  const graceSecs = Number.isFinite(configuredGrace) && configuredGrace >= 0
+    ? configuredGrace
     : COLLECT_TIMING_GRACE_FALLBACK_SECS;
-  const queued = deadline + COLLECT_TIMING_EXPIRER_SECS;
+  const queued = parsed + COLLECT_TIMING_EXPIRER_SECS;
   const delivered = queued + graceSecs;
   const setText = (selector, value) => {
     const node = $(selector);
     if (node) node.textContent = String(value);
   };
-  setText('#collect-timing-deadline-value', deadline);
+  setText('#collect-timing-deadline-value', parsed);
   setText('#collect-timing-queued', queued);
   setText('#collect-timing-total', delivered);
   setText('#collect-timing-human', collectWaitAsText(delivered));
@@ -2249,13 +2268,13 @@ function renderCollectSettings(settings) {
     Number(settings.job_deadline_secs) || 180,
   );
   const graceNode = $('#collect-settings-grace-value');
+  const grace = Number(settings.result_grace_secs);
   if (graceNode) {
-    const grace = Number(settings.result_grace_secs);
     graceNode.textContent = Number.isFinite(grace)
       ? String(grace)
       : String(COLLECT_TIMING_GRACE_FALLBACK_SECS);
   }
-  updateCollectTimingSummary();
+  updateCollectTimingSummary(grace);
   clearCollectSettingsFieldErrors();
   const allowNew = $('#collect-settings-allow-new');
   if (allowNew) {
@@ -2297,15 +2316,29 @@ async function saveCollectSettings() {
     error.hidden = true;
   }
   const values = {};
+  let firstInvalid = null;
   for (const rule of COLLECT_SETTINGS_RULES) {
     const input = $(rule.input);
     const value = Number(input ? input.value : NaN);
-    if (!Number.isInteger(value) || value < rule.min || value > rule.max) {
-      setCollectSettingsFieldError(rule);
-      return;
+    const { min, max } = collectSettingsRuleBounds(rule);
+    const valid =
+      Number.isInteger(value) &&
+      Number.isInteger(min) &&
+      Number.isInteger(max) &&
+      value >= min &&
+      value <= max;
+    if (!valid) {
+      setCollectSettingsFieldError(
+        rule,
+        collectSettingsRuleMessage(rule, min, max),
+        firstInvalid === null,
+      );
+      if (firstInvalid === null) firstInvalid = rule;
+      continue;
     }
     values[rule.input] = value;
   }
+  if (firstInvalid) return;
   const subscriptionSeconds = values['#collect-settings-subscription-timeout'];
   const budgetSeconds = values['#collect-settings-budget'];
   const deadlineSeconds = values['#collect-settings-deadline'];

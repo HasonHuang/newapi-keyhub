@@ -2506,6 +2506,17 @@ textarea:disabled {
   border-top: 1px dashed var(--border);
 }
 
+.collect-timing-result {
+  display: grid;
+  gap: 5px;
+}
+
+.collect-timing-invalid {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
 .collect-timing-title {
   margin: 0;
   color: var(--text-subtle);

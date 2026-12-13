@@ -25,7 +25,7 @@ const COLLECT_PRESENCE_LABELS = {
 const COLLECT_RUN_STATUS_LABELS = {
   queued: '排队中',
   running: '进行中',
-  delivered: '已送达',
+  delivered: '已领取',
   success: '成功',
   succeeded: '成功',
   partial: '部分完成',
@@ -2686,7 +2686,7 @@ function renderJobCard(entry, clientById) {
   const meta = collectEl('dl', 'collect-job-meta');
   const facts = [
     ['尝试', String(job.attempt)],
-    ['送达', fmtTime(job.delivered_at_ms)],
+    ['领取', fmtTime(job.delivered_at_ms)],
     ['结果截止', fmtTime(job.deadline_at_ms)],
     ['完成', fmtTime(job.finished_at_ms)],
   ];
@@ -2713,7 +2713,7 @@ function renderJobItems(items, job = {}) {
   if (!items.length) {
     const waitingText =
       job.status === 'queued'
-        ? '等待客户端上报订阅。客户端上报后，任务会自动送达。'
+        ? '等待客户端上报订阅。客户端上报后，下次轮询会领取任务。'
         : job.status === 'delivered'
           ? '等待客户端返回结果。'
           : '没有结果项。';

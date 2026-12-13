@@ -485,23 +485,26 @@
                 </div>
                 <div class="collect-timing-summary" id="collect-timing-summary">
                   <p class="collect-timing-title">采集最长等待时间</p>
-                  <p class="collect-timing-formula">
-                    <span>结果等待时限 <strong id="collect-timing-deadline-value">180</strong> 秒</span>
-                    <span class="collect-timing-op" aria-hidden="true">+</span>
-                    <span>结果宽限 <strong id="collect-settings-grace-value">10</strong> 秒</span>
-                    <span class="collect-timing-op" aria-hidden="true">+</span>
-                    <span>后台检查间隔 <strong>1</strong> 秒</span>
-                    <span class="collect-timing-op" aria-hidden="true">=</span>
-                    <span class="collect-timing-total"><strong id="collect-timing-total">191</strong> 秒</span>
-                    <span class="collect-timing-human" id="collect-timing-human">3 分 11 秒</span>
-                  </p>
-                  <p class="collect-timing-note">未领取的任务不加宽限，最多到 <span id="collect-timing-queued">181</span> 秒结束；已领取的任务才加结果宽限。结果宽限由服务端设置，本页不修改。</p>
+                  <div class="collect-timing-result" id="collect-timing-result">
+                    <p class="collect-timing-formula" id="collect-timing-formula">
+                      <span>结果等待时限 <strong id="collect-timing-deadline-value">180</strong> 秒</span>
+                      <span class="collect-timing-op" aria-hidden="true">+</span>
+                      <span>结果宽限 <strong id="collect-settings-grace-value">10</strong> 秒</span>
+                      <span class="collect-timing-op" aria-hidden="true">+</span>
+                      <span>后台检查间隔 <strong>1</strong> 秒</span>
+                      <span class="collect-timing-op" aria-hidden="true">=</span>
+                      <span class="collect-timing-total" role="status" aria-live="polite" aria-atomic="true"><strong id="collect-timing-total">191</strong> 秒</span>
+                      <span class="collect-timing-human" id="collect-timing-human">3 分 11 秒</span>
+                    </p>
+                    <p class="collect-timing-note">未领取的任务不加宽限，最多到 <span id="collect-timing-queued">181</span> 秒结束；已领取的任务才加结果宽限。结果宽限由服务端设置，本页不修改。</p>
+                  </div>
+                  <p class="collect-timing-invalid" id="collect-timing-invalid" hidden>输入有效的结果等待时限后显示公式。</p>
                 </div>
                 <details class="collect-timing-why">
                   <summary>为什么范围是这样？</summary>
                   <ul>
                     <li><strong>单订阅 1 到 30 秒</strong>：只限制一个脚本。它卡住时，同任务的其他订阅继续执行。</li>
-                    <li><strong>采集总时长 1 到 300 秒</strong>：客户端一次任务最多执行 5 分钟。服务端按剩余等待时间截短。</li>
+                    <li><strong>采集总时长 1 到 300 秒</strong>：上限 300 秒由服务端设置。服务端还会按剩余等待时间截短。</li>
                     <li><strong>结果等待 60 到 4200 秒</strong>：下限 1 分钟，避免客户端来不及领取和执行。上限 70 分钟，覆盖客户端最慢 60 分钟领取一次，加 5 分钟采集和 5 分钟上报余量。</li>
                   </ul>
                 </details>
