@@ -2150,6 +2150,87 @@ function renderSettings(stats, settings = state.settings) {
   renderStats();
 }
 
+const COLLECT_SETTINGS_RULES = [
+  {
+    input: '#collect-settings-subscription-timeout',
+    error: '#collect-settings-subscription-error',
+    min: 1,
+    max: 30,
+    message: '单订阅执行时限必须在 1 到 30 秒之间。',
+  },
+  {
+    input: '#collect-settings-budget',
+    error: '#collect-settings-budget-error',
+    min: 1,
+    max: 300,
+    message: '采集总时长必须在 1 到 300 秒之间。',
+  },
+  {
+    input: '#collect-settings-deadline',
+    error: '#collect-settings-deadline-error',
+    min: 60,
+    max: 4200,
+    message: '结果等待时限必须在 60 到 4200 秒之间。',
+  },
+];
+const COLLECT_TIMING_EXPIRER_SECS = 1;
+const COLLECT_TIMING_GRACE_FALLBACK_SECS = 10;
+
+function clearCollectSettingsFieldErrors() {
+  COLLECT_SETTINGS_RULES.forEach((rule) => {
+    const input = $(rule.input);
+    const error = $(rule.error);
+    if (input) input.removeAttribute('aria-invalid');
+    if (error) {
+      error.textContent = '';
+      error.hidden = true;
+    }
+  });
+}
+
+function setCollectSettingsFieldError(rule) {
+  const input = $(rule.input);
+  const error = $(rule.error);
+  if (error) {
+    error.textContent = rule.message;
+    error.hidden = false;
+  }
+  if (input) {
+    input.setAttribute('aria-invalid', 'true');
+    input.focus();
+  }
+}
+
+function collectWaitAsText(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  if (minutes === 0) return `${seconds} 秒`;
+  if (rest === 0) return `${minutes} 分钟`;
+  return `${minutes} 分 ${rest} 秒`;
+}
+
+function updateCollectTimingSummary() {
+  const input = $('#collect-settings-deadline');
+  if (!input) return;
+  const parsed = Number(input.value);
+  const deadline = Number.isInteger(parsed) && parsed > 0 ? parsed : 180;
+  const graceNode = $('#collect-settings-grace-value');
+  const grace = Number(graceNode ? graceNode.textContent : NaN);
+  const graceSecs = Number.isFinite(grace) && grace >= 0
+    ? grace
+    : COLLECT_TIMING_GRACE_FALLBACK_SECS;
+  const queued = deadline + COLLECT_TIMING_EXPIRER_SECS;
+  const delivered = queued + graceSecs;
+  const setText = (selector, value) => {
+    const node = $(selector);
+    if (node) node.textContent = String(value);
+  };
+  setText('#collect-timing-deadline-value', deadline);
+  setText('#collect-timing-queued', queued);
+  setText('#collect-timing-total', delivered);
+  setText('#collect-timing-human', collectWaitAsText(delivered));
+}
+
 function renderCollectSettings(settings) {
   if (!settings) return;
   const enabled = $('#collect-settings-enabled');
@@ -2170,8 +2251,12 @@ function renderCollectSettings(settings) {
   const graceNode = $('#collect-settings-grace-value');
   if (graceNode) {
     const grace = Number(settings.result_grace_secs);
-    graceNode.textContent = Number.isFinite(grace) ? String(grace) : '10';
+    graceNode.textContent = Number.isFinite(grace)
+      ? String(grace)
+      : String(COLLECT_TIMING_GRACE_FALLBACK_SECS);
   }
+  updateCollectTimingSummary();
+  clearCollectSettingsFieldErrors();
   const allowNew = $('#collect-settings-allow-new');
   if (allowNew) {
     const allow = Boolean(settings.allow_new_subscriptions);
@@ -2206,23 +2291,24 @@ function toggleCollectAllowNew() {
 async function saveCollectSettings() {
   const button = $('#collect-settings-save');
   const error = $('#collect-settings-error');
-  const subscriptionSeconds = Number.parseInt($('#collect-settings-subscription-timeout').value, 10);
-  const budgetSeconds = Number.parseInt($('#collect-settings-budget').value, 10);
-  const deadlineSeconds = Number.parseInt($('#collect-settings-deadline').value, 10);
-  const message =
-    !Number.isInteger(subscriptionSeconds) || subscriptionSeconds < 1 || subscriptionSeconds > 30
-      ? '单订阅执行时限必须在 1 到 30 秒之间。'
-      : !Number.isInteger(budgetSeconds) || budgetSeconds < 1 || budgetSeconds > 300
-        ? '采集总时长必须在 1 到 300 秒之间。'
-        : !Number.isInteger(deadlineSeconds) || deadlineSeconds < 60 || deadlineSeconds > 4200
-          ? '结果等待时限必须在 60 到 4200 秒之间。'
-          : '';
-  if (message) {
-    error.textContent = message;
-    error.hidden = false;
-    return;
+  clearCollectSettingsFieldErrors();
+  if (error) {
+    error.textContent = '';
+    error.hidden = true;
   }
-  error.hidden = true;
+  const values = {};
+  for (const rule of COLLECT_SETTINGS_RULES) {
+    const input = $(rule.input);
+    const value = Number(input ? input.value : NaN);
+    if (!Number.isInteger(value) || value < rule.min || value > rule.max) {
+      setCollectSettingsFieldError(rule);
+      return;
+    }
+    values[rule.input] = value;
+  }
+  const subscriptionSeconds = values['#collect-settings-subscription-timeout'];
+  const budgetSeconds = values['#collect-settings-budget'];
+  const deadlineSeconds = values['#collect-settings-deadline'];
   setBusy(button, true);
   try {
     const saved = await adminApi('/collect/settings', {
@@ -4090,6 +4176,22 @@ function bindStaticEvents() {
     collectAllowNew.addEventListener('click', toggleCollectAllowNew);
   }
   $('#collect-settings-save').addEventListener('click', saveCollectSettings);
+  COLLECT_SETTINGS_RULES.forEach((rule) => {
+    const input = $(rule.input);
+    if (!input) return;
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      const fieldError = $(rule.error);
+      if (fieldError) {
+        fieldError.textContent = '';
+        fieldError.hidden = true;
+      }
+    });
+  });
+  const collectDeadlineInput = $('#collect-settings-deadline');
+  if (collectDeadlineInput) {
+    collectDeadlineInput.addEventListener('input', updateCollectTimingSummary);
+  }
   ['#newapi-host', '#newapi-token'].forEach((selector) => {
     $(selector).addEventListener('input', () => {
       clearNewapiTokenError();

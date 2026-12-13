@@ -2490,6 +2490,100 @@ textarea:disabled {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.collect-timing {
+  display: grid;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.collect-timing-summary {
+  display: grid;
+  gap: 5px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+
+.collect-timing-title {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+}
+
+.collect-timing-formula {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 7px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.collect-timing-formula strong {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.collect-timing-op {
+  color: var(--text-subtle);
+  font-weight: 600;
+}
+
+.collect-timing-total {
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  font-weight: 650;
+}
+
+.collect-timing-total strong {
+  color: inherit;
+}
+
+.collect-timing-human {
+  color: var(--text-subtle);
+}
+
+.collect-timing-note {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
+.collect-timing-why {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.collect-timing-why summary {
+  width: fit-content;
+  color: var(--text-muted);
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.collect-timing-why summary:hover {
+  color: var(--text);
+}
+
+.collect-timing-why ul {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+.collect-timing-why li::marker {
+  color: var(--primary);
+}
+
 .settings-form .notice {
   margin-bottom: 0;
 }
@@ -3733,6 +3827,15 @@ textarea:disabled {
 
 .collect-batch-params .field {
   min-width: 0;
+}
+
+.collect-batch-params-timing {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .collect-batch-params-hint {

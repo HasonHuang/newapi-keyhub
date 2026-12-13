@@ -172,7 +172,7 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     {
       key: 'budget_secs',
       label: '采集总时长（秒）',
-      hint: '客户端一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。',
+      hint: '客户端一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。服务端按剩余等待时间截短。范围 1 到 300 秒。',
       min: 1,
       max: 300,
       fallback: Math.round((Number(defaults.budget_ms) || 60000) / 1000),
@@ -180,7 +180,7 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     {
       key: 'job_deadline_secs',
       label: '结果等待时限（秒）',
-      hint: `服务端从创建任务起等待结果的总时限。到点停止重投；已送达任务再过 ${graceSecs} 秒过期。范围 60 到 4200 秒。`,
+      hint: `服务端从创建任务起等待结果的总时限。到点停止重投。已领取的任务再等 ${graceSecs} 秒宽限。范围 60 到 4200 秒（1 到 70 分钟）。`,
       min: 60,
       max: 4200,
       fallback: Number(defaults.job_deadline_secs) || 180,
@@ -208,6 +208,23 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     inputs[definition.key] = input;
     wrap.append(field);
   });
+  const timing = collectEl('p', 'collect-batch-params-timing');
+  timing.id = `${idPrefix}-timing`;
+  inputs.job_deadline_secs.setAttribute(
+    'aria-describedby',
+    `${idPrefix}-job_deadline_secs-hint ${timing.id}`,
+  );
+  wrap.append(timing);
+
+  function renderTiming() {
+    const deadline = Number(inputs.job_deadline_secs.value);
+    const safeDeadline = Number.isInteger(deadline) && deadline > 0 ? deadline : 180;
+    const queued = safeDeadline + 1;
+    const delivered = queued + graceSecs;
+    timing.textContent = `最长等待：未领取 ${queued} 秒；已领取 ${delivered} 秒。`;
+  }
+  inputs.job_deadline_secs.addEventListener('input', renderTiming);
+  renderTiming();
   wrap.append(
     collectEl(
       'p',
@@ -217,9 +234,9 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
   );
 
   function read() {
-    const subscriptionSecs = Number.parseInt(inputs.subscription_timeout_secs.value, 10);
-    const budgetSecs = Number.parseInt(inputs.budget_secs.value, 10);
-    const deadlineSecs = Number.parseInt(inputs.job_deadline_secs.value, 10);
+    const subscriptionSecs = Number(inputs.subscription_timeout_secs.value);
+    const budgetSecs = Number(inputs.budget_secs.value);
+    const deadlineSecs = Number(inputs.job_deadline_secs.value);
     if (!Number.isInteger(subscriptionSecs) || subscriptionSecs < 1 || subscriptionSecs > 30) {
       throw new Error('单订阅执行时限必须在 1 到 30 秒之间。');
     }
@@ -242,12 +259,14 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
         inputs[definition.key].value = String(next[definition.key]);
       }
     });
+    renderTiming();
   }
 
   function reset() {
     definitions.forEach((definition) => {
       inputs[definition.key].value = String(definition.fallback);
     });
+    renderTiming();
   }
 
   return { node: wrap, read, setValues, reset };

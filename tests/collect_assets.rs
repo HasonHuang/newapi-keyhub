@@ -379,6 +379,21 @@ fn collect_time_hints_explain_meaning_and_why() {
 }
 
 #[test]
+fn collect_settings_show_longest_wait_formula_and_range_reasons() {
+    assert!(assets::INDEX_HTML.contains("采集最长等待时间"));
+    assert!(assets::INDEX_HTML.contains("collect-timing-total"));
+    assert!(assets::INDEX_HTML.contains("collect-timing-queued"));
+    assert!(assets::INDEX_HTML.contains("collect-timing-human"));
+    assert!(assets::INDEX_HTML.contains("后台检查"));
+    assert!(assets::INDEX_HTML.contains("为什么范围是这样"));
+    assert!(assets::INDEX_HTML.contains("客户端最慢 60 分钟领取一次"));
+    assert!(assets::APP_JS.contains("function updateCollectTimingSummary"));
+    assert!(assets::APP_JS.contains("COLLECT_SETTINGS_RULES"));
+    assert!(assets::STYLE_CSS.contains(".collect-timing"));
+    assert!(assets::COLLECT_JS.contains("最长等待：未领取"));
+}
+
+#[test]
 fn collect_chip_input_accepts_newlines_and_commits_atomically() {
     assert!(assets::COLLECT_JS.contains(".split(/[,，、\\r\\n]+/)"));
     assert!(assets::COLLECT_JS.contains("text.replace(/\\r?\\n+/g, '，')"));

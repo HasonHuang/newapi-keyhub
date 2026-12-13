@@ -462,22 +462,49 @@
               </button>
             </header>
             <div class="settings-form">
-              <div class="form-row collect-settings-row">
-                <div class="field">
-                  <label for="collect-settings-subscription-timeout">单订阅执行时限（秒）</label>
-                  <input id="collect-settings-subscription-timeout" type="number" min="1" max="30" step="1" inputmode="numeric" value="5">
-                  <p class="field-hint">客户端一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒。批次可单独覆盖。</p>
+              <div class="collect-timing">
+                <div class="form-row collect-settings-row">
+                  <div class="field">
+                    <label for="collect-settings-subscription-timeout">单订阅执行时限（秒）</label>
+                    <input id="collect-settings-subscription-timeout" type="number" min="1" max="30" step="1" inputmode="numeric" value="5" aria-describedby="collect-settings-subscription-hint collect-settings-subscription-error" aria-errormessage="collect-settings-subscription-error">
+                    <p class="field-hint" id="collect-settings-subscription-hint">客户端一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒；批次可单独覆盖。</p>
+                    <p class="field-error" id="collect-settings-subscription-error" role="alert" hidden></p>
+                  </div>
+                  <div class="field">
+                    <label for="collect-settings-budget">采集总时长（秒）</label>
+                    <input id="collect-settings-budget" type="number" min="1" max="300" step="1" inputmode="numeric" value="60" aria-describedby="collect-settings-budget-hint collect-settings-budget-error" aria-errormessage="collect-settings-budget-error">
+                    <p class="field-hint" id="collect-settings-budget-hint">客户端一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。服务端按剩余等待时间截短。范围 1 到 300 秒；批次可单独覆盖。</p>
+                    <p class="field-error" id="collect-settings-budget-error" role="alert" hidden></p>
+                  </div>
+                  <div class="field">
+                    <label for="collect-settings-deadline">结果等待时限（秒）</label>
+                    <input id="collect-settings-deadline" type="number" min="60" max="4200" step="1" inputmode="numeric" value="180" aria-describedby="collect-settings-deadline-hint collect-timing-summary collect-settings-deadline-error" aria-errormessage="collect-settings-deadline-error">
+                    <p class="field-hint" id="collect-settings-deadline-hint">服务端从创建任务起等待结果的总时限。到点停止重投。已领取的任务再等结果宽限。范围 60 到 4200 秒（1 到 70 分钟）。批次可单独覆盖。</p>
+                    <p class="field-error" id="collect-settings-deadline-error" role="alert" hidden></p>
+                  </div>
                 </div>
-                <div class="field">
-                  <label for="collect-settings-budget">采集总时长（秒）</label>
-                  <input id="collect-settings-budget" type="number" min="1" max="300" step="1" inputmode="numeric" value="60">
-                  <p class="field-hint">客户端一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。批次可单独覆盖。</p>
+                <div class="collect-timing-summary" id="collect-timing-summary">
+                  <p class="collect-timing-title">采集最长等待时间</p>
+                  <p class="collect-timing-formula">
+                    <span>结果等待时限 <strong id="collect-timing-deadline-value">180</strong> 秒</span>
+                    <span class="collect-timing-op" aria-hidden="true">+</span>
+                    <span>结果宽限 <strong id="collect-settings-grace-value">10</strong> 秒</span>
+                    <span class="collect-timing-op" aria-hidden="true">+</span>
+                    <span>后台检查间隔 <strong>1</strong> 秒</span>
+                    <span class="collect-timing-op" aria-hidden="true">=</span>
+                    <span class="collect-timing-total"><strong id="collect-timing-total">191</strong> 秒</span>
+                    <span class="collect-timing-human" id="collect-timing-human">3 分 11 秒</span>
+                  </p>
+                  <p class="collect-timing-note">未领取的任务不加宽限，最多到 <span id="collect-timing-queued">181</span> 秒结束；已领取的任务才加结果宽限。结果宽限由服务端设置，本页不修改。</p>
                 </div>
-                <div class="field">
-                  <label for="collect-settings-deadline">结果等待时限（秒）</label>
-                  <input id="collect-settings-deadline" type="number" min="60" max="4200" step="1" inputmode="numeric" value="180">
-                  <p class="field-hint">服务端从创建任务起等待结果的总时限。到点停止重投；已送达任务再过 <span id="collect-settings-grace-value">10</span> 秒过期。范围 60 到 4200 秒。批次可单独覆盖。后台每秒检查一次。</p>
-                </div>
+                <details class="collect-timing-why">
+                  <summary>为什么范围是这样？</summary>
+                  <ul>
+                    <li><strong>单订阅 1 到 30 秒</strong>：只限制一个脚本。它卡住时，同任务的其他订阅继续执行。</li>
+                    <li><strong>采集总时长 1 到 300 秒</strong>：客户端一次任务最多执行 5 分钟。服务端按剩余等待时间截短。</li>
+                    <li><strong>结果等待 60 到 4200 秒</strong>：下限 1 分钟，避免客户端来不及领取和执行。上限 70 分钟，覆盖客户端最慢 60 分钟领取一次，加 5 分钟采集和 5 分钟上报余量。</li>
+                  </ul>
+                </details>
               </div>
               <div class="collect-settings-toggle">
                 <div>
