@@ -9,6 +9,8 @@ let collectDetailMount = 0;
 let collectBatchMount = 0;
 let collectBatchTimer = null;
 
+const COLLECT_BATCHES_PAGE_SIZE = 20;
+
 const COLLECT_CLIENT_STATUS_LABELS = {
   active: '启用',
   disabled: '停用',
@@ -366,7 +368,7 @@ function collectButton(label, variant, iconId, handler) {
   button.type = 'button';
   button.className = `btn ${variant}`;
   if (iconId) button.append(collectIcon(iconId));
-  button.append(document.createTextNode(label));
+  if (label) button.append(document.createTextNode(label));
   if (handler) button.addEventListener('click', handler);
   return button;
 }
@@ -1582,11 +1584,13 @@ async function mountBatches(root) {
   let batches = [];
   let schedules = [];
   let batchTotal = 0;
+  let batchOffset = 0;
+  const batchLimit = COLLECT_BATCHES_PAGE_SIZE;
   let collectSettings = {};
   try {
     const results = await Promise.all([
       adminApi('/collect/clients'),
-      adminApi('/collect/batches?limit=50&offset=0'),
+      adminApi(`/collect/batches?limit=${batchLimit}&offset=${batchOffset}`),
       adminApi('/collect/settings'),
       adminApi('/collect/schedules'),
     ]);
@@ -1628,15 +1632,24 @@ async function mountBatches(root) {
   toolbar.append(toolbarFields, toolbarActions);
 
   function updateBatchTotal() {
-    batchTotalNode.textContent = batchTotal
-      ? `共 ${batchTotal} 个批次${batchTotal > 50 ? '，显示最近 50 个' : ''}。`
-      : '共 0 个批次。';
+    const text = `共 ${batchTotal} 个批次`;
+    batchTotalNode.textContent = `${text}。`;
+    listFootTotal.textContent = text;
+    listFoot.hidden = batchTotal === 0;
+  }
+
+  function updateBatchPager() {
+    const pages = Math.max(1, Math.ceil(batchTotal / batchLimit));
+    const page = Math.floor(batchOffset / batchLimit) + 1;
+    batchPageLabel.textContent = `第 ${page} / ${pages} 页`;
+    batchPrevButton.disabled = batchOffset <= 0;
+    batchNextButton.disabled = batchOffset + batchLimit >= batchTotal;
   }
 
   /* ----- Scheduled collection panel ----- */
 
   const schedulePanel = collectPanel('定时采集', '按周期自动创建采集批次。', [
-    collectButton('新增定时采集', 'btn-primary', 'i-plus', () => openScheduleForm(null)),
+    collectButton('新增定时采集', 'btn-secondary', 'i-plus', () => openScheduleForm(null)),
   ]);
 
   let editingScheduleId = null;
@@ -1822,7 +1835,27 @@ async function mountBatches(root) {
   const listBody = document.createElement('tbody');
   listTable.append(listHead, listBody);
   listScroll.append(listTable);
-  batchPanel.node.append(batchFormPanel, listScroll);
+
+  const listFoot = collectEl('footer', 'table-foot');
+  const listFootTotal = collectEl('span', '', '共 0 个批次');
+  const batchPager = document.createElement('nav');
+  batchPager.className = 'pagination';
+  batchPager.setAttribute('aria-label', '批次分页');
+  const batchPrevButton = collectButton('', 'btn-icon btn-ghost', 'i-chevron-left', () => {
+    changeBatchPage(-1);
+  });
+  batchPrevButton.setAttribute('aria-label', '上一页');
+  batchPrevButton.title = '上一页';
+  const batchPageLabel = collectEl('span', '', '第 1 / 1 页');
+  batchPageLabel.setAttribute('aria-live', 'polite');
+  const batchNextButton = collectButton('', 'btn-icon btn-ghost', 'i-chevron-right', () => {
+    changeBatchPage(1);
+  });
+  batchNextButton.setAttribute('aria-label', '下一页');
+  batchNextButton.title = '下一页';
+  batchPager.append(batchPrevButton, batchPageLabel, batchNextButton);
+  listFoot.append(listFootTotal, batchPager);
+  batchPanel.node.append(batchFormPanel, listScroll, listFoot);
 
   root.append(toolbar, schedulePanel.node, batchPanel.node);
 
@@ -2068,8 +2101,9 @@ async function mountBatches(root) {
       if (schedule.last_skip_reason) skipCell.className = 'collect-skip';
       const actions = document.createElement('td');
       actions.className = 'cell-actions';
-      actions.append(
-        collectButton('立即运行', 'btn-primary btn-sm', null, async () => {
+      const actionWrap = collectEl('div', 'row-actions');
+      actionWrap.append(
+        collectButton('立即运行', 'btn-secondary btn-sm', 'i-play', async () => {
           try {
             const created = await adminApi(`/collect/schedules/${schedule.id}/run`, {
               method: 'POST',
@@ -2084,7 +2118,7 @@ async function mountBatches(root) {
         collectButton('编辑', 'btn-ghost btn-sm', null, () => openScheduleForm(schedule)),
         collectButton(
           schedule.enabled ? '停用' : '启用',
-          'btn-secondary btn-sm',
+          'btn-ghost btn-sm',
           null,
           async () => {
             try {
@@ -2127,6 +2161,7 @@ async function mountBatches(root) {
           }
         }),
       );
+      actions.append(actionWrap);
       const statusCell = document.createElement('td');
       statusCell.append(collectBoolBadge(schedule.enabled, '启用', '已停用'));
       row.append(
@@ -2216,15 +2251,56 @@ async function mountBatches(root) {
     });
   }
 
+  function applyBatchPage(data, offset) {
+    const items = data && Array.isArray(data.items) ? data.items : [];
+    batchTotal = data && typeof data.total === 'number' ? data.total : items.length;
+    if (batchTotal > 0) {
+      const lastOffset = Math.floor((batchTotal - 1) / batchLimit) * batchLimit;
+      if (offset > lastOffset) return lastOffset;
+    }
+    batchOffset = batchTotal > 0 ? offset : 0;
+    renderList(items);
+    updateBatchTotal();
+    updateBatchPager();
+    return null;
+  }
+
+  async function loadBatchPage(offset) {
+    const data = await adminApi(`/collect/batches?limit=${batchLimit}&offset=${offset}`);
+    if (mountSeq !== collectBatchMount) return;
+    const clamped = applyBatchPage(data, offset);
+    if (clamped !== null) await loadBatchPage(clamped);
+  }
+
+  async function changeBatchPage(delta) {
+    if (mountSeq !== collectBatchMount) return;
+    const next = batchOffset + delta * batchLimit;
+    if (next < 0 || next >= batchTotal) return;
+    batchPrevButton.disabled = true;
+    batchNextButton.disabled = true;
+    listScroll.classList.add('is-loading');
+    listScroll.setAttribute('aria-busy', 'true');
+    try {
+      await loadBatchPage(next);
+      if (mountSeq !== collectBatchMount) return;
+      listScroll.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (err) {
+      if (mountSeq !== collectBatchMount) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      toast(collectErrorText(err, '加载失败。'), 'error');
+    } finally {
+      if (mountSeq === collectBatchMount) {
+        listScroll.classList.remove('is-loading');
+        listScroll.removeAttribute('aria-busy');
+        updateBatchPager();
+      }
+    }
+  }
+
   async function refresh() {
     if (mountSeq !== collectBatchMount) return;
     try {
-      const data = await adminApi('/collect/batches?limit=50&offset=0');
-      if (mountSeq !== collectBatchMount) return;
-      const items = data && Array.isArray(data.items) ? data.items : [];
-      batchTotal = data && typeof data.total === 'number' ? data.total : items.length;
-      updateBatchTotal();
-      renderList(items);
+      await loadBatchPage(batchOffset);
     } catch (err) {
       if (mountSeq !== collectBatchMount) return;
       if (err instanceof ApiError && err.status === 401) return;
@@ -2239,16 +2315,14 @@ async function mountBatches(root) {
     setRefreshBusy(refreshButton, true);
     try {
       const results = await Promise.all([
-        adminApi('/collect/batches?limit=50&offset=0'),
+        adminApi(`/collect/batches?limit=${batchLimit}&offset=${batchOffset}`),
         adminApi('/collect/schedules'),
         adminApi('/collect/clients'),
       ]);
       if (mountSeq !== collectBatchMount) return;
       const batchPage = results[0] && typeof results[0] === 'object' ? results[0] : {};
-      const items = Array.isArray(batchPage.items) ? batchPage.items : [];
-      batchTotal = typeof batchPage.total === 'number' ? batchPage.total : items.length;
-      updateBatchTotal();
-      renderList(items);
+      const clamped = applyBatchPage(batchPage, batchOffset);
+      if (clamped !== null) await loadBatchPage(clamped);
       setScheduleItems(
         results[1] && Array.isArray(results[1].items) ? results[1].items : [],
       );
@@ -2318,6 +2392,7 @@ async function mountBatches(root) {
       clientPicker.setSelected([]);
       batchParams.reset();
       closeBatchForm();
+      batchOffset = 0;
       await refresh();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
@@ -2331,6 +2406,7 @@ async function mountBatches(root) {
 
   renderSchedules();
   updateBatchTotal();
+  updateBatchPager();
   renderList(batches);
   updateScheduleSubmit();
   updateSubmit();

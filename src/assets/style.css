@@ -1516,6 +1516,12 @@ textarea:disabled {
   overflow-x: auto;
   scrollbar-color: var(--border-strong) transparent;
   scrollbar-width: thin;
+  transition: opacity var(--transition);
+}
+
+.table-scroll.is-loading {
+  opacity: 0.55;
+  pointer-events: none;
 }
 
 .data-table {

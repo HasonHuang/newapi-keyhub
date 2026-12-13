@@ -403,6 +403,24 @@ fn collect_settings_show_longest_wait_formula_and_range_reasons() {
 }
 
 #[test]
+fn collect_batches_page_uses_pagination_and_quiet_row_actions() {
+    assert!(assets::COLLECT_JS.contains("COLLECT_BATCHES_PAGE_SIZE = 20"));
+    assert!(assets::COLLECT_JS.contains("function loadBatchPage"));
+    assert!(assets::COLLECT_JS.contains("function changeBatchPage"));
+    assert!(assets::COLLECT_JS.contains("setAttribute('aria-label', '上一页')"));
+    assert!(assets::COLLECT_JS.contains("setAttribute('aria-label', '下一页')"));
+    assert!(assets::COLLECT_JS.contains("第 ${page} / ${pages} 页"));
+    assert!(assets::COLLECT_JS.contains("limit=${batchLimit}&offset=${offset}"));
+    assert!(!assets::COLLECT_JS.contains("显示最近 50 个"));
+    assert!(assets::COLLECT_JS.contains("collectButton('新增定时采集', 'btn-secondary'"));
+    assert!(
+        assets::COLLECT_JS.contains("collectButton('立即运行', 'btn-secondary btn-sm', 'i-play'")
+    );
+    assert!(assets::COLLECT_JS.contains("collectEl('div', 'row-actions')"));
+    assert!(assets::STYLE_CSS.contains(".table-scroll.is-loading"));
+}
+
+#[test]
 fn collect_chip_input_accepts_newlines_and_commits_atomically() {
     assert!(assets::COLLECT_JS.contains(".split(/[,，、\\r\\n]+/)"));
     assert!(assets::COLLECT_JS.contains("text.replace(/\\r?\\n+/g, '，')"));
