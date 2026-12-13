@@ -1173,7 +1173,7 @@ function handleRulesTableClick(event) {
       try {
         await adminApi(`/rules/${id}`, { method: 'DELETE' });
         toast('规则已删除。');
-        await loadRules(state.viewSeq);
+        await loadRules(state.viewSeq, true);
         loadStatsQuietly();
       } catch (err) {
         toast(err.message, 'error');
@@ -1184,6 +1184,10 @@ function handleRulesTableClick(event) {
   if (action === 'toggle') {
     const next = !rule.enabled;
     button.disabled = true;
+    // Flip the switch now. Update the row after the request and re-render
+    // without loading the table again: the loading placeholder collapses the
+    // column widths and makes the list flicker.
+    setRuleSwitchState(button, next);
     adminApi(`/rules/${id}`, {
       method: 'PUT',
       body: {
@@ -1194,16 +1198,30 @@ function handleRulesTableClick(event) {
         key_mode: rule.key_mode,
       },
     })
-      .then(async () => {
+      .then((updated) => {
         toast(next ? '规则已启用。' : '规则已停用。');
-        await loadRules(state.viewSeq);
+        const index = state.rules.findIndex((item) => item.id === id);
+        if (index >= 0) {
+          state.rules[index] =
+            updated && updated.id === id
+              ? updated
+              : { ...state.rules[index], enabled: next };
+        }
+        renderRules();
         loadStatsQuietly();
       })
       .catch((err) => {
-        button.disabled = false;
         toast(err.message, 'error');
+        // The state was not changed. Re-render to restore the switch.
+        renderRules();
       });
   }
+}
+
+function setRuleSwitchState(button, enabled) {
+  button.classList.toggle('is-on', enabled);
+  button.setAttribute('aria-checked', String(enabled));
+  button.setAttribute('aria-label', enabled ? '停用规则' : '启用规则');
 }
 
 const RULE_MODE_WARNING = [
@@ -1480,7 +1498,7 @@ function openRuleModal(rule = null) {
                 );
               }
             }
-            await loadRules(state.viewSeq);
+            await loadRules(state.viewSeq, true);
             loadStatsQuietly();
             return true;
           } catch (err) {

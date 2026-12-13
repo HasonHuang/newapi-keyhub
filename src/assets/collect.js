@@ -2366,6 +2366,10 @@ async function mountBatchDetail(root, id, options = {}) {
     batch.schedule_id === null || batch.schedule_id === undefined
       ? null
       : detailSchedules.find((item) => item.id === batch.schedule_id) || null;
+  // Capture the position after the request but before the old content is
+  // removed. Reading scrollY after clearing the root forces layout and
+  // clamps the position to the top.
+  const scrollY = window.scrollY;
   root.replaceChildren();
 
   const toolbar = collectEl('div', 'toolbar');
@@ -2460,9 +2464,6 @@ async function mountBatchDetail(root, id, options = {}) {
   }
   jobsPanel.append(jobList);
 
-  // Capture the position after the request. The user can scroll while the
-  // request is in flight. Restoring the old position would move the page back.
-  const scrollY = window.scrollY;
   root.replaceChildren(toolbar, infoPanel, actionBar, jobsPanel);
   const restoreScroll = () => {
     const html = document.documentElement;
