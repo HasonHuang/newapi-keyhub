@@ -194,12 +194,17 @@ pub fn apply_result(
         .iter()
         .filter(|item| item.status == ItemStatus::Failed)
         .find_map(|item| item.error_code.clone());
-    db.set_collect_client_result(
-        client.id,
-        job_status == JobStatus::Succeeded,
-        failed_error.as_deref(),
-        now_ms,
-    )?;
+    // A waiting result is partial only because the client has not reported a
+    // subscription yet. Do not record a client failure or clear its previous
+    // success and error state.
+    if !waiting {
+        db.set_collect_client_result(
+            client.id,
+            job_status == JobStatus::Succeeded,
+            failed_error.as_deref(),
+            now_ms,
+        )?;
+    }
 
     let success = count_status(&items, ItemStatus::Success);
     let failed = count_status(&items, ItemStatus::Failed);
@@ -853,6 +858,41 @@ mod tests {
         assert_eq!(stored.last_success_ms, Some(6_000));
         assert_eq!(stored.last_error_code, None);
         assert_eq!(stored.last_error, None);
+    }
+
+    #[test]
+    fn waiting_result_keeps_previous_client_success() {
+        let (state, db, client) = new_state();
+        enable_subscription(&db, client.id, "a", &["m"]);
+        let first = new_batch(&db, vec![client.id], 1_000);
+        let first_job = deliver_job(&db, first.batch.id, client.id, &["a"], 1_001);
+        apply_result(
+            &state,
+            &client,
+            &result_request(&first_job.job_uid, vec![ok_item("a", "sk-1")]),
+            2_000,
+        )
+        .unwrap();
+        let stored = db.collect_client(client.id).unwrap().unwrap();
+        assert_eq!(stored.last_success_ms, Some(2_000));
+
+        // The second job asks for a and b. The client reports only a, so the
+        // job stays waiting for b. This is not a client failure.
+        enable_subscription(&db, client.id, "b", &["m"]);
+        let second = new_batch(&db, vec![client.id], 3_000);
+        let second_job = deliver_job(&db, second.batch.id, client.id, &["a"], 3_001);
+        let applied = apply_result(
+            &state,
+            &client,
+            &result_request(&second_job.job_uid, vec![ok_item("a", "sk-2")]),
+            4_000,
+        )
+        .unwrap();
+        assert_eq!(applied.job_status, JobStatus::Partial);
+
+        let stored = db.collect_client(client.id).unwrap().unwrap();
+        assert_eq!(stored.last_success_ms, Some(2_000));
+        assert_eq!(stored.last_error_code, None);
     }
 
     #[test]

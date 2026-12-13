@@ -457,7 +457,7 @@ assert_rc "9 send 401" 3 "$RC"
 assert_stderr_contains "9 send 401 message" "authentication failed"
 assert_file_contains "9 send body exists" "$CAPTURE_DIR/send.body" "\"subscription\":\"cli_a/claude\",\"status\":\"ok\""
 
-# 9b. 400 on send -> exit 2 with the server reason.
+# 9b. 400 on send -> exit 4 with the server reason. The loop keeps running.
 start_case
 cat > "$SCRIPTS_DIR/claude.sh" <<'EOF'
 #!/bin/sh
@@ -468,10 +468,10 @@ FAKE_SEND_HTTP_CODE_VALUE=400
 FAKE_SEND_RESPONSE_VALUE='{"protocol":2,"error":"job_expired"}'
 FAKE_POLL_RESPONSE_VALUE='{"protocol":2,"action":"collect","batch_id":11,"job_uid":"job_send_400","budget_ms":5000,"deadline_ms":9999999999999,"subscriptions":[{"name":"cli_a/claude","timeout_ms":5000}]}'
 run_agent
-assert_rc "9b send 400" 2 "$RC"
+assert_rc "9b send 400" 4 "$RC"
 assert_stderr_contains "9b send 400 reason" "server rejected the request: job_expired"
 
-# 9c. 413 on send -> exit 2.
+# 9c. 413 on send -> exit 4.
 start_case
 cat > "$SCRIPTS_DIR/claude.sh" <<'EOF'
 #!/bin/sh
@@ -482,7 +482,7 @@ FAKE_SEND_HTTP_CODE_VALUE=413
 FAKE_SEND_RESPONSE_VALUE='{"protocol":2,"error":"bad_request"}'
 FAKE_POLL_RESPONSE_VALUE='{"protocol":2,"action":"collect","batch_id":11,"job_uid":"job_send_413","budget_ms":5000,"deadline_ms":9999999999999,"subscriptions":[{"name":"cli_a/claude","timeout_ms":5000}]}'
 run_agent
-assert_rc "9c send 413" 2 "$RC"
+assert_rc "9c send 413" 4 "$RC"
 assert_stderr_contains "9c send 413 reason" "server rejected the request: bad_request"
 
 # 10. curl exit 28 -> exit 5.

@@ -927,13 +927,15 @@ impl Db {
                         } else {
                             JobStatus::Partial
                         };
+                        let error_code = (!matches!(final_status, JobStatus::Succeeded))
+                            .then_some("result_timeout");
                         tx.execute(
                             "UPDATE collect_jobs
                                 SET status = ?2,
-                                    error_code = 'result_timeout',
-                                    finished_at_ms = ?3
+                                    error_code = ?3,
+                                    finished_at_ms = ?4
                               WHERE id = ?1",
-                            params![job_id, final_status.as_str(), now_ms],
+                            params![job_id, final_status.as_str(), error_code, now_ms],
                         )?;
                     } else {
                         tx.execute(
@@ -1000,13 +1002,15 @@ impl Db {
                 } else {
                     JobStatus::Failed
                 };
+                let error_code =
+                    (!matches!(status, JobStatus::Succeeded)).then_some("server_restart");
                 tx.execute(
                     "UPDATE collect_jobs
                         SET status = ?2,
-                            error_code = 'server_restart',
-                            finished_at_ms = ?3
+                            error_code = ?3,
+                            finished_at_ms = ?4
                       WHERE id = ?1",
-                    params![job_id, status.as_str(), now_ms],
+                    params![job_id, status.as_str(), error_code, now_ms],
                 )?;
             }
             tx.commit()?;

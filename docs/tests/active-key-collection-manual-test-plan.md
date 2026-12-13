@@ -2,10 +2,10 @@
 
 | 项目 | 值 |
 | --- | --- |
-| 分支 | `worktree-feat+active-key-collection` |
+| 分支 | `client` |
 | 合并基线 | `main@447ae3d` + merge `9ea0e12` |
-| 适用版本 | 0.5.1 |
-| 文档日期 | 2026-12-05 |
+| 适用版本 | 0.9.2 |
+| 文档日期 | 2026-12-13 |
 | 测试类型 | 手动端到端测试 |
 
 ## 1. 目的
@@ -30,7 +30,7 @@
 
 - 客户端拉取式主动采集。
 - 采集客户端、订阅、批次的管理台界面。
-- 行文本协议 `PROTOCOL 1`。
+- JSON 协议 `protocol 2`。
 - 批次推送与现有授权、预览、推送流程的衔接。
 - 数据库 v3 到 v4 迁移后的基本检查。
 
@@ -49,22 +49,22 @@
 | 项目 | 行为 |
 | --- | --- |
 | 传输方向 | 客户端向服务端发起请求。服务端不连接客户端。 |
-| 协议 | 行文本。请求和响应以 `PROTOCOL 1` 开头，以 `END` 结尾。版本不符返回 HTTP 426。 |
-| 长轮询 | 客户端 `POLL <ms>`。服务端最多等待 `poll_timeout_ms`。默认 25 秒。 |
-| Agent 接口 | `POST /api/agent/v1/events` 和 `POST /api/agent/v1/send`。 |
+| 协议 | JSON。请求和响应使用 `"protocol":2`。版本不符返回 HTTP 426。 |
+| 长轮询 | 客户端发送 `{"protocol":2,"action":"poll","timeout_ms":<ms>}`。服务端最多等待 `poll_timeout_ms`。默认 25 秒。 |
+| Agent 接口 | `POST /api/agent/v1/events`、`POST /api/agent/v1/send` 和 `POST /api/agent/v1/report`。 |
 | 功能关闭 | Agent 接口返回 HTTP 404。 |
 | 认证 | 错误或已吊销令牌返回 401。已停用客户端返回 403。 |
 | 订阅 | 客户端上报后，订阅默认停用。启用订阅时必须设置 models。 |
-| 订阅归属 | 入库订阅固定为 `<client_slug>/<subscription_key>`。 |
-| 模型权威 | 服务端订阅 models 是权威值。客户端 MODELS 只更新 `reported_models`。不一致时写 `models_mismatch` 事件。 |
+| 订阅归属 | 入库订阅固定为 `<client_slug>/<subscription_name>`。 |
+| 模型权威 | 服务端订阅 models 是权威值。客户端结果不携带 models。 |
 | 批次跳过 | 跳过 disabled、revoked、busy、no_subscriptions、not_found 的客户端。 |
 | Key 保留 | 同一订阅只保留一个 active Key。旧 Key 作废并保留历史。 |
 | 结果幂等 | 重复提交同一结果不重复 ingest。 |
 | 审计 | 事件和批次明细不保存完整 Key。任务项只保存 8 字符指纹。 |
 | 推送 | 批次 `success` 可直接推送。`partial` 必须提交 `confirm_partial=true`。 |
 | 推送范围 | 批次推送复用全局推送。推送当前全部 active Key，不按批次过滤。 |
-| 限流 | 批次创建每分钟 10 次。轮询每分钟 20 次。 |
-| 请求体上限 | 轮询 8 KiB。结果 128 KiB。超限返回 413。 |
+| 限流 | 批次创建每分钟 10 次。轮询每分钟 20 次。直接上报每分钟 60 次。 |
+| 请求体上限 | 轮询和上报 8 KiB。结果 128 KiB。超限返回 413。 |
 
 ## 4. 测试环境
 
@@ -106,9 +106,10 @@
 | NewAPI 令牌 | `local-test-credential` |
 | 客户端 A slug | `anthropic` |
 | 客户端 A 名称 | `Anthropic` |
-| 客户端 A 订阅 | `console` |
+| 客户端 A 订阅 | `anthropic/console`（本地简称 `console`） |
 | 客户端 B slug | `cli_b` |
 | 客户端 B 名称 | `Linux box` |
+| 客户端 B 订阅 | `cli_b/console` |
 | 订阅 Key 1 | `sk-live-1` |
 | 订阅 Key 2 | `sk-live-2` |
 | 服务端 models | `claude-sonnet-4-5` |
@@ -224,18 +225,15 @@ curl -s -X PUT "$BASE/api/admin/settings" \
 ### P5. 准备客户端本地目录
 
 ```sh
-mkdir -p "$WORK/client/subscriptions.d"
-chmod 700 "$WORK/client" "$WORK/client/subscriptions.d"
+mkdir -p "$WORK/client/scripts"
+chmod 700 "$WORK/client" "$WORK/client/scripts"
 cat > "$WORK/client/agent.env" <<EOF
 KEYHUB_URL=http://127.0.0.1:18080
 KEYHUB_TOKEN_FILE=$WORK/client/agent.token
 POLL_TIMEOUT_MS=5000
 HTTP_TIMEOUT_SECS=10
-SUBSCRIPTION_TIMEOUT_SECS=5
-MAX_SUBSCRIPTIONS_PER_JOB=8
-LOCK_DIR=$WORK/client/run.lock
-SUBSCRIPTIONS_DIR=$WORK/client/subscriptions.d
-ENV_SUBSCRIPTIONS=""
+KEYHUB_SUBSCRIPTIONS='anthropic/console=$WORK/client/scripts/console.sh'
+KEYHUB_HOME=$WORK/client/home
 RUN_BUDGET_SECS=120
 EOF
 chmod 600 "$WORK/client/agent.env"
@@ -244,21 +242,21 @@ chmod 600 "$WORK/client/agent.env"
 创建订阅脚本：
 
 ```sh
-cat > "$WORK/client/subscriptions.d/console.sh" <<'EOF'
+cat > "$WORK/client/scripts/console.sh" <<'EOF'
 #!/bin/sh
 set -eu
 printf '%s\n' "sk-live-1"
-printf '%s\n' "claude-sonnet-4-5"
 EOF
-chmod 700 "$WORK/client/subscriptions.d/console.sh"
+chmod 700 "$WORK/client/scripts/console.sh"
 ```
 
 说明：
 
 - 脚本属于当前用户。
 - 权限为 `0700`。
-- 第一行输出 Key。
-- 第二行输出 models。
+- 第一行输出 Key。客户端只读取第一行。
+- models 由服务端订阅设置决定。客户端不上报 models。
+- 订阅名必须是完整名称，前缀等于客户端 slug。
 
 ## 7. 测试用例
 
@@ -290,8 +288,8 @@ curl -s "$BASE/api/admin/collect/settings" \
 curl -s -o "$WORK/ac01.body" -w '%{http_code}' \
   -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer any-token" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0}'
 ```
 
 预期结果：
@@ -429,24 +427,24 @@ export CLIENT_TOKEN=$(printf '%s' "$ROTATE_JSON" | python3 -c 'import json,sys; 
 printf '%s\n' "$CLIENT_TOKEN" > "$WORK/client/agent.token"
 ```
 
-4. 用旧令牌调用 `CHECK`。
+4. 用旧令牌调用 `check`。
 
 ```sh
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $OLD_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nCHECK\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"check"}'
 ```
 
-5. 用新令牌调用 `CHECK`。
+5. 用新令牌调用 `check`。
 
 预期结果：
 
 - 修改返回 200。名称已更新。
 - PATCH 设置 `revoked` 返回 400。提示使用吊销接口。
 - 轮换返回新令牌。新令牌不同于旧令牌。
-- 旧令牌返回 401 和 `ERROR unauthorized`。
-- 新令牌返回 200 和 `OK anthropic active`。
+- 旧令牌返回 401 和 `{"protocol":2,"error":"unauthorized"}`。
+- 新令牌返回 200 和 `{"protocol":2,"action":"check","client":{"slug":"anthropic","status":"active"},"subscriptions":[...]}`。
 
 ### AC-05 客户端本地检查
 
@@ -491,8 +489,9 @@ echo "exit=$?"
 
 ```text
 client: anthropic active
-subscription console: available (local: script)
-token file: ok
+subscription anthropic/console: available (local: script)
+token: file
+dependencies: ok
 config: ok
 ```
 
@@ -509,18 +508,20 @@ config: ok
 
 1. 再次运行 `check`，让服务端记录订阅。
 
-2. 查询订阅。
+2. 查询订阅，并保存订阅 ID。
 
 ```sh
 curl -s "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions" \
   -H "Authorization: Bearer $ADMIN" | python3 -m json.tool
+export SUB_ID=$(curl -s "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions" \
+  -H "Authorization: Bearer $ADMIN" | python3 -c 'import json,sys; print(next(s["id"] for s in json.load(sys.stdin)["data"] if s["name"]=="anthropic/console"))')
 ```
 
 3. 启用订阅，不设置 models。
 
 ```sh
 curl -s -w '\nHTTP %{http_code}\n' -X PUT \
-  "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/console" \
+  "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/$SUB_ID" \
   -H "Authorization: Bearer $ADMIN" \
   -H 'Content-Type: application/json' \
   -d '{"enabled":true}'
@@ -529,29 +530,19 @@ curl -s -w '\nHTTP %{http_code}\n' -X PUT \
 4. 启用订阅并设置 models。
 
 ```sh
-curl -s -X PUT "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/console" \
+curl -s -X PUT "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/$SUB_ID" \
   -H "Authorization: Bearer $ADMIN" \
   -H 'Content-Type: application/json' \
   -d '{"enabled":true,"models":[" claude-sonnet-4-5 ","claude-sonnet-4-5"]}'
 ```
 
-5. 设置非法 ingest_subscription。
-
-```sh
-curl -s -w '\nHTTP %{http_code}\n' -X PUT \
-  "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/console" \
-  -H "Authorization: Bearer $ADMIN" \
-  -H 'Content-Type: application/json' \
-  -d '{"ingest_subscription":"other/console"}'
-```
+5. 再次查询订阅。
 
 预期结果：
 
-- 订阅存在。`subscription_key=console`。`enabled=false`。`available=true`。
-- `ingest_subscription=anthropic/console`。
+- 订阅存在。`name=anthropic/console`。`enabled=false`。`available=true`。
 - 不设置 models 的启用返回 400。订阅仍为停用。
 - 合法启用返回 200。models 为 `["claude-sonnet-4-5"]`。重复值被去除，空白被去除。
-- 非法 `ingest_subscription` 返回 400。已保存的 `ingest_subscription` 不变。
 
 ### AC-07 创建批次成功
 
@@ -595,7 +586,7 @@ curl -s "$BASE/api/admin/collect/batches/$BATCH_ID" \
 
 前置：
 
-- 客户端 A 有启用的订阅 `console`。
+- 客户端 A 有启用的订阅 `anthropic/console`。
 - 客户端 A 有一个 `queued` 批次。
 
 步骤：
@@ -673,8 +664,8 @@ export CLIENT_B_TOKEN=$(printf '%s' "$CLIENT_B_JSON" | python3 -c 'import json,s
 ```sh
 curl -s -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_B_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS console\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["cli_b/console"]}'
 ```
 
 步骤：
@@ -827,7 +818,7 @@ KEYHUB_AGENT_ENV="$WORK/client/agent.env" sh client/keyhub-collect.sh run
 ```sh
 export JOB_UID=$(curl -s "$BASE/api/admin/collect/batches/$BATCH_ID" \
   -H "Authorization: Bearer $ADMIN" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["jobs"][0]["job"]["job_uid"])')
-printf 'PROTOCOL 1\nRESULT %s\nITEM console OK\nKEY\tsk-live-1\nMODELS\tclaude-sonnet-4-5\nEND\n' "$JOB_UID" > "$WORK/result.body"
+printf '{"protocol":2,"job_uid":"%s","items":[{"subscription":"anthropic/console","status":"ok","key":"%s"}]}' "$JOB_UID" "sk-live-1" > "$WORK/result.body"
 ```
 
 2. 再次提交同一结果。
@@ -835,7 +826,7 @@ printf 'PROTOCOL 1\nRESULT %s\nITEM console OK\nKEY\tsk-live-1\nMODELS\tclaude-s
 ```sh
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
+  -H 'Content-Type: application/json' \
   --data-binary @"$WORK/result.body"
 ```
 
@@ -852,17 +843,17 @@ curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
 
 目的：确认客户端上报订阅错误。
 
-准备：为每个子用例创建一个订阅脚本。脚本文件名就是订阅 key。权限为 `0700`。
+准备：为每个子用例创建一个订阅脚本，并在 `agent.env` 的 `KEYHUB_SUBSCRIPTIONS` 中添加 `anthropic/<订阅名>=<脚本路径>`。脚本权限为 `0700`。
 
 | 子用例 | 脚本行为 | 期望结果项 |
 | --- | --- | --- |
-| 命令失败 | `exit 1` | `ERROR command_failed` |
-| 格式错误 | 输出 3 行非空内容 | `ERROR multiple_keys` |
-| 格式错误 | 第二行 models 含空项 | `ERROR bad_format` |
-| 超时 | `sleep 10` | `ERROR timeout` |
-| 无权限 | 权限 `0755` | `ERROR permission_denied` |
-| 命令不存在 | `exit 127` | `ERROR not_found` |
-| 输出过大 | 输出超过 4 KiB | `ERROR too_large` |
+| 命令失败 | `exit 1` | `command_failed` |
+| 格式错误 | 输出 3 行非空内容 | `multiple_keys` |
+| 格式错误 | `exit 2` | `bad_format` |
+| 超时 | `sleep 10` | `timeout` |
+| 无权限 | 权限 `0755` | `permission_denied` |
+| 命令不存在 | `exit 127` | `not_found` |
+| 输出过大 | 输出超过 4 KiB | `too_large` |
 
 步骤：
 
@@ -870,10 +861,10 @@ curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
 2. 创建批次。
 3. 运行客户端。
 4. 查看批次详情和结果项。
-5. 停用该订阅。只保留 `console` 为启用状态。
+5. 停用该订阅。只保留 `anthropic/console` 为启用状态。
 
 ```sh
-curl -s -X PUT "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/<subscription_key>" \
+curl -s -X PUT "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/<subscription_id>" \
   -H "Authorization: Bearer $ADMIN" \
   -H 'Content-Type: application/json' \
   -d '{"enabled":false}'
@@ -887,35 +878,11 @@ curl -s -X PUT "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions/<subscr
 - 批次状态为 `failed` 或 `partial`。
 - 服务端不写入失败订阅的 Key。
 
-### AC-15 模型不一致事件
+### AC-15 客户端不再上报 models
 
 目的：确认服务端模型权威。
 
-准备：
-
-- 服务端订阅 models 为 `claude-sonnet-4-5`。
-- 把订阅脚本第二行改为 `claude-opus-4-1`。
-
-步骤：
-
-1. 创建批次并运行客户端。
-2. 查看订阅列表和审计事件。
-
-```sh
-curl -s "$BASE/api/admin/collect/clients/$CLIENT_ID/subscriptions" \
-  -H "Authorization: Bearer $ADMIN" | python3 -m json.tool
-curl -s "$BASE/api/admin/collect/events?limit=50" \
-  -H "Authorization: Bearer $ADMIN" | python3 -m json.tool
-```
-
-预期结果：
-
-- Key 的 models 仍是服务端值 `claude-sonnet-4-5`。
-- 订阅的 `reported_models` 为 `["claude-opus-4-1"]`。
-- 出现 `models_mismatch` 事件。级别为警告。
-- 结果项仍成功。
-
-测试后把脚本第二行改回 `claude-sonnet-4-5`。
+说明：当前客户端结果只包含订阅名、状态和 Key，不上报 models。服务端订阅的 models 决定 Key 的模型。AC-08 已检查 Key 的 models 等于服务端值。此用例不再单独执行。
 
 ### AC-16 跨客户端结果被拒绝
 
@@ -939,8 +906,8 @@ AC16_BATCH=$(curl -s -X POST "$BASE/api/admin/collect/batches" \
 export AC16_BATCH_ID=$(printf '%s' "$AC16_BATCH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["batch"]["id"])')
 curl -s -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS console\nEND\n' > "$WORK/ac16-poll.txt"
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["anthropic/console"]}' > "$WORK/ac16-poll.txt"
 cat "$WORK/ac16-poll.txt"
 ```
 
@@ -949,11 +916,11 @@ cat "$WORK/ac16-poll.txt"
 3. 用客户端 B 的令牌提交该结果。
 
 ```sh
-export JOB_UID_B=$(awk '/^COLLECT / {print $3}' "$WORK/ac16-poll.txt")
-printf 'PROTOCOL 1\nRESULT %s\nITEM console OK\nKEY\tsk-live-2\nMODELS\tclaude-sonnet-4-5\nEND\n' "$JOB_UID_B" > "$WORK/ac16-result.body"
+export JOB_UID_B=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["job_uid"])' "$WORK/ac16-poll.txt")
+printf '{"protocol":2,"job_uid":"%s","items":[{"subscription":"anthropic/console","status":"ok","key":"sk-live-2"}]}' "$JOB_UID_B" > "$WORK/ac16-result.body"
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
   -H "Authorization: Bearer $CLIENT_B_TOKEN" \
-  -H 'Content-Type: text/plain' \
+  -H 'Content-Type: application/json' \
   --data-binary @"$WORK/ac16-result.body"
 ```
 
@@ -968,10 +935,10 @@ curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
 4. 用客户端 A 的令牌提交合法结果，让该 job 完成。Key 仍为 `sk-live-1`。
 
 ```sh
-printf 'PROTOCOL 1\nRESULT %s\nITEM console OK\nKEY\tsk-live-1\nMODELS\tclaude-sonnet-4-5\nEND\n' "$JOB_UID_B" > "$WORK/ac16-cleanup.body"
+printf '{"protocol":2,"job_uid":"%s","items":[{"subscription":"anthropic/console","status":"ok","key":"%s"}]}' "$JOB_UID_B" "sk-live-1" > "$WORK/ac16-cleanup.body"
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
+  -H 'Content-Type: application/json' \
   --data-binary @"$WORK/ac16-cleanup.body"
 ```
 
@@ -1114,34 +1081,33 @@ cat "$WORK/newapi-puts.log"
 1. 为客户端 B 创建独立配置目录。订阅脚本返回失败。
 
 ```sh
-mkdir -p "$WORK/client-b/subscriptions.d"
-chmod 700 "$WORK/client-b" "$WORK/client-b/subscriptions.d"
+mkdir -p "$WORK/client-b/scripts"
+chmod 700 "$WORK/client-b" "$WORK/client-b/scripts"
 cat > "$WORK/client-b/agent.env" <<EOF
 KEYHUB_URL=http://127.0.0.1:18080
 KEYHUB_TOKEN_FILE=$WORK/client-b/agent.token
 POLL_TIMEOUT_MS=5000
 HTTP_TIMEOUT_SECS=10
-SUBSCRIPTION_TIMEOUT_SECS=5
-MAX_SUBSCRIPTIONS_PER_JOB=8
-LOCK_DIR=$WORK/client-b/run.lock
-SUBSCRIPTIONS_DIR=$WORK/client-b/subscriptions.d
-ENV_SUBSCRIPTIONS=""
+KEYHUB_SUBSCRIPTIONS='cli_b/console=$WORK/client-b/scripts/console.sh'
+KEYHUB_HOME=$WORK/client-b/home
 RUN_BUDGET_SECS=120
 EOF
 printf '%s\n' "$CLIENT_B_TOKEN" > "$WORK/client-b/agent.token"
 chmod 600 "$WORK/client-b/agent.env" "$WORK/client-b/agent.token"
-cat > "$WORK/client-b/subscriptions.d/console.sh" <<'EOF'
+cat > "$WORK/client-b/scripts/console.sh" <<'EOF'
 #!/bin/sh
 exit 1
 EOF
-chmod 700 "$WORK/client-b/subscriptions.d/console.sh"
+chmod 700 "$WORK/client-b/scripts/console.sh"
 ```
 
 2. 让客户端 B 上报订阅，并启用订阅。
 
 ```sh
 KEYHUB_AGENT_ENV="$WORK/client-b/agent.env" sh client/keyhub-collect.sh check
-curl -s -X PUT "$BASE/api/admin/collect/clients/$CLIENT_B_ID/subscriptions/console" \
+export CLIENT_B_SUB_ID=$(curl -s "$BASE/api/admin/collect/clients/$CLIENT_B_ID/subscriptions" \
+  -H "Authorization: Bearer $ADMIN" | python3 -c 'import json,sys; print(next(s["id"] for s in json.load(sys.stdin)["data"] if s["name"]=="cli_b/console"))')
+curl -s -X PUT "$BASE/api/admin/collect/clients/$CLIENT_B_ID/subscriptions/$CLIENT_B_SUB_ID" \
   -H "Authorization: Bearer $ADMIN" \
   -H 'Content-Type: application/json' \
   -d '{"enabled":true,"models":["claude-sonnet-4-5"]}'
@@ -1233,13 +1199,12 @@ curl -s "$BASE/api/admin/collect/batches/$CHILD_BATCH_ID" \
 3. 把客户端 B 的订阅脚本改为成功。运行客户端 B，完成子批次。
 
 ```sh
-cat > "$WORK/client-b/subscriptions.d/console.sh" <<'EOF'
+cat > "$WORK/client-b/scripts/console.sh" <<'EOF'
 #!/bin/sh
 set -eu
 printf '%s\n' "sk-live-2"
-printf '%s\n' "claude-sonnet-4-5"
 EOF
-chmod 700 "$WORK/client-b/subscriptions.d/console.sh"
+chmod 700 "$WORK/client-b/scripts/console.sh"
 KEYHUB_AGENT_ENV="$WORK/client-b/agent.env" sh client/keyhub-collect.sh run
 echo "B exit=$?"
 ```
@@ -1396,8 +1361,8 @@ export BATCH_ID=$(printf '%s' "$BATCH_JSON" | python3 -c 'import json,sys; print
 ```sh
 curl -s -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS console\nEND\n' > "$WORK/ac23-poll.txt"
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["anthropic/console"]}' > "$WORK/ac23-poll.txt"
 cat "$WORK/ac23-poll.txt"
 ```
 
@@ -1427,25 +1392,26 @@ sleep 1
 
 | 编号 | 请求 | 期望 |
 | --- | --- | --- |
-| AC-24a | 无令牌 `POST /api/agent/v1/events` | 401，`ERROR unauthorized` |
-| AC-24b | 错误令牌 | 401，`ERROR unauthorized` |
-| AC-24c | 已吊销客户端令牌 | 401，`ERROR unauthorized` |
-| AC-24d | 已停用客户端令牌 | 403，`ERROR disabled` |
-| AC-24e | `PROTOCOL 2` | 426，`ERROR protocol_unsupported` |
-| AC-24f | 请求体为 `nope` | 400，`ERROR bad_request` |
-| AC-24g | 轮询请求体超过 8 KiB | 413，`ERROR bad_request` |
-| AC-24h | 结果请求体超过 128 KiB | 413，`ERROR bad_request` |
-| AC-24i | 同一客户端同时两个轮询 | 第二个返回 409，`ERROR already_polling` |
-| AC-24j | 一分钟内第 21 次轮询 | 429，`ERROR bad_request` |
-| AC-24k | 提交未知订阅的结果 | 400，`ERROR unexpected_subscription` |
+| AC-24a | 无令牌 `POST /api/agent/v1/events` | 401，JSON 错误码 `unauthorized` |
+| AC-24b | 错误令牌 | 401，JSON 错误码 `unauthorized` |
+| AC-24c | 已吊销客户端令牌 | 401，JSON 错误码 `unauthorized` |
+| AC-24d | 已停用客户端令牌 | 403，JSON 错误码 `disabled` |
+| AC-24e | 请求使用 `protocol:1` | 426，JSON 错误码 `protocol_unsupported` |
+| AC-24f | 请求体为 `nope` | 400，JSON 错误码 `bad_request` |
+| AC-24g | 轮询请求体超过 8 KiB | 413，JSON 错误码 `bad_request` |
+| AC-24h | 结果请求体超过 128 KiB | 413，JSON 错误码 `bad_request` |
+| AC-24i | 同一客户端同时两个轮询 | 第二个返回 409，JSON 错误码 `already_polling` |
+| AC-24j | 一分钟内第 21 次轮询 | 429，JSON 错误码 `bad_request` |
+| AC-24k | 提交未知订阅的结果 | 400，JSON 错误码 `unexpected_subscription` |
+| AC-24l | 一分钟内第 61 次直接上报 | 429，JSON 错误码 `bad_request` |
 
 命令示例：
 
 ```sh
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 2\nPOLL 0\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":1,"action":"poll","timeout_ms":0}'
 ```
 
 并发轮询示例：
@@ -1453,14 +1419,14 @@ curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/events" \
 ```sh
 curl -s -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 5000\nEND\n' > "$WORK/poll-a.out" &
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":5000}' > "$WORK/poll-a.out" &
 POLL_PID=$!
 sleep 0.5
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 5000\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":5000}'
 wait "$POLL_PID"
 ```
 
@@ -1472,8 +1438,8 @@ curl -s -X POST "$BASE/api/admin/collect/clients/$CLIENT_B_ID/revoke" \
   -H "Authorization: Bearer $ADMIN"
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_B_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0}'
 
 # AC-24d：停用客户端 A，然后用 A 的令牌请求。完成后重新启用。
 curl -s -X PATCH "$BASE/api/admin/collect/clients/$CLIENT_ID" \
@@ -1482,8 +1448,8 @@ curl -s -X PATCH "$BASE/api/admin/collect/clients/$CLIENT_ID" \
   -d '{"status":"disabled"}'
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0}'
 curl -s -X PATCH "$BASE/api/admin/collect/clients/$CLIENT_ID" \
   -H "Authorization: Bearer $ADMIN" \
   -H 'Content-Type: application/json' \
@@ -1498,13 +1464,13 @@ python3 - "$WORK/ac24-poll.body" <<'PY'
 import sys
 path = sys.argv[1]
 with open(path, "w", encoding="utf-8") as handle:
-    handle.write("PROTOCOL 1\nPOLL 0\n")
+    handle.write('{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["')
     handle.write("x" * 9000)
-    handle.write("\nEND\n")
+    handle.write('"]}')
 PY
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
+  -H 'Content-Type: application/json' \
   --data-binary @"$WORK/ac24-poll.body"
 
 # AC-24h：结果体超过 128 KiB。
@@ -1516,7 +1482,7 @@ with open(path, "w", encoding="utf-8") as handle:
 PY
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
+  -H 'Content-Type: application/json' \
   --data-binary @"$WORK/ac24-send.body"
 ```
 
@@ -1531,20 +1497,20 @@ UNKNOWN_BATCH=$(curl -s -X POST "$BASE/api/admin/collect/batches" \
 UNKNOWN_BATCH_ID=$(printf '%s' "$UNKNOWN_BATCH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["batch"]["id"])')
 curl -s -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS console\nEND\n' > "$WORK/ac24k-poll.txt"
-UNKNOWN_UID=$(awk '/^COLLECT / {print $3}' "$WORK/ac24k-poll.txt")
-printf 'PROTOCOL 1\nRESULT %s\nITEM ghost OK\nKEY\tsk-ghost\nEND\n' "$UNKNOWN_UID" > "$WORK/ac24k.body"
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["anthropic/console"]}' > "$WORK/ac24k-poll.txt"
+UNKNOWN_UID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["job_uid"])' "$WORK/ac24k-poll.txt")
+printf '{"protocol":2,"job_uid":"%s","items":[{"subscription":"anthropic/ghost","status":"ok","key":"sk-ghost"}]}' "$UNKNOWN_UID" > "$WORK/ac24k.body"
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
+  -H 'Content-Type: application/json' \
   --data-binary @"$WORK/ac24k.body"
 
 # 用合法订阅完成该 job，避免留下已投递任务。
-printf 'PROTOCOL 1\nRESULT %s\nITEM console OK\nKEY\tsk-live-1\nMODELS\tclaude-sonnet-4-5\nEND\n' "$UNKNOWN_UID" > "$WORK/ac24k-ok.body"
+printf '{"protocol":2,"job_uid":"%s","items":[{"subscription":"anthropic/console","status":"ok","key":"%s"}]}' "$UNKNOWN_UID" "sk-live-1" > "$WORK/ac24k-ok.body"
 curl -s -w '\nHTTP %{http_code}\n' -X POST "$BASE/api/agent/v1/send" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
+  -H 'Content-Type: application/json' \
   --data-binary @"$WORK/ac24k-ok.body"
 ```
 
@@ -1558,8 +1524,22 @@ for i in $(seq 1 21); do
   code=$(curl -s -o "$WORK/ac24j-$i.out" -w '%{http_code}' \
     -X POST "$BASE/api/agent/v1/events" \
     -H "Authorization: Bearer $CLIENT_TOKEN" \
-    -H 'Content-Type: text/plain' \
-    --data-binary $'PROTOCOL 1\nPOLL 0\nEND\n')
+    -H 'Content-Type: application/json' \
+    -d '{"protocol":2,"action":"poll","timeout_ms":0}')
+  echo "$i $code"
+done
+```
+
+直接上报限流示例：
+
+```sh
+# AC-24l：前 60 次成功，第 61 次返回 429。
+for i in $(seq 1 61); do
+  code=$(curl -s -o "$WORK/ac24l-$i.out" -w '%{http_code}' \
+    -X POST "$BASE/api/agent/v1/report" \
+    -H "Authorization: Bearer $CLIENT_TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d '{"protocol":2,"subscription":"anthropic/console","key":"sk-live-1"}')
   echo "$i $code"
 done
 ```
@@ -1629,19 +1609,19 @@ grep -E "token|token_hash" "$WORK/ac25-clients.json" && echo "LEAK" || echo "cli
 
 预期结果：
 
-- 设置页没有主动采集开关。
+- 设置页有“采集客户端”开关和三个默认值。
 - 客户端列表显示名称、slug、状态、版本、最近上报。
 - 创建后弹出一次性令牌对话框。
 - 关闭创建弹窗后，令牌对话框仍出现。
 - 令牌不能再次查看。
 - 客户端详情显示信息、编辑表单、订阅表格。
-- 订阅表格显示 `subscription_key`、`kind`、可用、启用、`ingest_subscription`、`models`、上报 models。
+- 订阅表格显示完整订阅名、客户端上报状态、可用、启用和 models。
 - 已吊销客户端没有“轮换令牌”和“吊销”按钮。状态选择不可用。
 - 批次页有“新增批次”面板。客户端复选框按状态禁用。
 - 批次创建后显示任务数和跳过数。
-- 批次列表显示批次号、标签、触发方式、状态、计数、时间、推送记录号。
+- 批次列表显示批次号、标签、触发方式、状态、计数、创建时间、开始时间、完成时间和推送记录号。
 - 批次详情在 `queued` 或 `running` 时每 3 秒自动刷新。
-- 批次详情按状态显示“重试失败客户端”“取消批次”“推送到 NewAPI”。
+- 批次详情按状态显示“重试失败客户端”（`failed`、`expired` 或 `partial`）、“取消批次”“推送到 NewAPI”。
 - 推送前显示预览。`partial` 批次显示确认复选框。
 
 ### AC-27 数据库版本
@@ -1817,8 +1797,8 @@ ThreadingHTTPServer(("127.0.0.1", 3900), Handler).serve_forever()
 ```sh
 curl -s -X POST "$BASE/api/agent/v1/events" \
   -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'PROTOCOL 1\nPOLL 0\nSUBSCRIPTIONS console\nEND\n'
+  -H 'Content-Type: application/json' \
+  -d '{"protocol":2,"action":"poll","timeout_ms":0,"subscriptions":["anthropic/console"]}'
 ```
 
 查看批次：

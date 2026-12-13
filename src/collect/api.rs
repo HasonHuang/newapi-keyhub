@@ -28,6 +28,8 @@ const POLL_BODY_LIMIT: usize = 8 * 1024;
 const ROUTER_BODY_LIMIT: usize = 128 * 1024;
 const POLL_RATE_LIMIT: usize = 20;
 const POLL_RATE_WINDOW: Duration = Duration::from_secs(60);
+const REPORT_RATE_LIMIT: usize = 60;
+const REPORT_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Build the agent router. The caller nests it under `/api/agent/v1`.
 pub fn agent_router(state: AppState) -> Router<AppState> {
@@ -362,6 +364,13 @@ async fn handle_report(
         Ok(request) => request,
         Err(error) => return Ok(protocol_error(parse_status(error.code), error.code)),
     };
+
+    if !state
+        .collect_hub
+        .allow_report(client.id, REPORT_RATE_LIMIT, REPORT_RATE_WINDOW)
+    {
+        return Ok(protocol_error(StatusCode::TOO_MANY_REQUESTS, "bad_request"));
+    }
 
     let now = crate::now_ms();
     state.db.touch_collect_client_seen(client.id, now)?;
@@ -1028,6 +1037,23 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
         }
         let (status, _, body) = call(&app, EVENTS, Some(&token), &poll).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body_json(&body)["error"], "bad_request");
+    }
+
+    #[tokio::test]
+    async fn report_rate_limit_returns_429() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_subscription(&db, client_id, "a");
+        let app = crate::api::router(state);
+        let body = report_body("cli_a/a", "sk-1");
+
+        for _ in 0..REPORT_RATE_LIMIT {
+            let (status, _, _) = call(&app, REPORT, Some(&token), &body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _, body) = call(&app, REPORT, Some(&token), &body).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body_json(&body)["error"], "bad_request");
     }

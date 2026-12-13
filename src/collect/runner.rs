@@ -660,6 +660,32 @@ mod tests {
     }
 
     #[test]
+    fn expire_marks_all_success_items_as_succeeded_without_error() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "a");
+        let creation = make_batch(&db, vec![client], &settings, 0);
+        let job_id = creation.jobs[0].id;
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
+            .unwrap()
+            .expect("the job must be delivered");
+        set_job_item_success(&db, job_id, "cli_a/a", 1_500);
+
+        let batch_ids = expire_jobs(&db, &settings, 190_000).unwrap();
+
+        assert_eq!(batch_ids, vec![creation.batch.id]);
+        let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Succeeded);
+        assert_eq!(jobs[0].error_code, None);
+        assert_eq!(jobs[0].finished_at_ms, Some(190_000));
+
+        let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Success);
+        assert_eq!(batch.note, None);
+    }
+
+    #[test]
     fn recover_orphans_fails_delivered_recomputes_batch_and_keeps_queued() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
@@ -724,6 +750,32 @@ mod tests {
 
         let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
         assert_eq!(batch.status, BatchStatus::Partial);
+    }
+
+    #[test]
+    fn recover_marks_all_success_items_as_succeeded_without_error() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "a");
+        let creation = make_batch(&db, vec![client], &settings, 0);
+        let job_id = creation.jobs[0].id;
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
+            .unwrap()
+            .expect("the job must be delivered");
+        set_job_item_success(&db, job_id, "cli_a/a", 1_500);
+
+        let batch_ids = recover_orphans(&db, &settings, 2_000).unwrap();
+
+        assert_eq!(batch_ids, vec![creation.batch.id]);
+        let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Succeeded);
+        assert_eq!(jobs[0].error_code, None);
+        assert_eq!(jobs[0].finished_at_ms, Some(2_000));
+
+        let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Success);
+        assert_eq!(batch.note, None);
     }
 
     #[test]

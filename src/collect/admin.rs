@@ -20,7 +20,7 @@ use crate::collect::batch::{
 };
 use crate::collect::model::{
     BatchStatus, ClientStatus, CollectBatch, CollectBatchSchedule, CollectClient, CollectJob,
-    CollectJobItem, CollectSubscription, CollectTrigger, JobStatus, NewCollectEvent,
+    CollectJobItem, CollectSubscription, CollectTrigger, ItemStatus, JobStatus, NewCollectEvent,
 };
 use crate::collect::scheduler::{FireError, fire_schedule, next_run};
 use crate::collect::settings::CollectSettings;
@@ -830,13 +830,18 @@ async fn retry_collect_batch(
         .map_err(ApiError::internal)?;
     let retryable: HashSet<i64> = jobs
         .iter()
-        .filter(|job| matches!(job.status, JobStatus::Failed | JobStatus::Expired))
+        .filter(|job| {
+            matches!(
+                job.status,
+                JobStatus::Failed | JobStatus::Expired | JobStatus::Partial
+            )
+        })
         .map(|job| job.client_id)
         .collect();
     if retryable.is_empty() {
         return Err(ApiError::conflict(
             "no_retryable_clients",
-            "The batch has no failed or expired clients.",
+            "The batch has no failed, partial, or expired clients.",
         ));
     }
     let client_ids: Vec<i64> = state
@@ -846,12 +851,30 @@ async fn retry_collect_batch(
         .into_iter()
         .filter(|client_id| retryable.contains(client_id))
         .collect();
-    let retry_subscriptions: std::collections::BTreeSet<String> = jobs
-        .iter()
-        .filter(|job| retryable.contains(&job.client_id))
-        .flat_map(|job| job.requested_subscriptions.iter())
-        .map(|subscription| subscription.name.clone())
-        .collect();
+    // A partial job keeps its successful subscriptions. Retry only the
+    // subscriptions that did not succeed.
+    let mut retry_subscriptions: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for job in jobs.iter().filter(|job| retryable.contains(&job.client_id)) {
+        if job.status == JobStatus::Partial {
+            let items = state
+                .db
+                .collect_job_items(job.id)
+                .map_err(ApiError::internal)?;
+            for subscription in &job.requested_subscriptions {
+                let succeeded = items.iter().any(|item| {
+                    item.name == subscription.name && item.status == ItemStatus::Success
+                });
+                if !succeeded {
+                    retry_subscriptions.insert(subscription.name.clone());
+                }
+            }
+        } else {
+            for subscription in &job.requested_subscriptions {
+                retry_subscriptions.insert(subscription.name.clone());
+            }
+        }
+    }
     let subscription_names =
         (!retry_subscriptions.is_empty()).then(|| retry_subscriptions.into_iter().collect());
     check_batch_rate_limit(&state)?;
@@ -1436,7 +1459,7 @@ mod tests {
         BatchCreation, BatchOverrides, NewBatch, create_batch, recompute_batch,
     };
     use crate::collect::model::{
-        BatchStatus, CollectTrigger, JobStatus, NewCollectEvent, RequestedSubscription,
+        BatchStatus, CollectTrigger, ItemStatus, JobStatus, NewCollectEvent, RequestedSubscription,
     };
     use crate::collect::settings::CollectSettings;
     use crate::collect::subscription::CollectSubscriptionPatch;
@@ -2461,6 +2484,64 @@ mod tests {
             .expect("batch_retried event must exist");
         assert_eq!(retried.batch_id, child["id"].as_i64());
         assert_eq!(retried.detail, format!("parent={}", creation.batch.id));
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_successful_subscriptions_of_a_partial_job() {
+        let state = test_state_collect();
+        let db = state.db.clone();
+        let (client_id, _) = seed_client(&db, "cli_a", "A");
+        enable_subscription(&db, client_id, "x");
+        enable_subscription(&db, client_id, "y");
+        let creation = create_batch(
+            &db,
+            &manual_batch(vec![client_id]),
+            &CollectSettings::default(),
+            5_000,
+        )
+        .unwrap();
+        let job_id = creation.jobs[0].id;
+        db.insert_collect_job_item_if_absent(
+            job_id,
+            "cli_a/x",
+            ItemStatus::Success,
+            &["m".into()],
+            None,
+            6_000,
+        )
+        .unwrap();
+        db.insert_collect_job_item_if_absent(
+            job_id,
+            "cli_a/y",
+            ItemStatus::Failed,
+            &[],
+            Some("timeout"),
+            6_000,
+        )
+        .unwrap();
+        db.finish_collect_job(job_id, JobStatus::Partial, 6_000)
+            .unwrap();
+        recompute_batch(&db, creation.batch.id, 7_000).unwrap();
+        let app = crate::api::router(state);
+
+        let (status, body, _) = call(
+            &app,
+            Method::POST,
+            &format!("{BATCHES}/{}/retry", creation.batch.id),
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let jobs = body["data"]["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        let names: Vec<&str> = jobs[0]["requested_subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|subscription| subscription["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["cli_a/y"]);
     }
 
     #[tokio::test]

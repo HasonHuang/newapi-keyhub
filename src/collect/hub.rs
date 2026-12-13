@@ -45,6 +45,7 @@ impl Drop for WaitGuard {
 pub struct CollectHub {
     waiters: Arc<Mutex<HashMap<i64, Arc<Notify>>>>,
     polls: RateLimiter,
+    reports: RateLimiter,
 }
 
 impl CollectHub {
@@ -52,6 +53,7 @@ impl CollectHub {
         Self {
             waiters: Arc::new(Mutex::new(HashMap::new())),
             polls: RateLimiter::new(),
+            reports: RateLimiter::new(),
         }
     }
 
@@ -83,6 +85,11 @@ impl CollectHub {
     /// Apply the poll rate limit for one client.
     pub fn allow_poll(&self, client_id: i64, limit: usize, window: Duration) -> bool {
         self.polls.allow(client_id, limit, window)
+    }
+
+    /// Apply the report rate limit for one client.
+    pub fn allow_report(&self, client_id: i64, limit: usize, window: Duration) -> bool {
+        self.reports.allow(client_id, limit, window)
     }
 }
 

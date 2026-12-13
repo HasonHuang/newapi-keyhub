@@ -2589,7 +2589,10 @@ async function mountBatchDetail(root, id, options = {}) {
   function renderActions() {
     const hasRetryable = jobs.some(
       (entry) =>
-        entry.job && (entry.job.status === 'failed' || entry.job.status === 'expired'),
+        entry.job &&
+        (entry.job.status === 'failed' ||
+          entry.job.status === 'expired' ||
+          entry.job.status === 'partial'),
     );
     if (hasRetryable) {
       const retryButton = button('重试失败客户端', 'btn-secondary', async () => {

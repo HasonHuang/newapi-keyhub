@@ -1136,7 +1136,7 @@ send_result() {
                 ;;
             400 | 413)
                 warn_server_rejection "$WORK_DIR/send.response"
-                exit 2
+                exit 4
                 ;;
             426)
                 warn "protocol version is not supported"
