@@ -13,7 +13,7 @@ use axum::routing::post;
 use crate::collect::auth::authenticate;
 use crate::collect::hub::{CollectHub, WaitError};
 use crate::collect::ingest::{ApplyError, apply_result};
-use crate::collect::model::{ClientStatus, CollectClient};
+use crate::collect::model::{ClientStatus, CollectClient, NewCollectEvent};
 use crate::collect::protocol::{
     CheckSubscription, JobSubscription, PollMode, PollResponse, ResultResponse, parse_poll_request,
     parse_report_request, parse_result_request, render_poll_response, render_result_response,
@@ -22,7 +22,7 @@ use crate::collect::runner::{DeliverableJob, take_next_job};
 use crate::collect::settings::CollectSettings;
 use crate::collect::subscription::validate_owned_subscription_name;
 use crate::state::AppState;
-use crate::validation::validate_ingest;
+use crate::validation::{validate_ingest, validate_record_only_ingest};
 
 const POLL_BODY_LIMIT: usize = 8 * 1024;
 const ROUTER_BODY_LIMIT: usize = 128 * 1024;
@@ -133,10 +133,15 @@ async fn handle_events(
                     return Ok(protocol_error(StatusCode::BAD_REQUEST, "bad_request"));
                 }
             }
-            if let Err(error) = state
-                .db
-                .upsert_collect_subscriptions(client.id, subscriptions, now)
-            {
+            if let Err(error) = if settings.allow_new_subscriptions {
+                state
+                    .db
+                    .upsert_collect_subscriptions(client.id, subscriptions, now)
+            } else {
+                state
+                    .db
+                    .upsert_known_collect_subscriptions(client.id, subscriptions, now)
+            } {
                 if error.to_string().contains("已属于其他客户端") {
                     return Ok(protocol_error(StatusCode::BAD_REQUEST, "bad_request"));
                 }
@@ -363,27 +368,46 @@ async fn handle_report(
     if validate_owned_subscription_name(&client.slug, &request.subscription).is_err() {
         return report_failure(state, client, "bad_request", now);
     }
-    let Some(subscription) = state
+    let settings = CollectSettings::load(&state.db)?;
+    let subscription = state
         .db
         .list_collect_subscriptions(client.id)?
         .into_iter()
-        .find(|subscription| subscription.name == request.subscription)
-    else {
-        return report_failure(state, client, "subscription_not_configured", now);
-    };
-    if !subscription.enabled || subscription.models.is_empty() {
-        return report_failure(state, client, "subscription_not_configured", now);
-    }
-    let normalized = match validate_ingest(&request.key, &request.subscription, subscription.models)
-    {
-        Ok(normalized) => normalized,
-        Err(error) if error.field == "key" => {
-            tracing::warn!(%error, "agent report has an invalid key");
-            return report_failure(state, client, "bad_format", now);
+        .find(|subscription| subscription.name == request.subscription);
+    let record_only = match &subscription {
+        Some(subscription) if subscription.enabled && !subscription.models.is_empty() => false,
+        Some(_) => {
+            return report_failure(state, client, "subscription_not_configured", now);
         }
-        Err(error) => {
-            tracing::error!(%error, "agent report has an invalid subscription model");
-            return report_failure(state, client, "internal", now);
+        None if settings.allow_new_subscriptions => true,
+        None => {
+            return report_failure(state, client, "subscription_not_configured", now);
+        }
+    };
+    let normalized = if record_only {
+        match validate_record_only_ingest(&request.key, &request.subscription) {
+            Ok(normalized) => normalized,
+            Err(error) if error.field == "key" => {
+                tracing::warn!(%error, "agent report has an invalid key");
+                return report_failure(state, client, "bad_format", now);
+            }
+            Err(error) => {
+                tracing::error!(%error, "agent report has an invalid subscription name");
+                return report_failure(state, client, "internal", now);
+            }
+        }
+    } else {
+        let subscription = subscription.expect("record-only path is checked above");
+        match validate_ingest(&request.key, &request.subscription, subscription.models) {
+            Ok(normalized) => normalized,
+            Err(error) if error.field == "key" => {
+                tracing::warn!(%error, "agent report has an invalid key");
+                return report_failure(state, client, "bad_format", now);
+            }
+            Err(error) => {
+                tracing::error!(%error, "agent report has an invalid subscription model");
+                return report_failure(state, client, "internal", now);
+            }
         }
     };
 
@@ -393,6 +417,18 @@ async fn handle_report(
         std::slice::from_ref(&request.subscription),
         now,
     )?;
+    if record_only {
+        state.db.insert_collect_event(&NewCollectEvent {
+            at_ms: now,
+            actor: "agent".into(),
+            kind: "subscription_recorded".into(),
+            severity: "info".into(),
+            client_id: Some(client.id),
+            batch_id: None,
+            job_id: None,
+            detail: format!("subscription={}", request.subscription),
+        })?;
+    }
     state.db.touch_collect_client_success(client.id, now)?;
     state
         .db
@@ -661,6 +697,8 @@ mod tests {
     async fn check_returns_subscriptions_without_claiming_job() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
+        db.set_setting("collect_allow_new_subscriptions", "true")
+            .unwrap();
         enable_subscription(&db, client_id, "a");
         let batch_id = queue_job(&db, client_id);
         let app = crate::api::router(state);
@@ -1065,6 +1103,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poll_does_not_create_unknown_subscriptions_when_disabled() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        enable_subscription(&db, client_id, "a");
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(
+            &app,
+            EVENTS,
+            Some(&token),
+            &events_body("poll", 0, Some(&["cli_a/a", "cli_a/b"])),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body_json(&body)["action"], "idle");
+        let subscriptions = db.list_collect_subscriptions(client_id).unwrap();
+        assert_eq!(subscriptions.len(), 1);
+        assert_eq!(subscriptions[0].name, full("a"));
+        assert!(subscriptions[0].available);
+    }
+
+    #[tokio::test]
     async fn poll_without_subscriptions_keeps_availability() {
         let (state, token, client_id) = test_state(true);
         let db = state.db.clone();
@@ -1350,6 +1411,67 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body_json(&body)["error"], "subscription_not_configured");
+    }
+
+    #[tokio::test]
+    async fn report_records_a_new_subscription_when_allowed() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        db.set_setting("collect_allow_new_subscriptions", "true")
+            .unwrap();
+        let app = crate::api::router(state);
+
+        let (status, headers, body) = call(
+            &app,
+            REPORT,
+            Some(&token),
+            &report_body("cli_a/new", "  sk-new  "),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_json_no_store(&headers);
+        assert_eq!(body_json(&body)["action"], "ok");
+
+        let subscription = db
+            .list_collect_subscriptions(client_id)
+            .unwrap()
+            .into_iter()
+            .find(|subscription| subscription.name == full("new"))
+            .expect("the reported subscription must be recorded");
+        assert!(!subscription.enabled);
+        assert!(subscription.models.is_empty());
+        assert!(subscription.available);
+
+        let keys = db.list_keys(&KeyFilter::default()).unwrap().0;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, "sk-new");
+        assert_eq!(keys[0].subscription, full("new"));
+        assert!(keys[0].models.is_empty());
+
+        let stored = db.collect_client(client_id).unwrap().unwrap();
+        assert!(stored.last_success_ms.is_some());
+        assert_eq!(stored.last_error_code, None);
+    }
+
+    #[tokio::test]
+    async fn report_rejects_a_new_subscription_when_not_allowed() {
+        let (state, token, client_id) = test_state(true);
+        let db = state.db.clone();
+        let app = crate::api::router(state);
+
+        let (status, _, body) = call(
+            &app,
+            REPORT,
+            Some(&token),
+            &report_body("cli_a/new", "sk-new"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(&body)["error"], "subscription_not_configured");
+        assert!(db.list_collect_subscriptions(client_id).unwrap().is_empty());
+        assert!(db.list_keys(&KeyFilter::default()).unwrap().0.is_empty());
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ use crate::store::Db;
 use crate::validation::ValidationError;
 
 const KEY_ENABLED: &str = "collect_enabled";
+const KEY_ALLOW_NEW_SUBSCRIPTIONS: &str = "collect_allow_new_subscriptions";
 const KEY_POLL_TIMEOUT_MS: &str = "collect_poll_timeout_ms";
 const KEY_SUBSCRIPTION_TIMEOUT_MS: &str = "collect_subscription_timeout_ms";
 const KEY_BUDGET_MS: &str = "collect_budget_ms";
@@ -25,6 +26,7 @@ pub const JOB_DEADLINE_SECS_RANGE: std::ops::RangeInclusive<u64> = 60..=4_200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectSettings {
     pub enabled: bool,
+    pub allow_new_subscriptions: bool,
     pub poll_timeout_ms: u64,
     pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
@@ -39,6 +41,7 @@ impl Default for CollectSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            allow_new_subscriptions: false,
             poll_timeout_ms: 25_000,
             subscription_timeout_ms: 5_000,
             budget_ms: 60_000,
@@ -46,7 +49,7 @@ impl Default for CollectSettings {
             job_deadline_secs: 180,
             offline_after_secs: 180,
             redeliver_after_secs: 120,
-            result_grace_secs: 60,
+            result_grace_secs: 10,
         }
     }
 }
@@ -59,6 +62,11 @@ impl CollectSettings {
         let defaults = Self::default();
         Ok(Self {
             enabled: read_bool(db, KEY_ENABLED, defaults.enabled),
+            allow_new_subscriptions: read_bool(
+                db,
+                KEY_ALLOW_NEW_SUBSCRIPTIONS,
+                defaults.allow_new_subscriptions,
+            ),
             poll_timeout_ms: read_u64(
                 db,
                 KEY_POLL_TIMEOUT_MS,
@@ -105,11 +113,15 @@ impl CollectSettings {
         })
     }
 
-    /// Validate and write all nine keys in one transaction.
+    /// Validate and write all ten keys in one transaction.
     pub fn save(&self, db: &Db) -> Result<()> {
         self.validate()?;
         let values = [
             (KEY_ENABLED, self.enabled.to_string()),
+            (
+                KEY_ALLOW_NEW_SUBSCRIPTIONS,
+                self.allow_new_subscriptions.to_string(),
+            ),
             (KEY_POLL_TIMEOUT_MS, self.poll_timeout_ms.to_string()),
             (
                 KEY_SUBSCRIPTION_TIMEOUT_MS,
@@ -233,6 +245,7 @@ mod tests {
     fn default_values_match_the_contract() {
         let settings = CollectSettings::default();
         assert!(!settings.enabled);
+        assert!(!settings.allow_new_subscriptions);
         assert_eq!(settings.poll_timeout_ms, 25_000);
         assert_eq!(settings.subscription_timeout_ms, 5_000);
         assert_eq!(settings.budget_ms, 60_000);
@@ -240,7 +253,7 @@ mod tests {
         assert_eq!(settings.job_deadline_secs, 180);
         assert_eq!(settings.offline_after_secs, 180);
         assert_eq!(settings.redeliver_after_secs, 120);
-        assert_eq!(settings.result_grace_secs, 60);
+        assert_eq!(settings.result_grace_secs, 10);
     }
 
     #[test]
@@ -256,6 +269,8 @@ mod tests {
     fn load_uses_the_default_for_each_bad_value() {
         let db = Db::in_memory().unwrap();
         db.set_setting("collect_enabled", "yes").unwrap();
+        db.set_setting("collect_allow_new_subscriptions", "yes")
+            .unwrap();
         db.set_setting("collect_poll_timeout_ms", "abc").unwrap();
         db.set_setting("collect_subscription_timeout_ms", "0")
             .unwrap();
@@ -279,6 +294,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings {
             enabled: true,
+            allow_new_subscriptions: true,
             poll_timeout_ms: 1_000,
             subscription_timeout_ms: 2_000,
             budget_ms: 3_000,
@@ -305,6 +321,7 @@ mod tests {
         for (poll, subscription, budget, max, deadline, offline, redeliver, grace) in cases {
             let settings = CollectSettings {
                 enabled: true,
+                allow_new_subscriptions: true,
                 poll_timeout_ms: poll,
                 subscription_timeout_ms: subscription,
                 budget_ms: budget,

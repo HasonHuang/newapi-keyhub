@@ -330,6 +330,60 @@ async fn manual_batch_collects_and_pushes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn batch_waits_for_the_client_to_report_the_requested_subscription() {
+    let app = spawn_app().await;
+    let (client_id, token) = create_client(&app, "cli_a", "Agent A").await;
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/collect/clients/{client_id}/subscriptions"),
+        Some(app.admin_token),
+        Some(json!({
+            "name": "cli_a/max",
+            "models": ["claude-sonnet"],
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "add subscription failed: {body}");
+    let batch_id = create_batch(&app, &[client_id]).await;
+
+    // The client reports a different subscription. The job must stay queued
+    // and must not record the requested subscription as skipped.
+    report_subscriptions(&app, &token, &["cli_a/other"]).await;
+    let jobs = app.state.db.collect_batch_jobs(batch_id).expect("jobs");
+    assert_eq!(jobs[0].status, JobStatus::Queued);
+    assert!(
+        app.state
+            .db
+            .collect_job_items(jobs[0].id)
+            .expect("items")
+            .is_empty()
+    );
+
+    // The client reports the requested subscription. The waiting job is
+    // delivered and the batch succeeds without a new batch.
+    let poll = poll_collect(&app, &token, &["cli_a/max"]).await;
+    let uid = job_uid(&poll);
+    let (status, body) = send_result(&app, &token, &uid, "cli_a/max", "sk-live-1").await;
+    assert_eq!(status, StatusCode::OK, "send failed: {body}");
+
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/admin/collect/batches/{batch_id}"),
+        Some(app.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let data = body_of(&detail);
+    assert_eq!(data["batch"]["status"], "success");
+    assert_eq!(data["jobs"][0]["job"]["status"], "succeeded");
+    assert_eq!(data["jobs"][0]["items"][0]["status"], "success");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wrong_token_returns_401() {
     let app = spawn_app().await;
 

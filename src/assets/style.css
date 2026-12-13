@@ -2494,6 +2494,34 @@ textarea:disabled {
   margin-bottom: 0;
 }
 
+.collect-settings-toggle {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.collect-settings-toggle strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.collect-settings-toggle p {
+  margin-top: 3px;
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
+.collect-settings-toggle .switch {
+  flex: none;
+  margin-top: 2px;
+}
+
 .form-actions {
   display: flex;
   align-items: center;
@@ -3600,6 +3628,81 @@ textarea:disabled {
   padding: 0 20px 16px;
 }
 
+.collect-client-head {
+  align-items: flex-start;
+}
+
+.collect-client-identity {
+  min-width: 0;
+}
+
+.collect-client-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.collect-client-name-row h2 {
+  font-size: 20px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.collect-client-subline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 5px;
+  color: var(--text-subtle);
+  font-size: 12.5px;
+}
+
+.collect-client-subline code {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.collect-client-facts {
+  padding-top: 0;
+}
+
+.collect-stat-hint {
+  color: var(--text-subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.collect-stat.is-online .collect-stat-value {
+  color: var(--success);
+}
+
+.collect-stat.is-collecting .collect-stat-value {
+  color: var(--info);
+}
+
+.collect-stat.is-stale .collect-stat-value {
+  color: var(--warning);
+}
+
+.collect-stat.is-offline .collect-stat-value {
+  color: var(--text-muted);
+}
+
+.collect-client-error {
+  margin: 0 20px 16px;
+}
+
+.collect-client-error .notice-lines {
+  gap: 4px;
+}
+
+.collect-client-error-code {
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
 .collect-form {
   display: grid;
   gap: 14px;
@@ -3854,6 +3957,12 @@ textarea:disabled {
   color: var(--text-subtle);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.subscription-summary.is-warning {
+  border-color: color-mix(in srgb, var(--warning) 30%, var(--hairline));
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 
 .subscription-list {

@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::watch;
 
 use crate::collect::batch::recompute_batch;
-use crate::collect::model::{CollectJob, RequestedSubscription};
+use crate::collect::model::{CollectJob, ItemStatus, JobStatus, RequestedSubscription};
 use crate::collect::settings::CollectSettings;
 use crate::state::AppState;
 use crate::store::Db;
@@ -20,7 +21,9 @@ pub struct DeliverableJob {
 /// Pick the next job for one client.
 ///
 /// A queued job comes first. A delivered job comes back when the redelivery
-/// delay passed. The function never expires a job.
+/// delay passed, or when the client now reports a subscription that the job
+/// skipped at delivery. The function never expires or fails a job. A job
+/// without a reported subscription stays queued for the next poll.
 pub fn take_next_job(
     db: &Db,
     client_id: i64,
@@ -28,57 +31,106 @@ pub fn take_next_job(
     settings: &CollectSettings,
     now_ms: i64,
 ) -> Result<Option<DeliverableJob>> {
-    loop {
-        let candidate = match db.next_queued_collect_job(client_id)? {
-            Some(job) => job,
-            None => {
-                let cutoff_ms = now_ms - (settings.redeliver_after_secs as i64) * 1_000;
-                match db.next_redeliverable_collect_job(client_id, cutoff_ms, now_ms)? {
+    let candidate = match db.next_queued_collect_job(client_id)? {
+        Some(job) => job,
+        None => {
+            let cutoff_ms = now_ms - (settings.redeliver_after_secs as i64) * 1_000;
+            match db.next_redeliverable_collect_job(client_id, cutoff_ms, now_ms)? {
+                Some(job) => job,
+                None => match redeliverable_after_a_new_report(
+                    db,
+                    client_id,
+                    current_subscriptions,
+                    now_ms,
+                )? {
                     Some(job) => job,
                     None => return Ok(None),
-                }
-            }
-        };
-
-        let remaining_ms = candidate.deadline_at_ms - now_ms;
-        if remaining_ms <= 0 {
-            return Ok(None);
-        }
-        let budget_ms = candidate.budget_ms.min(remaining_ms as u64);
-        if budget_ms == 0 {
-            return Ok(None);
-        }
-
-        let mut subscriptions = Vec::new();
-        for subscription in &candidate.requested_subscriptions {
-            if current_subscriptions.contains(&subscription.name) {
-                subscriptions.push(subscription.clone());
-            } else {
-                db.insert_skipped_collect_item(candidate.id, subscription, now_ms)?;
+                },
             }
         }
+    };
 
-        if subscriptions.is_empty() {
-            db.fail_collect_job_no_available_subscriptions(candidate.id, now_ms)?;
-            if let Some(batch_id) = candidate.batch_id {
-                recompute_batch(db, batch_id, now_ms)?;
-            }
+    let remaining_ms = candidate.deadline_at_ms - now_ms;
+    if remaining_ms <= 0 {
+        return Ok(None);
+    }
+    let budget_ms = candidate.budget_ms.min(remaining_ms as u64);
+    if budget_ms == 0 {
+        return Ok(None);
+    }
+
+    let items = db.collect_job_items(candidate.id)?;
+    let succeeded: HashSet<&str> = items
+        .iter()
+        .filter(|item| item.status == ItemStatus::Success)
+        .map(|item| item.name.as_str())
+        .collect();
+    let subscriptions: Vec<RequestedSubscription> = candidate
+        .requested_subscriptions
+        .iter()
+        .filter(|subscription| !succeeded.contains(subscription.name.as_str()))
+        .filter(|subscription| current_subscriptions.contains(&subscription.name))
+        .cloned()
+        .collect();
+    if subscriptions.is_empty() {
+        // The client did not report a requested subscription yet. Keep the
+        // job queued. A later poll can deliver it. Do not write skip items:
+        // the job is still waiting for the client.
+        return Ok(None);
+    }
+
+    // Record only the requested subscriptions that this delivery does not
+    // include. A later report can replace a skip with a result.
+    for subscription in &candidate.requested_subscriptions {
+        if succeeded.contains(subscription.name.as_str())
+            || current_subscriptions.contains(&subscription.name)
+        {
             continue;
         }
-
-        let job = db.mark_collect_job_delivered(candidate.id, now_ms)?;
-        if let Some(batch_id) = job.batch_id {
-            db.start_collect_batch_if_queued(batch_id, now_ms)?;
-        }
-        return Ok(Some(DeliverableJob {
-            job,
-            subscriptions,
-            budget_ms,
-        }));
+        db.insert_skipped_collect_item(candidate.id, subscription, now_ms)?;
     }
+
+    let job = db.mark_collect_job_delivered(candidate.id, now_ms)?;
+    if let Some(batch_id) = job.batch_id {
+        db.start_collect_batch_if_queued(batch_id, now_ms)?;
+    }
+    Ok(Some(DeliverableJob {
+        job,
+        subscriptions,
+        budget_ms,
+    }))
 }
 
-/// Expire jobs after the deadline plus grace.
+/// Find a delivered job that the client can continue after a new report.
+///
+/// A subscription that was skipped as `unavailable` can become available on a
+/// later poll. The job then goes back to the client before the regular
+/// redelivery delay. A job without a skipped match waits for the delay.
+fn redeliverable_after_a_new_report(
+    db: &Db,
+    client_id: i64,
+    current_subscriptions: &[String],
+    now_ms: i64,
+) -> Result<Option<CollectJob>> {
+    if current_subscriptions.is_empty() {
+        return Ok(None);
+    }
+    let Some(job) = db.active_collect_job(client_id)? else {
+        return Ok(None);
+    };
+    if job.status != JobStatus::Delivered || job.deadline_at_ms <= now_ms {
+        return Ok(None);
+    }
+    let newly_reported = db.collect_job_items(job.id)?.into_iter().any(|item| {
+        item.status == ItemStatus::Skipped
+            && item.error_code.as_deref() == Some("unavailable")
+            && current_subscriptions.contains(&item.name)
+    });
+    Ok(newly_reported.then_some(job))
+}
+
+/// Expire jobs after their deadline. Queued jobs expire at the deadline.
+/// Delivered jobs expire after the deadline plus the result grace.
 pub fn expire_jobs(db: &Db, settings: &CollectSettings, now_ms: i64) -> Result<Vec<i64>> {
     let grace_ms = (settings.result_grace_secs as i64) * 1_000;
     let batch_ids = db.expire_collect_jobs(grace_ms, now_ms)?;
@@ -102,7 +154,7 @@ pub async fn run_expirer(state: AppState, mut shutdown: watch::Receiver<bool>) {
     tracing::info!("collect expirer started");
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -214,6 +266,19 @@ mod tests {
         .unwrap();
     }
 
+    fn set_job_item_success(db: &Db, job_id: i64, name: &str, now_ms: i64) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO collect_job_items (job_id, name, status, models, created_at_ms)
+                 VALUES (?1, ?2, 'success', '[\"m\"]', ?3)
+                 ON CONFLICT(job_id, name) DO UPDATE SET status = 'success'",
+                params![job_id, name, now_ms],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn job_status(db: &Db, job_id: i64) -> JobStatus {
         db.with_conn(|conn| {
             let raw: String = conn.query_row(
@@ -260,7 +325,44 @@ mod tests {
     }
 
     #[test]
-    fn no_available_subscriptions_fails_job_and_returns_none() {
+    fn delivery_records_start_time_after_a_client_has_no_reported_subscriptions() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let waiting_client = new_client(&db, "cli_a", 1);
+        let delivered_client = new_client(&db, "cli_b", 1);
+        enable_subscription(&db, waiting_client, "a");
+        enable_subscription(&db, delivered_client, "a");
+        let creation = make_batch(&db, vec![waiting_client, delivered_client], &settings, 0);
+
+        // Client A reports no subscriptions. Its job stays queued. The batch
+        // has no delivery, so it does not start.
+        let none = take_next_job(&db, waiting_client, &[], &settings, 1_000).unwrap();
+        assert!(none.is_none());
+        let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Queued);
+        assert_eq!(batch.started_at_ms, None);
+        let waiting_job = creation
+            .jobs
+            .iter()
+            .find(|job| job.client_id == waiting_client)
+            .unwrap();
+        let stored = db
+            .collect_job_by_uid(&waiting_job.job_uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, JobStatus::Queued);
+
+        // Client B takes its job. The start time must be recorded now.
+        take_next_job(&db, delivered_client, &["cli_b/a".into()], &settings, 2_000)
+            .unwrap()
+            .unwrap();
+        let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Running);
+        assert_eq!(batch.started_at_ms, Some(2_000));
+    }
+
+    #[test]
+    fn no_reported_subscription_keeps_the_job_queued() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
@@ -273,25 +375,114 @@ mod tests {
 
         assert!(deliverable.is_none());
         let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
-        assert_eq!(jobs[0].status, JobStatus::Failed);
-        assert_eq!(
-            jobs[0].error_code.as_deref(),
-            Some("no_available_subscriptions")
-        );
-        assert_eq!(jobs[0].finished_at_ms, Some(1_000));
+        assert_eq!(jobs[0].status, JobStatus::Queued);
         assert_eq!(jobs[0].attempt, 0);
-
-        let items = db.collect_job_items(job_id).unwrap();
-        assert_eq!(items.len(), 2);
-        for item in &items {
-            assert_eq!(item.status, ItemStatus::Skipped);
-            assert_eq!(item.error_code.as_deref(), Some("unavailable"));
-        }
+        assert_eq!(jobs[0].finished_at_ms, None);
+        assert!(db.collect_job_items(job_id).unwrap().is_empty());
 
         let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
-        assert_eq!(batch.status, BatchStatus::Failed);
-        assert_eq!(batch.finished_at_ms, Some(1_000));
-        assert_eq!(batch.clients_failed, 1);
+        assert_eq!(batch.status, BatchStatus::Queued);
+        assert_eq!(batch.finished_at_ms, None);
+        assert_eq!(batch.clients_failed, 0);
+    }
+
+    #[test]
+    fn a_later_report_delivers_the_waiting_job() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "max");
+        let creation = make_batch(&db, vec![client], &settings, 0);
+        let job_id = creation.jobs[0].id;
+
+        // The client reports a different subscription. The job waits.
+        assert!(
+            take_next_job(&db, client, &["cli_a/other".into()], &settings, 1_000)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(job_status(&db, job_id), JobStatus::Queued);
+        assert!(db.collect_job_items(job_id).unwrap().is_empty());
+
+        // The client reports the requested subscription. The same job is
+        // delivered without a new batch.
+        let deliverable = take_next_job(&db, client, &["cli_a/max".into()], &settings, 2_000)
+            .unwrap()
+            .expect("the job must be delivered after the report");
+        assert_eq!(deliverable.job.id, job_id);
+        assert_eq!(deliverable.subscriptions[0].name, "cli_a/max");
+        assert_eq!(job_status(&db, job_id), JobStatus::Delivered);
+    }
+
+    #[test]
+    fn redelivery_does_not_repeat_a_succeeded_subscription() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "a");
+        enable_subscription(&db, client, "b");
+        let creation = make_batch(&db, vec![client], &settings, 0);
+        let job_id = creation.jobs[0].id;
+
+        // The first delivery includes a. b is skipped as unavailable.
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
+            .unwrap()
+            .unwrap();
+        set_job_item_success(&db, job_id, "cli_a/a", 1_500);
+
+        // The client now reports b. The redelivery holds only b.
+        let deliverable = take_next_job(
+            &db,
+            client,
+            &["cli_a/a".into(), "cli_a/b".into()],
+            &settings,
+            2_000,
+        )
+        .unwrap()
+        .expect("the pending subscription must be delivered early");
+        let names: Vec<&str> = deliverable
+            .subscriptions
+            .iter()
+            .map(|subscription| subscription.name.as_str())
+            .collect();
+        assert_eq!(names, ["cli_a/b"]);
+    }
+
+    #[test]
+    fn a_new_report_redelivers_before_the_redelivery_delay() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "a");
+        enable_subscription(&db, client, "b");
+        make_batch(&db, vec![client], &settings, 0);
+
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
+            .unwrap()
+            .unwrap();
+
+        // The regular redelivery delay is 120 seconds.
+        assert!(
+            take_next_job(&db, client, &["cli_a/a".into()], &settings, 2_000)
+                .unwrap()
+                .is_none()
+        );
+        // A matching skipped subscription allows an early redelivery.
+        let deliverable = take_next_job(
+            &db,
+            client,
+            &["cli_a/a".into(), "cli_a/b".into()],
+            &settings,
+            3_000,
+        )
+        .unwrap()
+        .expect("the new report must allow an early redelivery");
+        let names: Vec<&str> = deliverable
+            .subscriptions
+            .iter()
+            .map(|subscription| subscription.name.as_str())
+            .collect();
+        assert_eq!(names, ["cli_a/a", "cli_a/b"]);
     }
 
     #[test]
@@ -350,7 +541,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // The deadline is 180 seconds. Grace is 60 seconds. This time is
+        // The deadline is 180 seconds. Grace is 10 seconds. This time is
         // after the deadline and before the grace end.
         let after_deadline = 180_001;
         assert!(
@@ -389,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn expires_only_after_deadline_plus_grace() {
+    fn expires_queued_job_at_deadline() {
         let db = Db::in_memory().unwrap();
         let settings = CollectSettings::default();
         let client = new_client(&db, "cli_a", 1);
@@ -397,19 +588,75 @@ mod tests {
         let creation = make_batch(&db, vec![client], &settings, 0);
         let job_id = creation.jobs[0].id;
 
-        // Deadline is 180_000 ms and grace is 60_000 ms.
-        assert!(expire_jobs(&db, &settings, 239_999).unwrap().is_empty());
+        // The deadline is 180_000 ms. A queued job does not get the grace.
+        assert!(expire_jobs(&db, &settings, 179_999).unwrap().is_empty());
         assert_eq!(job_status(&db, job_id), JobStatus::Queued);
 
-        let batch_ids = expire_jobs(&db, &settings, 240_000).unwrap();
+        let batch_ids = expire_jobs(&db, &settings, 180_000).unwrap();
         assert_eq!(batch_ids, vec![creation.batch.id]);
         let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Expired);
-        assert_eq!(jobs[0].finished_at_ms, Some(240_000));
+        assert_eq!(
+            jobs[0].error_code.as_deref(),
+            Some("subscription_not_reported")
+        );
+        assert_eq!(jobs[0].finished_at_ms, Some(180_000));
 
         let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
         assert_eq!(batch.status, BatchStatus::Failed);
-        assert_eq!(batch.finished_at_ms, Some(240_000));
+        assert_eq!(batch.finished_at_ms, Some(180_000));
+    }
+
+    #[test]
+    fn expires_delivered_job_after_deadline_plus_grace() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "a");
+        let creation = make_batch(&db, vec![client], &settings, 0);
+        let job_id = creation.jobs[0].id;
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
+            .unwrap()
+            .expect("the job must be delivered");
+
+        // The deadline is 180_000 ms and the grace is 10_000 ms.
+        assert!(expire_jobs(&db, &settings, 189_999).unwrap().is_empty());
+        assert_eq!(job_status(&db, job_id), JobStatus::Delivered);
+
+        let batch_ids = expire_jobs(&db, &settings, 190_000).unwrap();
+        assert_eq!(batch_ids, vec![creation.batch.id]);
+        let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Expired);
+        assert_eq!(jobs[0].error_code.as_deref(), Some("result_timeout"));
+        assert_eq!(jobs[0].finished_at_ms, Some(190_000));
+    }
+
+    #[test]
+    fn expire_keeps_a_successful_item_as_partial() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "a");
+        enable_subscription(&db, client, "b");
+        let creation = make_batch(&db, vec![client], &settings, 0);
+        let job_id = creation.jobs[0].id;
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
+            .unwrap()
+            .expect("the job must be delivered");
+        set_job_item_success(&db, job_id, "cli_a/a", 1_500);
+
+        let batch_ids = expire_jobs(&db, &settings, 190_000).unwrap();
+
+        assert_eq!(batch_ids, vec![creation.batch.id]);
+        let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Partial);
+        assert_eq!(jobs[0].error_code.as_deref(), Some("result_timeout"));
+        assert_eq!(jobs[0].finished_at_ms, Some(190_000));
+
+        let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Partial);
+        assert_eq!(batch.clients_failed, 1);
+        assert_eq!(batch.note.as_deref(), Some("result_timeout"));
     }
 
     #[test]
@@ -451,6 +698,32 @@ mod tests {
         let batch = db.collect_batch(batch.batch.id).unwrap().unwrap();
         assert_eq!(batch.clients_failed, 1);
         assert_eq!(batch.status, BatchStatus::Running);
+    }
+
+    #[test]
+    fn recover_orphans_keeps_successful_items_as_partial() {
+        let db = Db::in_memory().unwrap();
+        let settings = CollectSettings::default();
+        let client = new_client(&db, "cli_a", 1);
+        enable_subscription(&db, client, "a");
+        enable_subscription(&db, client, "b");
+        let creation = make_batch(&db, vec![client], &settings, 0);
+        let job_id = creation.jobs[0].id;
+        take_next_job(&db, client, &["cli_a/a".into()], &settings, 1_000)
+            .unwrap()
+            .expect("the job must be delivered");
+        set_job_item_success(&db, job_id, "cli_a/a", 1_500);
+
+        let batch_ids = recover_orphans(&db, &settings, 2_000).unwrap();
+
+        assert_eq!(batch_ids, vec![creation.batch.id]);
+        let jobs = db.collect_batch_jobs(creation.batch.id).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Partial);
+        assert_eq!(jobs[0].error_code.as_deref(), Some("server_restart"));
+        assert_eq!(jobs[0].finished_at_ms, Some(2_000));
+
+        let batch = db.collect_batch(creation.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Partial);
     }
 
     #[test]
@@ -558,7 +831,7 @@ mod tests {
             .id;
         set_job_succeeded(&db, succeeded_job, 500);
 
-        let batch_ids = expire_jobs(&db, &settings, 240_000).unwrap();
+        let batch_ids = expire_jobs(&db, &settings, 180_000).unwrap();
 
         assert_eq!(batch_ids, vec![batch.batch.id]);
         let recomputed = db.collect_batch(batch.batch.id).unwrap().unwrap();

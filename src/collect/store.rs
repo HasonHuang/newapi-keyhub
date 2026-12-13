@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -391,6 +391,37 @@ impl Db {
                 )?;
             }
             tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Mark the reported subscriptions that already exist as available.
+    ///
+    /// Unknown names are ignored. The caller creates new names only when the
+    /// allow-new-subscriptions setting is on.
+    pub fn upsert_known_collect_subscriptions(
+        &self,
+        client_id: i64,
+        subscription_names: &[String],
+        now_ms: i64,
+    ) -> Result<()> {
+        if subscription_names.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let placeholders = vec!["?"; subscription_names.len()].join(",");
+            let sql = format!(
+                "UPDATE collect_subscriptions
+                    SET available = 1, last_seen_ms = ?1, updated_at_ms = ?1
+                  WHERE client_id = ?2 AND name IN ({placeholders})"
+            );
+            let mut args: Vec<&dyn rusqlite::ToSql> = vec![&now_ms, &client_id];
+            args.extend(
+                subscription_names
+                    .iter()
+                    .map(|name| name as &dyn rusqlite::ToSql),
+            );
+            conn.execute(&sql, args.as_slice())?;
             Ok(())
         })
     }
@@ -795,16 +826,14 @@ impl Db {
         })
     }
 
-    /// Remove one delivery-filter skip so a later result can replace it.
+    /// Remove one non-success item so a later result can replace it.
     ///
-    /// Only a `skipped` item with `unavailable` can be replaced. Other rows
-    /// stay unchanged.
-    pub(crate) fn remove_unavailable_collect_item(&self, job_id: i64, name: &str) -> Result<()> {
+    /// A retry can replace a failed or skipped item. A success item is final.
+    pub(crate) fn remove_non_success_collect_item(&self, job_id: i64, name: &str) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute(
                 "DELETE FROM collect_job_items
-                  WHERE job_id = ?1 AND name = ?2
-                    AND status = 'skipped' AND error_code = 'unavailable'",
+                  WHERE job_id = ?1 AND name = ?2 AND status != 'success'",
                 params![job_id, name],
             )?;
             Ok(())
@@ -839,97 +868,149 @@ impl Db {
         })
     }
 
-    /// Fail one job because no requested subscription is available.
-    pub(crate) fn fail_collect_job_no_available_subscriptions(
-        &self,
-        job_id: i64,
-        now_ms: i64,
-    ) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE collect_jobs
-                    SET status = 'failed',
-                        error_code = 'no_available_subscriptions',
-                        finished_at_ms = ?2
-                  WHERE id = ?1 AND status IN ('queued', 'delivered')",
-                params![job_id, now_ms],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Set a queued batch to running.
+    /// Record a job delivery. A queued batch becomes running. A batch that is
+    /// already running keeps its status.
     ///
     /// The first start time is kept when it exists.
     pub(crate) fn start_collect_batch_if_queued(&self, batch_id: i64, now_ms: i64) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute(
                 "UPDATE collect_batches
-                    SET status = 'running',
+                    SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
                         started_at_ms = COALESCE(started_at_ms, ?2)
-                  WHERE id = ?1 AND status = 'queued'",
+                  WHERE id = ?1 AND status IN ('queued', 'running')",
                 params![batch_id, now_ms],
             )?;
             Ok(())
         })
     }
 
-    /// Expire queued and delivered jobs after the deadline plus grace.
+    /// Expire queued jobs at the deadline. Expire delivered jobs after the
+    /// deadline plus the result grace.
+    ///
+    /// A queued job never received a requested subscription. A delivered job
+    /// that holds successful items keeps their result and ends as partial.
     ///
     /// Returns the affected batch ids in ascending order.
     pub fn expire_collect_jobs(&self, grace_ms: i64, now_ms: i64) -> Result<Vec<i64>> {
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let batch_ids = {
+            let jobs: Vec<(i64, String, Option<i64>)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT DISTINCT batch_id FROM collect_jobs
-                      WHERE status IN ('queued', 'delivered')
-                        AND deadline_at_ms + ?1 <= ?2
-                        AND batch_id IS NOT NULL
-                      ORDER BY batch_id",
+                    "SELECT id, status, batch_id FROM collect_jobs
+                      WHERE (status = 'queued' AND deadline_at_ms <= ?2)
+                         OR (status = 'delivered' AND deadline_at_ms + ?1 <= ?2)
+                      ORDER BY batch_id, id",
                 )?;
-                stmt.query_map(params![grace_ms, now_ms], |row| row.get::<_, i64>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                stmt.query_map(params![grace_ms, now_ms], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            tx.execute(
-                "UPDATE collect_jobs
-                    SET status = 'expired', finished_at_ms = ?2
-                  WHERE status IN ('queued', 'delivered')
-                    AND deadline_at_ms + ?1 <= ?2",
-                params![grace_ms, now_ms],
-            )?;
+            let mut batch_ids = BTreeSet::new();
+            for (job_id, status, batch_id) in jobs {
+                if let Some(batch_id) = batch_id {
+                    batch_ids.insert(batch_id);
+                }
+                if status == "delivered" {
+                    let (success, total): (i64, i64) = tx.query_row(
+                        "SELECT COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+                                COUNT(*)
+                           FROM collect_job_items
+                          WHERE job_id = ?1",
+                        params![job_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    if success > 0 {
+                        let final_status = if success == total {
+                            JobStatus::Succeeded
+                        } else {
+                            JobStatus::Partial
+                        };
+                        tx.execute(
+                            "UPDATE collect_jobs
+                                SET status = ?2,
+                                    error_code = 'result_timeout',
+                                    finished_at_ms = ?3
+                              WHERE id = ?1",
+                            params![job_id, final_status.as_str(), now_ms],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE collect_jobs
+                                SET status = 'expired',
+                                    error_code = 'result_timeout',
+                                    finished_at_ms = ?2
+                              WHERE id = ?1",
+                            params![job_id, now_ms],
+                        )?;
+                    }
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE collect_jobs
+                        SET status = 'expired',
+                            error_code = 'subscription_not_reported',
+                            finished_at_ms = ?2
+                      WHERE id = ?1",
+                    params![job_id, now_ms],
+                )?;
+            }
             tx.commit()?;
-            Ok(batch_ids)
+            Ok(batch_ids.into_iter().collect())
         })
     }
 
     /// Fail delivered jobs after a service restart.
     ///
-    /// Queued jobs do not change. Returns the affected batch ids in
+    /// A delivered job that holds successful items keeps their result and ends
+    /// as partial. Queued jobs do not change. Returns the affected batch ids in
     /// ascending order.
     pub fn recover_collect_orphans(&self, now_ms: i64) -> Result<Vec<i64>> {
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let batch_ids = {
+            let jobs: Vec<(i64, Option<i64>)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT DISTINCT batch_id FROM collect_jobs
+                    "SELECT id, batch_id FROM collect_jobs
                       WHERE status = 'delivered'
-                        AND batch_id IS NOT NULL
-                      ORDER BY batch_id",
+                      ORDER BY batch_id, id",
                 )?;
-                stmt.query_map([], |row| row.get::<_, i64>(0))?
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            tx.execute(
-                "UPDATE collect_jobs
-                    SET status = 'failed',
-                        error_code = 'server_restart',
-                        finished_at_ms = ?1
-                  WHERE status = 'delivered'",
-                params![now_ms],
-            )?;
+            let mut batch_ids = BTreeSet::new();
+            for (job_id, batch_id) in jobs {
+                if let Some(batch_id) = batch_id {
+                    batch_ids.insert(batch_id);
+                }
+                let (success, total): (i64, i64) = tx.query_row(
+                    "SELECT COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+                            COUNT(*)
+                       FROM collect_job_items
+                      WHERE job_id = ?1",
+                    params![job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let status = if success > 0 {
+                    if success == total {
+                        JobStatus::Succeeded
+                    } else {
+                        JobStatus::Partial
+                    }
+                } else {
+                    JobStatus::Failed
+                };
+                tx.execute(
+                    "UPDATE collect_jobs
+                        SET status = ?2,
+                            error_code = 'server_restart',
+                            finished_at_ms = ?3
+                      WHERE id = ?1",
+                    params![job_id, status.as_str(), now_ms],
+                )?;
+            }
             tx.commit()?;
-            Ok(batch_ids)
+            Ok(batch_ids.into_iter().collect())
         })
     }
 

@@ -75,7 +75,9 @@ pub fn apply_result(
 
     let settings = CollectSettings::load(db)?;
     let grace_ms = (settings.result_grace_secs as i64) * 1_000;
-    if now_ms > job.deadline_at_ms + grace_ms {
+    // The expirer expires a delivered job at deadline + grace. Accept a result
+    // only before that instant so both paths agree at the boundary.
+    if now_ms >= job.deadline_at_ms + grace_ms {
         return Err(ApplyError {
             code: "job_expired",
         }
@@ -123,9 +125,8 @@ pub fn apply_result(
     // Store the provided items in request order.
     for item in &request.items {
         let subscription = snapshot[item.name.as_str()];
-        // A subscription can be unavailable at delivery and available at
-        // redelivery. The delivery-filter skip must not hide the later result.
-        db.remove_unavailable_collect_item(job.id, &item.name)?;
+        // A retry can replace a failed or skipped row. A success row is final.
+        db.remove_non_success_collect_item(job.id, &item.name)?;
         match &item.status {
             ResultItemStatus::Ok => match item.key.as_deref() {
                 Some(key) => {
@@ -172,13 +173,21 @@ pub fn apply_result(
     let items = db.collect_job_items(job.id)?;
     let job_status = compute_job_status(&items);
     let batch_id = job.batch_id;
-    db.finish_collect_job(job.id, job_status, now_ms)?;
-
-    if let Some(batch_id) = batch_id
-        && let Some(batch) = db.collect_batch(batch_id)?
-        && !matches!(batch.status, BatchStatus::Canceled | BatchStatus::Expired)
-    {
-        recompute_batch(db, batch_id, now_ms)?;
+    // A subscription that the client did not report can arrive on a later
+    // poll. Keep the job open while the deadline gives the client time to
+    // report it. A result for the missing subscription can then turn the skip
+    // into a success.
+    let waiting = items.iter().any(|item| {
+        item.status == ItemStatus::Skipped && item.error_code.as_deref() == Some("unavailable")
+    }) && now_ms < job.deadline_at_ms;
+    if !waiting {
+        db.finish_collect_job(job.id, job_status, now_ms)?;
+        if let Some(batch_id) = batch_id
+            && let Some(batch) = db.collect_batch(batch_id)?
+            && !matches!(batch.status, BatchStatus::Canceled | BatchStatus::Expired)
+        {
+            recompute_batch(db, batch_id, now_ms)?;
+        }
     }
 
     let failed_error = items
@@ -204,7 +213,7 @@ pub fn apply_result(
         batch_id,
         job_id: Some(job.id),
         detail: format!(
-            "items={} success={success} failed={failed} skipped={skipped} job_status={job_status}",
+            "items={} success={success} failed={failed} skipped={skipped} job_status={job_status} waiting={waiting}",
             items.len()
         ),
     })?;
@@ -525,6 +534,91 @@ mod tests {
     }
 
     #[test]
+    fn result_waits_for_an_unreported_subscription_until_the_deadline() {
+        let (state, db, client) = new_state();
+        enable_subscription(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "b", &["m"]);
+        let batch = new_batch(&db, vec![client.id], 3_000);
+        // The client reports only a. b is skipped as unavailable.
+        let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
+
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-a")]);
+        let applied = apply_result(&state, &client, &request, 4_000).unwrap();
+        assert_eq!(applied.job_status, JobStatus::Partial);
+
+        // The job stays delivered. A later report can collect b.
+        let stored = db.collect_job_by_uid(&job.job_uid).unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Delivered);
+        assert_eq!(stored.finished_at_ms, None);
+
+        // The client now reports b. Only b is redelivered.
+        let redelivered = deliver_job(&db, batch.batch.id, client.id, &["a", "b"], 5_000);
+        assert_eq!(redelivered.attempt, 2);
+        let request = result_request(&redelivered.job_uid, vec![ok_item("b", "sk-b")]);
+        let applied = apply_result(&state, &client, &request, 6_000).unwrap();
+
+        assert_eq!(applied.job_status, JobStatus::Succeeded);
+        let b = item_for(&applied.items, "b");
+        assert_eq!(b.status, ItemStatus::Success);
+        let stored = db.collect_job_by_uid(&job.job_uid).unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Succeeded);
+        assert_eq!(stored.finished_at_ms, Some(6_000));
+        assert_eq!(active_keys(&db).len(), 2);
+        let batch = db.collect_batch(batch.batch.id).unwrap().unwrap();
+        assert_eq!(batch.status, BatchStatus::Success);
+    }
+
+    #[test]
+    fn retry_replaces_a_failed_item_with_a_success() {
+        let (state, db, client) = new_state();
+        enable_subscription(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "b", &["m"]);
+        let batch = new_batch(&db, vec![client.id], 3_000);
+        // The client reports only a. b is skipped as unavailable.
+        let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
+
+        // The first attempt fails for a. The job waits for b.
+        let request = result_request(&job.job_uid, vec![error_item("a", "timeout")]);
+        let applied = apply_result(&state, &client, &request, 4_000).unwrap();
+        assert_eq!(applied.job_status, JobStatus::Failed);
+        let stored = db.collect_job_by_uid(&job.job_uid).unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Delivered);
+
+        // The client reports b. The retry succeeds for a and b.
+        let redelivered = deliver_job(&db, batch.batch.id, client.id, &["a", "b"], 5_000);
+        let request = result_request(
+            &redelivered.job_uid,
+            vec![ok_item("a", "sk-a"), ok_item("b", "sk-b")],
+        );
+        let applied = apply_result(&state, &client, &request, 6_000).unwrap();
+
+        assert_eq!(applied.job_status, JobStatus::Succeeded);
+        assert_eq!(item_for(&applied.items, "a").status, ItemStatus::Success);
+        assert_eq!(item_for(&applied.items, "b").status, ItemStatus::Success);
+        assert_eq!(active_keys(&db).len(), 2);
+        let stored = db.collect_job_by_uid(&job.job_uid).unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Succeeded);
+    }
+
+    #[test]
+    fn result_at_the_deadline_finishes_the_job() {
+        let (state, db, client) = new_state();
+        enable_subscription(&db, client.id, "a", &["m"]);
+        enable_subscription(&db, client.id, "b", &["m"]);
+        let batch = new_batch(&db, vec![client.id], 3_000);
+        let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-a")]);
+
+        // The deadline is 3_000 + 180_000. No redelivery is possible after it.
+        let applied = apply_result(&state, &client, &request, 183_000).unwrap();
+
+        assert_eq!(applied.job_status, JobStatus::Partial);
+        let stored = db.collect_job_by_uid(&job.job_uid).unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Partial);
+        assert_eq!(stored.finished_at_ms, Some(183_000));
+    }
+
+    #[test]
     fn unexpected_subscription_rejects_whole_result() {
         let (state, db, client) = new_state();
         enable_subscription(&db, client.id, "a", &["m"]);
@@ -602,10 +696,10 @@ mod tests {
         enable_subscription(&db, client.id, "a", &["m"]);
         let batch = new_batch(&db, vec![client.id], 3_000);
         let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
-        // Deadline is 3_000 + 180_000. Grace is 60_000.
+        // Deadline is 3_000 + 180_000. Grace is 10_000.
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
-        let applied = apply_result(&state, &client, &request, 211_000).unwrap();
+        let applied = apply_result(&state, &client, &request, 192_000).unwrap();
 
         assert_eq!(applied.job_status, JobStatus::Succeeded);
         assert_eq!(active_keys(&db).len(), 1);
@@ -620,11 +714,28 @@ mod tests {
         let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
 
         assert_eq!(
-            apply_error_code(apply_result(&state, &client, &request, 243_001)),
+            apply_error_code(apply_result(&state, &client, &request, 193_001)),
             "job_expired"
         );
         assert!(active_keys(&db).is_empty());
         assert!(db.collect_job_items(job.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn result_at_the_expiry_boundary_is_rejected() {
+        let (state, db, client) = new_state();
+        enable_subscription(&db, client.id, "a", &["m"]);
+        let batch = new_batch(&db, vec![client.id], 3_000);
+        let job = deliver_job(&db, batch.batch.id, client.id, &["a"], 3_001);
+        let request = result_request(&job.job_uid, vec![ok_item("a", "sk-1")]);
+
+        // Deadline is 183_000 and grace is 10_000. The expirer expires the
+        // job at 193_000. The result must not win that race.
+        assert_eq!(
+            apply_error_code(apply_result(&state, &client, &request, 193_000)),
+            "job_expired"
+        );
+        assert!(active_keys(&db).is_empty());
     }
 
     #[test]

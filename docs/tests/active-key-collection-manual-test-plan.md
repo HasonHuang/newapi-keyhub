@@ -323,7 +323,7 @@ curl -s -X PUT "$BASE/api/admin/collect/settings" \
     "job_deadline_secs": 180,
     "offline_after_secs": 180,
     "redeliver_after_secs": 120,
-    "result_grace_secs": 60
+    "result_grace_secs": 10
   }'
 ```
 
@@ -335,7 +335,7 @@ curl -s -X PUT "$BASE/api/admin/collect/settings" \
 curl -s -w '\nHTTP %{http_code}\n' -X PUT "$BASE/api/admin/collect/settings" \
   -H "Authorization: Bearer $ADMIN" \
   -H 'Content-Type: application/json' \
-  -d '{"enabled":true,"poll_timeout_ms":25001,"subscription_timeout_ms":5000,"budget_ms":60000,"max_subscriptions_per_job":8,"job_deadline_secs":180,"offline_after_secs":180,"redeliver_after_secs":120,"result_grace_secs":60}'
+  -d '{"enabled":true,"poll_timeout_ms":25001,"subscription_timeout_ms":5000,"budget_ms":60000,"max_subscriptions_per_job":8,"job_deadline_secs":180,"offline_after_secs":180,"redeliver_after_secs":120,"result_grace_secs":10}'
 ```
 
 4. 再次查询设置。
@@ -1331,7 +1331,7 @@ BATCH_JSON=$(curl -s -X POST "$BASE/api/admin/collect/batches" \
 export BATCH_ID=$(printf '%s' "$BATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["batch"]["id"])')
 ```
 
-3. 等待超过 60 秒。后台进程每 5 秒检查一次。
+3. 等待超过 60 秒。后台进程每 1 秒检查一次。
 
 4. 查询批次详情。
 
@@ -1369,7 +1369,7 @@ PY
 - 返回 400。错误码为 `job_expired`。
 - 不写入 Key。
 
-测试后恢复默认设置：`job_deadline_secs=180`，`result_grace_secs=60`。
+测试后恢复默认设置：`job_deadline_secs=180`，`result_grace_secs=10`。
 
 ### AC-23 服务重启恢复
 

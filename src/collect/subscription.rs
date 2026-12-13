@@ -180,6 +180,31 @@ mod tests {
     }
 
     #[test]
+    fn known_upsert_ignores_unknown_names() {
+        let db = Db::in_memory().unwrap();
+        let client = client(&db, "cli_a");
+        db.upsert_collect_subscriptions(client.id, &["cli_a/a".into()], 10)
+            .unwrap();
+        db.mark_all_collect_subscriptions_unavailable(client.id, 20)
+            .unwrap();
+
+        db.upsert_known_collect_subscriptions(
+            client.id,
+            &["cli_a/a".into(), "cli_a/new".into()],
+            30,
+        )
+        .unwrap();
+        db.upsert_known_collect_subscriptions(client.id, &[], 40)
+            .unwrap();
+
+        let rows = db.list_collect_subscriptions(client.id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "cli_a/a");
+        assert!(rows[0].available);
+        assert_eq!(rows[0].last_seen_ms, Some(30));
+    }
+
+    #[test]
     fn subscription_name_roundtrips_and_rejects_foreign_names() {
         assert!(validate_subscription_name("cli_a/a").is_ok());
         assert!(validate_subscription_name("cli_a/a.b-c_9").is_ok());

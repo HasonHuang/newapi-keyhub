@@ -466,18 +466,27 @@
                 <div class="field">
                   <label for="collect-settings-subscription-timeout">单订阅执行时限（秒）</label>
                   <input id="collect-settings-subscription-timeout" type="number" min="1" max="30" step="1" inputmode="numeric" value="5">
-                  <p class="field-hint">一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒。批次可单独覆盖。</p>
+                  <p class="field-hint">客户端一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒。批次可单独覆盖。</p>
                 </div>
                 <div class="field">
                   <label for="collect-settings-budget">采集总时长（秒）</label>
                   <input id="collect-settings-budget" type="number" min="1" max="300" step="1" inputmode="numeric" value="60">
-                  <p class="field-hint">一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。批次可单独覆盖。</p>
+                  <p class="field-hint">客户端一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。批次可单独覆盖。</p>
                 </div>
                 <div class="field">
                   <label for="collect-settings-deadline">结果等待时限（秒）</label>
                   <input id="collect-settings-deadline" type="number" min="60" max="4200" step="1" inputmode="numeric" value="180">
-                  <p class="field-hint">服务端从创建任务起等待结果的总时限。到点停止重投，再过 60 秒任务过期。范围 60 到 4200 秒。批次可单独覆盖。</p>
+                  <p class="field-hint">服务端从创建任务起等待结果的总时限。到点停止重投；已送达任务再过 <span id="collect-settings-grace-value">10</span> 秒过期。范围 60 到 4200 秒。批次可单独覆盖。后台每秒检查一次。</p>
                 </div>
+              </div>
+              <div class="collect-settings-toggle">
+                <div>
+                  <strong id="collect-settings-allow-new-title">允许上报新订阅</strong>
+                  <p id="collect-settings-allow-new-hint">开启后，客户端上报未知订阅时，服务端会新增订阅。轮询记录订阅名；直接上报还会保存 Key。新订阅没有模型，不参与推送匹配。请先在订阅卡片中填写模型并启用。</p>
+                </div>
+                <button type="button" class="switch" role="switch" aria-checked="false" id="collect-settings-allow-new" aria-labelledby="collect-settings-allow-new-title" aria-describedby="collect-settings-allow-new-hint">
+                  <span class="switch-thumb" aria-hidden="true"></span>
+                </button>
               </div>
               <p class="field-error" id="collect-settings-error" role="alert" hidden></p>
               <div class="form-actions">

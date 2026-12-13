@@ -215,7 +215,7 @@ config: ok
 
 `run` 需要锁。`check` 不需要锁。它不领取任务，也不执行订阅。
 
-`report` 不轮询。它对映射中的每个订阅调用 `/report`。它需要锁，锁路径为 `$KEYHUB_HOME/report.lock`。有本地 Key 时，脚本发送 `{"protocol":2,"subscription":"...","key":"..."}`。没有本地 Key 时，脚本不发送请求，并记为失败。所有订阅处理后，脚本输出 `report: N ok, M failed`。至少一个订阅失败时，脚本退出 `4`。
+`report` 不轮询。它对映射中的每个订阅调用 `/report`。它需要锁，锁路径为 `$KEYHUB_HOME/report.lock`。有本地 Key 时，脚本发送 `{"protocol":2,"subscription":"...","key":"..."}`。没有本地 Key 时，脚本不发送请求，并记为失败。服务端没有的订阅返回 `subscription_not_configured`。管理员开启“允许上报新订阅”后，服务端新增订阅并保存 Key。新订阅没有模型，不参与推送匹配。所有订阅处理后，脚本输出 `report: N ok, M failed`。至少一个订阅失败时，脚本退出 `4`。
 
 ## 退出码
 
@@ -328,7 +328,7 @@ WantedBy=timers.target
 | 订阅为 `permission_denied` | 脚本解引用后是否为普通文件。所有者是否可执行。组和其他用户是否可写。 |
 | 订阅为 `unavailable` | 客户端最近一次上报的映射是否包含这个订阅名。 |
 | 订阅为 `not_found` | 脚本文件是否存在。环境变量是否为空。 |
-| `subscription_not_configured` | 服务端订阅是否存在、已启用并设置模型。 |
+| `subscription_not_configured` | 服务端订阅是否存在、已启用并设置模型。开启“允许上报新订阅”后，直接上报未知订阅会新增订阅并保存 Key。 |
 | 订阅为 `timeout` | 脚本是否超过服务端下发的单订阅执行时限。 |
 | 订阅为 `bad_format` | 输出第一行是否为 Key。输出是否含控制字符。 |
 | 订阅为 `multiple_keys` | 输出是否多于两行非空内容。 |

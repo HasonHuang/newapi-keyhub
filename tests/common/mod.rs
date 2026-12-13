@@ -1,3 +1,6 @@
+// Each integration test crate uses a different subset of these helpers.
+#![allow(dead_code)]
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -49,6 +52,7 @@ pub async fn spawn_app() -> TestApp {
     let state = AppState::new(config, db).expect("app state");
     CollectSettings {
         enabled: true,
+        allow_new_subscriptions: true,
         ..Default::default()
     }
     .save(&state.db)

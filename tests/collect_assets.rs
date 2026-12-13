@@ -110,6 +110,45 @@ fn collect_js_shows_client_presence() {
 }
 
 #[test]
+fn settings_page_has_collect_panel() {
+    assert!(assets::INDEX_HTML.contains("settings-collect-title"));
+    assert!(assets::INDEX_HTML.contains("collect-settings-enabled"));
+    assert!(assets::INDEX_HTML.contains("collect-settings-allow-new"));
+    assert!(assets::INDEX_HTML.contains("collect-settings-allow-new-hint"));
+    assert!(assets::APP_JS.contains("renderCollectSettings"));
+    assert!(assets::APP_JS.contains("allow_new_subscriptions"));
+    assert!(assets::APP_JS.contains("toggleCollectAllowNew"));
+    assert!(assets::APP_JS.contains("adminApi('/collect/settings')"));
+}
+
+#[test]
+fn collect_js_renders_a_compact_client_detail() {
+    assert!(assets::COLLECT_JS.contains("collect-client-name-row"));
+    assert!(assets::COLLECT_JS.contains("collect-client-subline"));
+    assert!(assets::COLLECT_JS.contains("collectClientStat"));
+    assert!(assets::COLLECT_JS.contains("collectRelativeTime"));
+    assert!(assets::COLLECT_JS.contains("最近上报失败"));
+    assert!(assets::COLLECT_JS.contains("令牌指纹只显示哈希前 8 位"));
+    assert!(assets::STYLE_CSS.contains(".collect-client-name-row"));
+    assert!(assets::STYLE_CSS.contains(".collect-client-subline"));
+    assert!(assets::STYLE_CSS.contains(".collect-stat-hint"));
+}
+
+#[test]
+fn collect_js_edits_a_client_in_a_modal() {
+    assert!(assets::COLLECT_JS.contains("collectClientEditDialog"));
+    assert!(assets::COLLECT_JS.contains("编辑客户端"));
+    assert!(assets::COLLECT_JS.contains("collect-client-edit-host"));
+    assert!(assets::COLLECT_JS.contains("collectClientEditForm"));
+}
+
+#[test]
+fn collect_js_labels_waiting_and_timeout_reasons() {
+    assert!(assets::COLLECT_JS.contains("subscription_not_reported: '客户端未上报订阅'"));
+    assert!(assets::COLLECT_JS.contains("result_timeout: '结果等待超时'"));
+}
+
+#[test]
 fn collect_js_labels_all_item_errors() {
     assert!(assets::COLLECT_JS.contains("missing_item: '客户端未返回该订阅'"));
     assert!(assets::COLLECT_JS.contains("internal: '服务端内部错误'"));
@@ -191,20 +230,24 @@ fn collect_js_has_batch_parameter_fields() {
 }
 
 #[test]
+fn collect_js_shows_batch_start_and_result_grace() {
+    assert!(assets::COLLECT_JS.contains("'开始时间'"));
+    assert!(assets::COLLECT_JS.contains("'结果宽限'"));
+    assert!(assets::COLLECT_JS.contains("'最晚过期时间'"));
+    assert!(assets::COLLECT_JS.contains("客户端一个订阅脚本最多执行多久"));
+    assert!(assets::COLLECT_JS.contains("客户端一次任务里所有订阅共用的总时间"));
+    assert!(assets::INDEX_HTML.contains("collect-settings-grace-value"));
+    assert!(assets::INDEX_HTML.contains("客户端一个订阅脚本最多执行多久"));
+    assert!(assets::INDEX_HTML.contains("客户端一次任务里所有订阅共用的总时间"));
+}
+
+#[test]
 fn collect_js_has_schedule_panel() {
     for text in ["定时采集", "新增定时采集", "周期表达式", "上次跳过"] {
         assert!(assets::COLLECT_JS.contains(text), "missing {text}");
     }
     assert!(assets::COLLECT_JS.contains("/collect/schedules"));
     assert!(assets::COLLECT_JS.contains("collectClientPicker"));
-}
-
-#[test]
-fn settings_page_has_collect_panel() {
-    assert!(assets::INDEX_HTML.contains("settings-collect-title"));
-    assert!(assets::INDEX_HTML.contains("collect-settings-enabled"));
-    assert!(assets::APP_JS.contains("renderCollectSettings"));
-    assert!(assets::APP_JS.contains("adminApi('/collect/settings')"));
 }
 
 #[test]

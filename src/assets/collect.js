@@ -54,6 +54,12 @@ const COLLECT_ITEM_ERROR_LABELS = {
   internal: '服务端内部错误',
 };
 
+const COLLECT_CLIENT_ERROR_LABELS = {
+  ...COLLECT_ITEM_ERROR_LABELS,
+  subscription_not_configured: '订阅未配置、未启用或缺少模型',
+  bad_request: '请求格式错误',
+};
+
 const COLLECT_TRIGGER_LABELS = {
   manual: '手动',
   retry: '重试',
@@ -74,6 +80,8 @@ const COLLECT_SKIP_REASON_LABELS = {
 const COLLECT_BATCH_NOTE_LABELS = {
   no_eligible_clients: '无可执行客户端',
   no_available_subscriptions: '订阅不在客户端映射中',
+  subscription_not_reported: '客户端未上报订阅',
+  result_timeout: '结果等待超时',
   server_restart: '服务重启，任务失败',
 };
 
@@ -101,6 +109,11 @@ function collectTriggerLabel(value) {
 
 function collectSkipReason(value) {
   return collectLabel(COLLECT_SKIP_REASON_LABELS, value);
+}
+
+function collectClientErrorLabel(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  return COLLECT_CLIENT_ERROR_LABELS[value] || String(value);
 }
 
 function collectBatchNote(value) {
@@ -145,11 +158,13 @@ function collectErrorText(err, fallback = '操作失败。') {
 
 function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect-batch') {
   const wrap = collectEl('div', 'collect-batch-params');
+  const graceValue = Number(defaults.result_grace_secs);
+  const graceSecs = Number.isFinite(graceValue) ? graceValue : 10;
   const definitions = [
     {
       key: 'subscription_timeout_secs',
       label: '单订阅执行时限（秒）',
-      hint: '一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒。',
+      hint: '客户端一个订阅脚本最多执行多久。防止一个脚本卡住整个任务。范围 1 到 30 秒。',
       min: 1,
       max: 30,
       fallback: Math.round((Number(defaults.subscription_timeout_ms) || 5000) / 1000),
@@ -157,7 +172,7 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     {
       key: 'budget_secs',
       label: '采集总时长（秒）',
-      hint: '一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。',
+      hint: '客户端一次任务里所有订阅共用的总时间。用完不再执行剩余订阅。范围 1 到 300 秒。',
       min: 1,
       max: 300,
       fallback: Math.round((Number(defaults.budget_ms) || 60000) / 1000),
@@ -165,7 +180,7 @@ function collectBatchParamFields(defaults = {}, values = {}, idPrefix = 'collect
     {
       key: 'job_deadline_secs',
       label: '结果等待时限（秒）',
-      hint: '服务端从创建任务起等待结果的总时限。到点停止重投，再过 60 秒任务过期。范围 60 到 4200 秒。',
+      hint: `服务端从创建任务起等待结果的总时限。到点停止重投；已送达任务再过 ${graceSecs} 秒过期。范围 60 到 4200 秒。`,
       min: 60,
       max: 4200,
       fallback: Number(defaults.job_deadline_secs) || 180,
@@ -342,6 +357,21 @@ function collectTime(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '—';
   return date.toLocaleString();
+}
+
+function collectRelativeTime(value) {
+  if (value === null || value === undefined) return '从未';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (seconds < 45) return '刚刚';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} 天前`;
+  return collectTime(value);
 }
 
 function collectTextCell(text, className) {
@@ -809,54 +839,123 @@ function renderClientDetail(root, client, subscriptions) {
       mountClients(root);
     }),
   );
-  toolbar.append(toolbarFields);
+  const toolbarActions = collectEl('div', 'toolbar-actions');
+  toolbarActions.append(
+    collectButton('刷新', 'btn-secondary', 'i-refresh', () => {
+      showClientDetail(root, client.id, { preserveScroll: true });
+    }),
+    collectButton('编辑客户端', 'btn-primary', 'i-edit', () => {
+      collectClientEditDialog(root, client);
+    }),
+  );
+  toolbar.append(toolbarFields, toolbarActions);
+
+  const enabledCount = subscriptions.filter((item) => item.enabled).length;
+  const reportedCount = subscriptions.filter((item) => item.available).length;
+  const presenceKind = ['online', 'collecting', 'stale', 'offline'].includes(client.presence)
+    ? client.presence
+    : '';
 
   const infoPanel = collectEl('section', 'panel');
-  const infoHead = collectEl('header', 'panel-head');
-  const infoHeading = collectEl('div');
-  infoHeading.append(collectEl('h2', '', '客户端信息'), collectEl('p', '', '令牌只在创建或轮换时显示一次。'));
-  infoHead.append(infoHeading, collectStatusBadge(client.status));
-  const infoList = document.createElement('dl');
-  infoList.className = 'mini-list';
-  collectDefinition(infoList, '名称', client.name);
-  collectDefinition(infoList, '客户端标识', client.slug);
-  collectDefinition(infoList, '状态', collectStatusLabel(client.status));
-  collectDefinition(infoList, '在线状态', collectPresenceLabel(client.presence));
-  collectDefinition(infoList, '客户端版本', client.agent_version || '—');
-  collectDefinition(infoList, '最近上报', collectTime(client.last_seen_ms));
-  collectDefinition(infoList, '最近成功', collectTime(client.last_success_ms));
-  collectDefinition(infoList, '错误码', client.last_error_code || '—');
-  collectDefinition(infoList, '令牌指纹', client.token_fingerprint || '—');
-  infoPanel.append(infoHead, infoList);
+  infoPanel.setAttribute('aria-labelledby', 'collect-client-title');
+  const infoHead = collectEl('header', 'panel-head collect-client-head');
+  const identity = collectEl('div', 'collect-client-identity');
+  const nameRow = collectEl('div', 'collect-client-name-row');
+  const name = collectEl('h2', '', client.name);
+  name.id = 'collect-client-title';
+  nameRow.append(name, collectStatusBadge(client.status), collectPresenceBadge(client.presence));
+  const subline = collectEl('p', 'collect-client-subline');
+  subline.append(collectCode(client.slug));
+  if (client.agent_version) {
+    subline.append(
+      collectEl('span', 'collect-client-sep', '·'),
+      collectEl('span', '', `客户端 ${client.agent_version}`),
+    );
+  }
+  identity.append(nameRow, subline);
+  infoHead.append(identity);
+  infoPanel.append(infoHead);
+
+  const stats = collectEl('div', 'collect-detail-stats');
+  stats.append(
+    collectClientStat('在线状态', collectPresenceLabel(client.presence), '', presenceKind),
+    collectClientStat(
+      '订阅',
+      `${enabledCount} / ${subscriptions.length}`,
+      `已上报 ${reportedCount} 个`,
+    ),
+    collectClientStat(
+      '最近上报',
+      collectRelativeTime(client.last_seen_ms),
+      client.last_seen_ms ? collectTime(client.last_seen_ms) : '—',
+    ),
+    collectClientStat(
+      '最近成功',
+      collectRelativeTime(client.last_success_ms),
+      client.last_success_ms ? collectTime(client.last_success_ms) : '—',
+    ),
+  );
+  infoPanel.append(stats);
+
+  if (client.last_error_code) {
+    const notice = collectEl('div', 'notice notice-warning collect-client-error');
+    notice.append(collectIcon('i-alert'));
+    const lines = collectEl('div', 'notice-lines');
+    const title = collectEl('p');
+    title.append(
+      collectEl('strong', '', '最近上报失败'),
+      document.createTextNode(` · ${collectClientErrorLabel(client.last_error_code)}`),
+    );
+    lines.append(title);
+    if (client.last_error) lines.append(collectEl('p', '', client.last_error));
+    lines.append(
+      collectEl('code', 'mono collect-client-error-code', client.last_error_code),
+    );
+    notice.append(lines);
+    infoPanel.append(notice);
+  }
+
+  const facts = collectEl('dl', 'collect-detail-meta collect-client-facts');
+  collectDefinition(facts, '客户端标识', collectCode(client.slug));
+  collectDefinition(facts, '客户端版本', client.agent_version || '—');
+  collectDefinition(facts, '状态', collectStatusLabel(client.status));
+  collectDefinition(
+    facts,
+    '令牌指纹',
+    client.token_fingerprint ? collectCode(client.token_fingerprint) : '—',
+  );
+  collectDefinition(facts, '创建时间', collectTime(client.created_at_ms));
+  collectDefinition(facts, '最近更新', collectTime(client.updated_at_ms));
   infoPanel.append(
+    facts,
     collectEl(
       'p',
-      'field-hint collect-info-hint',
-      '仅显示令牌哈希前 8 位，用于核对，不暴露完整哈希。',
+      'panel-note',
+      '令牌指纹只显示哈希前 8 位，用于核对；不显示完整令牌。',
     ),
   );
 
-  const editPanel = collectEl('section', 'panel');
-  const editHead = collectEl('header', 'panel-head');
-  const editHeading = collectEl('div');
-  editHeading.append(collectEl('h2', '', '编辑客户端'), collectEl('p', '', '保存后立即生效。'));
-  editHead.append(editHeading);
-  editPanel.append(editHead, collectClientEditForm(root, client));
-
   const subscriptionsPanel = collectEl('section', 'panel');
+  subscriptionsPanel.setAttribute('aria-labelledby', 'collect-subscriptions-title');
   const subscriptionsHead = collectEl('header', 'panel-head');
   const subscriptionsHeading = collectEl('div');
+  const subscriptionsTitle = collectEl('h2', '', '订阅');
+  subscriptionsTitle.id = 'collect-subscriptions-title';
   subscriptionsHeading.append(
-    collectEl('h2', '', '订阅'),
+    subscriptionsTitle,
     collectEl('p', '', '一个订阅对应一个 Key。一个订阅可以包含多个模型。'),
   );
-  const enabledCount = subscriptions.filter((item) => item.enabled).length;
   const subscriptionsActions = collectEl('div', 'panel-actions');
   subscriptionsActions.append(
     collectEl(
       'span',
       'subscription-summary',
       `已启用 ${enabledCount} / 共 ${subscriptions.length}`,
+    ),
+    collectEl(
+      'span',
+      `subscription-summary${reportedCount < subscriptions.length ? ' is-warning' : ''}`,
+      `已上报 ${reportedCount} / 共 ${subscriptions.length}`,
     ),
     collectButton('新增订阅', 'btn-secondary btn-sm', 'i-plus', () =>
       collectSubscriptionCreateDialog(root, client),
@@ -868,17 +967,69 @@ function renderClientDetail(root, client, subscriptions) {
     collectSubscriptionsList(root, client, subscriptions),
   );
 
-  root.append(toolbar, infoPanel, editPanel, subscriptionsPanel);
+  root.append(toolbar, infoPanel, subscriptionsPanel);
 }
 
 function collectDefinition(list, term, value) {
   const row = document.createElement('div');
-  row.append(collectEl('dt', '', term), collectEl('dd', '', value));
+  const valueNode = collectEl('dd');
+  if (value instanceof Node) {
+    valueNode.append(value);
+  } else {
+    valueNode.textContent = value === null || value === undefined ? '—' : String(value);
+  }
+  row.append(collectEl('dt', '', term), valueNode);
   list.append(row);
 }
 
-function collectClientEditForm(root, client) {
-  const form = collectEl('div', 'collect-form');
+function collectCode(text) {
+  return collectEl('code', 'mono', text);
+}
+
+function collectClientStat(label, value, hint, kind = '') {
+  const stat = collectEl('div', `collect-stat${kind ? ` is-${kind}` : ''}`);
+  stat.append(
+    collectEl('span', 'collect-stat-label', label),
+    collectEl('strong', 'collect-stat-value', value),
+  );
+  if (hint) stat.append(collectEl('span', 'collect-stat-hint', hint));
+  return stat;
+}
+
+function collectClientEditDialog(root, client) {
+  let form = null;
+  let saved = false;
+  openModal({
+    title: `编辑客户端 · ${client.name}`,
+    body: '<div id="collect-client-edit-host"></div>',
+    actions: [
+      { label: '取消', variant: 'ghost' },
+      {
+        label: '保存',
+        variant: 'primary',
+        onClick: async () => {
+          saved = form ? await form.submit() : false;
+          return saved;
+        },
+      },
+    ],
+    onClose: () => {
+      if (!saved) return;
+      showClientDetail(root, client.id, { preserveScroll: true }).then(() => {
+        const button = [...root.querySelectorAll('button')].find(
+          (node) => node.textContent.trim() === '编辑客户端',
+        );
+        if (button) button.focus();
+      });
+    },
+  });
+  const host = $('#collect-client-edit-host');
+  form = collectClientEditForm(client);
+  if (host) host.append(form.node);
+}
+
+function collectClientEditForm(client) {
+  const form = collectEl('div', 'modal-form');
 
   const row = collectEl('div', 'form-row');
   const nameField = collectEl('div', 'field');
@@ -930,15 +1081,10 @@ function collectClientEditForm(root, client) {
   errorNode.setAttribute('role', 'alert');
   errorNode.hidden = true;
 
-  const actions = collectEl('div', 'form-actions');
-  const submitButton = collectButton('保存客户端', 'btn-primary', null, save);
-  actions.append(submitButton);
+  form.append(row, errorNode);
 
-  form.append(row, errorNode, actions);
-
-  async function save() {
+  async function submit() {
     errorNode.hidden = true;
-    setBusy(submitButton, true);
     const body = {
       name: nameInput.value.trim(),
     };
@@ -951,17 +1097,16 @@ function collectClientEditForm(root, client) {
         body,
       });
       toast('客户端已保存。');
-      await showClientDetail(root, client.id, { preserveScroll: true });
+      return true;
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) return;
+      if (err instanceof ApiError && err.status === 401) return false;
       errorNode.textContent = collectErrorText(err, '保存失败。');
       errorNode.hidden = false;
-    } finally {
-      setBusy(submitButton, false);
+      return false;
     }
   }
 
-  return form;
+  return { node: form, submit };
 }
 
 function collectChipField({
@@ -1199,7 +1344,7 @@ function collectSubscriptionsList(root, client, subscriptions) {
   const list = collectEl('div', 'subscription-list');
   if (!subscriptions.length) {
     list.append(
-      collectEl('p', 'table-placeholder', '暂无订阅。点击“新增订阅”添加。客户端上报映射后也会自动新增。'),
+      collectEl('p', 'table-placeholder', '暂无订阅。点击“新增订阅”添加。开启“允许上报新订阅”后，客户端上报的未知订阅会自动新增。'),
     );
     return list;
   }
@@ -1299,7 +1444,7 @@ function collectSubscriptionCard(root, client, subscription, index) {
   async function remove() {
     const confirmed = await collectConfirm({
       title: '删除订阅',
-      message: `确定删除订阅 “${subscription.name}” 吗？如果客户端仍上报这个订阅，下次轮询会重新添加。`,
+      message: `确定删除订阅 “${subscription.name}” 吗？如果客户端仍上报这个订阅，且开启了“允许上报新订阅”，下次轮询会重新添加。`,
       confirmLabel: '删除',
       danger: true,
     });
@@ -1646,6 +1791,7 @@ async function mountBatches(root) {
     '状态',
     '客户端（成功/失败/跳过/总数）',
     '创建时间',
+    '开始时间',
     '完成时间',
     '推送',
   ].forEach((label) => {
@@ -2016,7 +2162,7 @@ async function mountBatches(root) {
   function renderList(items) {
     listBody.replaceChildren();
     if (!items.length) {
-      listBody.append(collectEmptyRow(7, '还没有采集批次。', '新增批次', openBatchForm));
+      listBody.append(collectEmptyRow(8, '还没有采集批次。', '新增批次', openBatchForm));
       return;
     }
     items.forEach((batch) => {
@@ -2039,6 +2185,7 @@ async function mountBatches(root) {
         statusCell,
         collectClientCountsCell(batch),
         collectTextCell(fmtTime(batch.created_at_ms)),
+        collectTextCell(fmtTime(batch.started_at_ms)),
         collectTextCell(fmtTime(batch.finished_at_ms)),
         collectTextCell(
           batch.push_run_id === null || batch.push_run_id === undefined
@@ -2184,16 +2331,20 @@ async function mountBatchDetail(root, id, options = {}) {
   let detail;
   let detailSchedules = [];
   let detailClients = [];
+  let detailSettings = null;
   try {
     const results = await Promise.all([
       adminApi(`/collect/batches/${id}`),
       adminApi('/collect/schedules').catch(() => null),
       adminApi('/collect/clients').catch(() => []),
+      adminApi('/collect/settings').catch(() => null),
     ]);
     detail = results[0];
     detailSchedules =
       results[1] && Array.isArray(results[1].items) ? results[1].items : [];
     detailClients = Array.isArray(results[2]) ? results[2] : [];
+    detailSettings =
+      results[3] && typeof results[3] === 'object' ? results[3] : null;
   } catch (err) {
     if (mountSeq !== collectBatchMount) return;
     if (err instanceof ApiError && err.status === 401) return;
@@ -2209,6 +2360,8 @@ async function mountBatchDetail(root, id, options = {}) {
 
   const batch = detail.batch;
   const jobs = Array.isArray(detail.jobs) ? detail.jobs : [];
+  const graceRaw = detailSettings ? Number(detailSettings.result_grace_secs) : NaN;
+  const graceSecs = Number.isFinite(graceRaw) ? graceRaw : null;
   const subscriptionSchedule =
     batch.schedule_id === null || batch.schedule_id === undefined
       ? null
@@ -2273,7 +2426,18 @@ async function mountBatchDetail(root, id, options = {}) {
       ? `${batch.job_deadline_secs} 秒`
       : '—',
   );
+  if (graceSecs !== null) {
+    collectDefinition(infoList, '结果宽限', `${graceSecs} 秒`);
+    if (typeof batch.job_deadline_secs === 'number') {
+      collectDefinition(
+        infoList,
+        '最晚过期时间',
+        fmtTime(batch.created_at_ms + (batch.job_deadline_secs + graceSecs) * 1000),
+      );
+    }
+  }
   collectDefinition(infoList, '创建时间', fmtTime(batch.created_at_ms));
+  collectDefinition(infoList, '开始时间', fmtTime(batch.started_at_ms));
   collectDefinition(infoList, '完成时间', fmtTime(batch.finished_at_ms));
   if (batch.note) collectDefinition(infoList, '备注', collectBatchNote(batch.note));
   infoPanel.append(infoHead, stats, infoList);
@@ -2507,11 +2671,11 @@ function renderJobCard(entry, clientById) {
   if (job.error) facts.push(['详情', job.error]);
   facts.forEach(([label, value]) => collectDefinition(meta, label, value));
 
-  card.append(head, meta, renderJobItems(items));
+  card.append(head, meta, renderJobItems(items, job));
   return card;
 }
 
-function renderJobItems(items) {
+function renderJobItems(items, job = {}) {
   const table = collectEl('table', 'data-table collect-items-table');
   table.append(collectEl('caption', 'sr-only', '采集结果'));
   const thead = document.createElement('thead');
@@ -2524,7 +2688,13 @@ function renderJobItems(items) {
   thead.append(headRow);
   const tbody = document.createElement('tbody');
   if (!items.length) {
-    tbody.append(collectPlaceholderRow(5, '没有结果项。'));
+    const waitingText =
+      job.status === 'queued'
+        ? '等待客户端上报订阅。客户端上报后，任务会自动送达。'
+        : job.status === 'delivered'
+          ? '等待客户端返回结果。'
+          : '没有结果项。';
+    tbody.append(collectPlaceholderRow(5, waitingText));
   } else {
     items.forEach((item) => {
       const row = document.createElement('tr');

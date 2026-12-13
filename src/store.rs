@@ -1732,7 +1732,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
               WHEN models IS NULL THEN 1
               WHEN json_valid(models) = 0 THEN 1
               WHEN json_type(models) != 'array' THEN 1
-              WHEN json_array_length(models) = 0 THEN 1
+              WHEN json_array_length(models) = 0 AND model != '' THEN 1
+              WHEN json_array_length(models) = 0 AND model = '' THEN 0
               WHEN NOT EXISTS (
                   SELECT 1 FROM json_each(api_keys.models)
                    WHERE json_each.value = api_keys.model
@@ -2013,14 +2014,26 @@ fn map_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKey> {
 }
 
 fn decode_models(stored: Option<&str>, model: &str) -> Vec<String> {
-    if let Some(stored) = stored
-        && let Ok(models) = serde_json::from_str::<Vec<String>>(stored)
-        && !models.is_empty()
-        && models.iter().any(|value| value == model)
-    {
-        return models;
+    let Some(stored) = stored else {
+        return vec![model.to_string()];
+    };
+    let Ok(models) = serde_json::from_str::<Vec<String>>(stored) else {
+        return vec![model.to_string()];
+    };
+    if models.is_empty() {
+        // A record-only key has no models. The empty primary model tells the
+        // two cases apart: a legacy row keeps its primary model.
+        return if model.is_empty() {
+            Vec::new()
+        } else {
+            vec![model.to_string()]
+        };
     }
-    vec![model.to_string()]
+    if models.iter().any(|value| value == model) {
+        models
+    } else {
+        vec![model.to_string()]
+    }
 }
 
 fn same_model_set(left: &[String], right: &[String]) -> bool {
@@ -2723,6 +2736,24 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let key = db.active_keys().unwrap().remove(0);
         assert_eq!(key.models, vec!["primary"]);
+    }
+
+    #[test]
+    fn record_only_keys_keep_an_empty_model_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record-only.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.ingest_key(input_models("sk-new", "cli_a/new", &[]), 1_000)
+                .unwrap();
+        }
+
+        // The startup repair must not turn the empty list into [""].
+        let db = Db::open(&path).unwrap();
+        let key = db.active_keys().unwrap().remove(0);
+        assert_eq!(key.key, "sk-new");
+        assert!(key.models.is_empty());
+        assert_eq!(key.model, "");
     }
 
     #[test]

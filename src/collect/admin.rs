@@ -38,6 +38,8 @@ const TOKEN_NOTICE: &str = "此令牌只显示一次。请立即保存。";
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CollectSettingsView {
     pub enabled: bool,
+    #[serde(default)]
+    pub allow_new_subscriptions: bool,
     pub poll_timeout_ms: u64,
     pub subscription_timeout_ms: u64,
     pub budget_ms: u64,
@@ -52,6 +54,7 @@ impl From<CollectSettings> for CollectSettingsView {
     fn from(value: CollectSettings) -> Self {
         Self {
             enabled: value.enabled,
+            allow_new_subscriptions: value.allow_new_subscriptions,
             poll_timeout_ms: value.poll_timeout_ms,
             subscription_timeout_ms: value.subscription_timeout_ms,
             budget_ms: value.budget_ms,
@@ -68,6 +71,7 @@ impl From<CollectSettingsView> for CollectSettings {
     fn from(value: CollectSettingsView) -> Self {
         Self {
             enabled: value.enabled,
+            allow_new_subscriptions: value.allow_new_subscriptions,
             poll_timeout_ms: value.poll_timeout_ms,
             subscription_timeout_ms: value.subscription_timeout_ms,
             budget_ms: value.budget_ms,
@@ -278,7 +282,10 @@ async fn put_collect_settings(
         &state,
         "settings_updated",
         None,
-        format!("enabled={}", settings.enabled),
+        format!(
+            "enabled={} allow_new_subscriptions={}",
+            settings.enabled, settings.allow_new_subscriptions
+        ),
     )?;
     Ok(ok(CollectSettingsView::from(settings)))
 }
@@ -2142,7 +2149,7 @@ mod tests {
         assert_eq!(data["job_deadline_secs"], 180);
         assert_eq!(data["offline_after_secs"], 180);
         assert_eq!(data["redeliver_after_secs"], 120);
-        assert_eq!(data["result_grace_secs"], 60);
+        assert_eq!(data["result_grace_secs"], 10);
     }
 
     #[tokio::test]

@@ -291,16 +291,11 @@ pub fn recompute_batch(db: &Db, batch_id: i64, now_ms: i64) -> Result<CollectBat
             .map(str::to_string)
     };
 
-    let started_at_ms = if status == BatchStatus::Running {
-        batch.started_at_ms.or_else(|| {
-            jobs.iter()
-                .filter_map(|job| job.delivered_at_ms)
-                .min()
-                .or(Some(now_ms))
-        })
-    } else {
-        batch.started_at_ms
-    };
+    // The start time records the first job delivery. A batch that only has
+    // queued jobs has not started collection, so the value stays empty.
+    let started_at_ms = batch
+        .started_at_ms
+        .or_else(|| jobs.iter().filter_map(|job| job.delivered_at_ms).min());
 
     let terminal = matches!(
         status,
@@ -901,7 +896,8 @@ mod tests {
         .unwrap();
         let batch = recompute_batch(&db, creation.batch.id, 200).unwrap();
         assert_eq!(batch.status, BatchStatus::Running);
-        assert_eq!(batch.started_at_ms, Some(200));
+        // No job was delivered, so collection did not start.
+        assert_eq!(batch.started_at_ms, None);
         assert_eq!(batch.finished_at_ms, None);
     }
 
@@ -929,8 +925,18 @@ mod tests {
             100,
         )
         .unwrap();
-        db.fail_collect_job_no_available_subscriptions(creation.jobs[0].id, 200)
-            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_jobs
+                    SET status = 'failed',
+                        error_code = 'no_available_subscriptions',
+                        finished_at_ms = 200
+                  WHERE id = ?1",
+                params![creation.jobs[0].id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
         assert_eq!(batch.status, BatchStatus::Failed);
         assert_eq!(batch.note, Some("no_available_subscriptions".to_string()));
@@ -950,8 +956,18 @@ mod tests {
             100,
         )
         .unwrap();
-        db.fail_collect_job_no_available_subscriptions(creation.jobs[0].id, 200)
-            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE collect_jobs
+                    SET status = 'failed',
+                        error_code = 'no_available_subscriptions',
+                        finished_at_ms = 200
+                  WHERE id = ?1",
+                params![creation.jobs[0].id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         finish_job(&db, creation.jobs[1].id, JobStatus::Failed, 200);
         let batch = recompute_batch(&db, creation.batch.id, 300).unwrap();
         assert_eq!(batch.status, BatchStatus::Failed);

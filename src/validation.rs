@@ -98,6 +98,23 @@ pub fn validate_key_update(key: &str) -> Result<String, ValidationError> {
     clean_text("key", key, MAX_KEY_LEN)
 }
 
+/// Validate one key that has no model list.
+///
+/// A record-only key has no models yet. It is stored, but it cannot match a
+/// push rule until the subscription gets models.
+pub fn validate_record_only_ingest(
+    key: &str,
+    subscription: &str,
+) -> Result<NormalizedIngest, ValidationError> {
+    let key = clean_text("key", key, MAX_KEY_LEN)?;
+    let subscription = clean_text("subscription", subscription, MAX_SUBSCRIPTION_LEN)?;
+    Ok(NormalizedIngest {
+        key,
+        subscription,
+        models: Vec::new(),
+    })
+}
+
 fn clean_models(models: Vec<String>, field: &'static str) -> Result<Vec<String>, ValidationError> {
     if models.is_empty() {
         return Err(ValidationError::new(
@@ -289,6 +306,25 @@ mod tests {
         assert_eq!(validate_key_update("sk-a\nsk-b").unwrap_err().field, "key");
         let key = "x".repeat(MAX_KEY_LEN + 1);
         assert_eq!(validate_key_update(&key).unwrap_err().field, "key");
+    }
+
+    #[test]
+    fn record_only_ingest_accepts_an_empty_model_list() {
+        let got = validate_record_only_ingest("  sk-abc  ", " cli_a/new ").unwrap();
+        assert_eq!(got.key, "sk-abc");
+        assert_eq!(got.subscription, "cli_a/new");
+        assert!(got.models.is_empty());
+
+        assert_eq!(
+            validate_record_only_ingest(" ", "cli_a/new")
+                .unwrap_err()
+                .field,
+            "key"
+        );
+        assert_eq!(
+            validate_record_only_ingest("sk", " ").unwrap_err().field,
+            "subscription"
+        );
     }
 
     #[test]

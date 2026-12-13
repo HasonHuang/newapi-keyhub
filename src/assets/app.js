@@ -2149,6 +2149,17 @@ function renderCollectSettings(settings) {
   $('#collect-settings-deadline').value = String(
     Number(settings.job_deadline_secs) || 180,
   );
+  const graceNode = $('#collect-settings-grace-value');
+  if (graceNode) {
+    const grace = Number(settings.result_grace_secs);
+    graceNode.textContent = Number.isFinite(grace) ? String(grace) : '10';
+  }
+  const allowNew = $('#collect-settings-allow-new');
+  if (allowNew) {
+    const allow = Boolean(settings.allow_new_subscriptions);
+    allowNew.classList.toggle('is-on', allow);
+    allowNew.setAttribute('aria-checked', String(allow));
+  }
   const error = $('#collect-settings-error');
   if (error) {
     error.textContent = '';
@@ -2156,13 +2167,22 @@ function renderCollectSettings(settings) {
   }
 }
 
-function toggleCollectSettings() {
-  const button = $('#collect-settings-enabled');
+function toggleSwitch(button) {
   if (!button) return;
   const next = button.getAttribute('aria-checked') !== 'true';
   button.classList.toggle('is-on', next);
   button.setAttribute('aria-checked', String(next));
-  button.setAttribute('aria-label', next ? '停用采集客户端' : '启用采集客户端');
+}
+
+function toggleCollectSettings() {
+  const button = $('#collect-settings-enabled');
+  if (!button) return;
+  toggleSwitch(button);
+  button.setAttribute('aria-label', button.getAttribute('aria-checked') === 'true' ? '停用采集客户端' : '启用采集客户端');
+}
+
+function toggleCollectAllowNew() {
+  toggleSwitch($('#collect-settings-allow-new'));
 }
 
 async function saveCollectSettings() {
@@ -2192,6 +2212,8 @@ async function saveCollectSettings() {
       body: {
         ...(state.collectSettings || {}),
         enabled: $('#collect-settings-enabled').getAttribute('aria-checked') === 'true',
+        allow_new_subscriptions:
+          $('#collect-settings-allow-new').getAttribute('aria-checked') === 'true',
         subscription_timeout_ms: subscriptionSeconds * 1000,
         budget_ms: budgetSeconds * 1000,
         job_deadline_secs: deadlineSeconds,
@@ -4045,6 +4067,10 @@ function bindStaticEvents() {
   $('#retention-save').addEventListener('click', saveRetentionSettings);
   $('#retention-prune').addEventListener('click', pruneRuns);
   $('#collect-settings-enabled').addEventListener('click', toggleCollectSettings);
+  const collectAllowNew = $('#collect-settings-allow-new');
+  if (collectAllowNew) {
+    collectAllowNew.addEventListener('click', toggleCollectAllowNew);
+  }
   $('#collect-settings-save').addEventListener('click', saveCollectSettings);
   ['#newapi-host', '#newapi-token'].forEach((selector) => {
     $(selector).addEventListener('input', () => {
