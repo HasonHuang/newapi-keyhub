@@ -6,6 +6,19 @@ const TOKEN_KEY = 'kb_admin_token';
 const THEME_KEY = 'kb_theme';
 const PAGE_SIZE = 50;
 const RUNS_PAGE_SIZE = 20;
+const HEALTH_INTERVAL_MS = 30000;
+const HEALTH_RETRY_MS = 5000;
+const HEALTH_TIMEOUT_MS = 5000;
+const HEALTH_LABELS = {
+  checking: '连接中…',
+  online: '已连接',
+  offline: '已断开',
+};
+const HEALTH_TITLES = {
+  checking: '正在检查与 KeyHub 服务的连接',
+  online: '与 KeyHub 服务的连接正常',
+  offline: '无法连接 KeyHub 服务，正在重试',
+};
 
 const VIEWS = {
   overview: {
@@ -106,6 +119,7 @@ document.addEventListener('DOMContentLoaded', init);
 function init() {
   initTheme();
   bindStaticEvents();
+  bindHealthEvents();
   window.addEventListener('hashchange', routeFromHash);
 
   if (state.token) {
@@ -161,6 +175,7 @@ async function verifySession() {
 }
 
 function showLogin(message = '') {
+  stopHealthMonitor();
   const app = $('#app');
   const login = $('#login-view');
   const boot = $('#boot-screen');
@@ -200,6 +215,7 @@ function showApp() {
   if (state.view !== 'channels' && state.view !== 'rules') {
     loadAuthorizations().catch(() => {});
   }
+  startHealthMonitor();
 }
 
 function logout(message = '') {
@@ -302,6 +318,7 @@ async function adminApi(path, options = {}) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
+    requestHealthCheck();
     throw new ApiError(0, 'network_error', '网络错误，无法连接服务。');
   }
 
@@ -343,6 +360,146 @@ async function readJson(response) {
     );
   }
   return payload.data;
+}
+
+/* ---------- Backend health ---------- */
+
+let healthRunning = false;
+let healthGeneration = 0;
+let healthTimer = null;
+let healthAbort = null;
+let healthInFlight = false;
+let healthCheckPending = false;
+
+function bindHealthEvents() {
+  window.addEventListener('online', requestHealthCheck);
+  window.addEventListener('offline', () => {
+    if (!healthRunning) return;
+    setHealthStatus('offline');
+    clearHealthTimer();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!healthRunning) return;
+    if (document.visibilityState === 'visible') {
+      requestHealthCheck();
+    } else {
+      clearHealthTimer();
+    }
+  });
+}
+
+function startHealthMonitor() {
+  if (healthRunning) return;
+  healthRunning = true;
+  healthGeneration += 1;
+  healthCheckPending = false;
+  setHealthStatus('checking');
+  requestHealthCheck();
+}
+
+function stopHealthMonitor() {
+  healthRunning = false;
+  healthGeneration += 1;
+  healthCheckPending = false;
+  clearHealthTimer();
+  if (healthAbort) {
+    healthAbort.abort();
+    healthAbort = null;
+    healthInFlight = false;
+  }
+}
+
+function clearHealthTimer() {
+  if (healthTimer === null) return;
+  window.clearTimeout(healthTimer);
+  healthTimer = null;
+}
+
+function requestHealthCheck() {
+  if (!healthRunning) return;
+  clearHealthTimer();
+  if (healthInFlight) {
+    healthCheckPending = true;
+    return;
+  }
+  runHealthCheck();
+}
+
+function runHealthCheck() {
+  if (!healthRunning || healthInFlight) return;
+  if (document.visibilityState === 'hidden') return;
+  if (!navigator.onLine) {
+    setHealthStatus('offline');
+    return;
+  }
+  probeBackendHealth().then((healthy) => {
+    if (healthy === null) return;
+    if (!healthRunning) return;
+    if (healthCheckPending) {
+      healthCheckPending = false;
+      runHealthCheck();
+      return;
+    }
+    if (document.visibilityState === 'hidden') return;
+    if (!navigator.onLine) {
+      setHealthStatus('offline');
+      return;
+    }
+    healthTimer = window.setTimeout(() => {
+      healthTimer = null;
+      runHealthCheck();
+    }, healthy ? HEALTH_INTERVAL_MS : HEALTH_RETRY_MS);
+  });
+}
+
+async function probeBackendHealth() {
+  const generation = healthGeneration;
+  const controller = new AbortController();
+  healthAbort = controller;
+  healthInFlight = true;
+  const timeout = window.setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+  let healthy = false;
+  try {
+    const response = await fetch('healthz', {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const payload = await response.json();
+    healthy =
+      response.ok &&
+      payload &&
+      payload.ok === true &&
+      payload.data &&
+      payload.data.status === 'ok';
+  } catch {
+    healthy = false;
+  } finally {
+    window.clearTimeout(timeout);
+    if (healthAbort === controller) {
+      healthInFlight = false;
+      healthAbort = null;
+    }
+  }
+  if (!healthRunning || generation !== healthGeneration) return null;
+  if (!navigator.onLine) healthy = false;
+  setHealthStatus(healthy ? 'online' : 'offline');
+  return healthy;
+}
+
+function setHealthStatus(status) {
+  const box = $('.sidebar-status');
+  const dot = $('#sidebar-status-dot');
+  const text = $('#sidebar-status-text');
+  if (!box || !dot || !text) return;
+  dot.classList.toggle('is-checking', status === 'checking');
+  dot.classList.toggle('is-offline', status === 'offline');
+  if (text.textContent !== HEALTH_LABELS[status]) {
+    text.textContent = HEALTH_LABELS[status];
+  }
+  if (box.title !== HEALTH_TITLES[status]) {
+    box.title = HEALTH_TITLES[status];
+  }
 }
 
 /* ---------- Routing ---------- */

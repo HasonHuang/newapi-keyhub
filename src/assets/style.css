@@ -1221,6 +1221,12 @@ textarea:disabled {
   animation: pulse 2.6s ease-in-out infinite;
 }
 
+.status-dot.is-checking {
+  background: var(--text-subtle);
+  box-shadow: none;
+  animation: none;
+}
+
 .status-dot.is-offline {
   background: var(--danger);
   box-shadow: 0 0 0 3px var(--danger-soft);
