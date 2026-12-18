@@ -97,6 +97,7 @@ const state = {
   viewSeq: 0,
   modalOnClose: null,
   modalReturnFocus: null,
+  modalCloseGuard: null,
   runDetailSeq: 0,
   channelsLoaded: false,
 };
@@ -219,7 +220,7 @@ function showApp() {
 }
 
 function logout(message = '') {
-  closeModal();
+  closeModal({ force: true });
   state.token = '';
   state.stats = null;
   state.recentRuns = [];
@@ -305,7 +306,7 @@ function toggleLoginPassword() {
 /* ---------- API ---------- */
 
 async function adminApi(path, options = {}) {
-  const { method = 'GET', body, auth = true } = options;
+  const { method = 'GET', body, auth = true, signal } = options;
   const headers = { Accept: 'application/json' };
   if (auth && state.token) headers.Authorization = `Bearer ${state.token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -316,8 +317,10 @@ async function adminApi(path, options = {}) {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
     requestHealthCheck();
     throw new ApiError(0, 'network_error', '网络错误，无法连接服务。');
   }
@@ -327,6 +330,28 @@ async function adminApi(path, options = {}) {
     throw new ApiError(401, 'unauthorized', '会话已失效。');
   }
   return parseApiResponse(response);
+}
+
+async function adminRawGet(path, { signal } = {}) {
+  const headers = { Accept: 'text/csv, application/json' };
+  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+  let response;
+  try {
+    response = await fetch(`api/admin${path}`, { headers, signal });
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    requestHealthCheck();
+    throw new ApiError(0, 'network_error', '网络错误，无法连接服务。');
+  }
+  if (response.status === 401) {
+    logout('会话已失效，请重新输入管理员令牌。');
+    throw new ApiError(401, 'unauthorized', '会话已失效。');
+  }
+  return response;
+}
+
+function isAbortError(err) {
+  return Boolean(err && err.name === 'AbortError');
 }
 
 async function parseApiResponse(response) {
@@ -1190,6 +1215,1056 @@ function openEditKeyModal(item) {
       },
     ],
   });
+}
+
+/* ---------- Key import and export ---------- */
+
+const KEY_IMPORT_MAX_BYTES = 5 * 1024 * 1024;
+const KEY_IMPORT_MAX_ROWS = 10_000;
+const KEY_IMPORT_ROW_PAGE_SIZE = 20;
+const KEY_IMPORT_RESULT_META = {
+  new: { label: '可新增', badge: 'badge-success' },
+  update: { label: '模型更新', badge: 'badge-info' },
+  conflict: { label: '冲突', badge: 'badge-warning' },
+  unchanged: { label: '无变化', badge: 'badge-neutral' },
+  invalidated: { label: '已作废跳过', badge: 'badge-muted' },
+  invalid: { label: '校验失败', badge: 'badge-danger' },
+};
+const KEY_IMPORT_FILTER_ORDER = [
+  'new',
+  'update',
+  'conflict',
+  'unchanged',
+  'invalidated',
+  'invalid',
+];
+const KEY_IMPORT_FILE_ERROR_CODES = new Set([
+  'invalid_file',
+  'empty_file',
+  'duplicate_subscription',
+  'file_too_large',
+  'too_many_rows',
+]);
+
+function formatFileSize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function filenameFromContentDisposition(header) {
+  if (!header) return '';
+  const match = /filename="?([^";]+)"?/i.exec(header);
+  return match ? match[1].trim() : '';
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.rel = 'noopener';
+  link.hidden = true;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+function keyImportPlan(preview, conflictPolicy) {
+  const counts = preview.counts;
+  const importable =
+    counts.new + counts.update + (conflictPolicy === 'replace' ? counts.conflict : 0);
+  const parts = [];
+  if (counts.new) parts.push(`新增 ${formatNumber(counts.new)} 条`);
+  if (counts.update) parts.push(`更新 ${formatNumber(counts.update)} 条`);
+  if (conflictPolicy === 'replace' && counts.conflict) {
+    parts.push(`替换 ${formatNumber(counts.conflict)} 个现有 Key`);
+  }
+  if (conflictPolicy === 'skip' && counts.conflict) {
+    parts.push(`跳过 ${formatNumber(counts.conflict)} 条冲突`);
+  }
+
+  let note;
+  if (importable > 0) {
+    note = `将${parts.join('、')}。`;
+  } else if (
+    conflictPolicy === 'skip' &&
+    counts.conflict > 0 &&
+    counts.new + counts.update === 0
+  ) {
+    note = `没有可导入的内容：${formatNumber(counts.conflict)} 条冲突将跳过。选择“替换现有 Key”可导入这些冲突，或重新选择文件。`;
+  } else {
+    const reasons = [];
+    if (counts.invalidated) reasons.push(`已作废 ${formatNumber(counts.invalidated)} 条`);
+    if (counts.invalid) reasons.push(`校验失败 ${formatNumber(counts.invalid)} 条`);
+    note = reasons.length
+      ? `没有可导入的内容：${reasons.join('、')}不会导入。`
+      : '没有可导入的内容。';
+  }
+  return { importable, note };
+}
+
+function expectedImportCounts(preview, conflictPolicy) {
+  return {
+    new: preview.counts.new,
+    update: preview.counts.update,
+    replaced: conflictPolicy === 'replace' ? preview.counts.conflict : 0,
+    unchanged: preview.counts.unchanged,
+    skipped_invalidated: preview.counts.invalidated,
+    skipped_conflict: conflictPolicy === 'skip' ? preview.counts.conflict : 0,
+    invalid: preview.counts.invalid,
+  };
+}
+
+function sameImportCounts(left, right) {
+  return Object.keys(right).every((name) => Number(left[name] || 0) === Number(right[name]));
+}
+
+function transferFileCard(file, format) {
+  if (!file) return '';
+  const meta = `${formatFileSize(file.size)}${format ? ` · ${format.toUpperCase()}` : ''}`;
+  return `<div class="transfer-file">
+    <span class="transfer-file-icon" aria-hidden="true"><svg class="icon"><use href="#i-file"></use></svg></span>
+    <div class="transfer-file-copy">
+      <strong>${esc(file.name)}</strong>
+      <span>${esc(meta)}</span>
+    </div>
+  </div>`;
+}
+
+function openExportKeysModal() {
+  const status = state.keys.status;
+  const q = state.keys.q;
+  const total = state.keys.total;
+  const statusLabel = { active: '有效', invalidated: '已作废', all: '全部状态' }[status] || '有效';
+  let format = 'csv';
+  let busy = false;
+  let closed = false;
+  let controller = null;
+
+  const body = `<div class="transfer-export">
+    <div class="transfer-scope">
+      <div class="transfer-scope-head">
+        <div>
+          <span class="transfer-scope-eyebrow">导出范围</span>
+          <strong>当前筛选结果</strong>
+        </div>
+        <div class="transfer-scope-tags">
+          <span class="pill badge-neutral">${esc(statusLabel)}</span>
+          ${q ? `<span class="pill badge-neutral">搜索：${esc(q)}</span>` : ''}
+          <span class="transfer-scope-count">共 ${formatNumber(total)} 条</span>
+        </div>
+      </div>
+      <p class="modal-help">导出符合当前筛选的全部记录，不受列表分页限制。</p>
+    </div>
+
+    <fieldset class="mode-fieldset transfer-format">
+      <legend>文件格式</legend>
+      <div class="transfer-choices">
+        <label class="mode-option">
+          <input type="radio" name="key-export-format" value="csv" checked>
+          <span class="mode-option-copy">
+            <span class="mode-option-title"><strong>CSV</strong></span>
+            <small>适合用表格软件查看和编辑。</small>
+          </span>
+        </label>
+        <label class="mode-option">
+          <input type="radio" name="key-export-format" value="json">
+          <span class="mode-option-copy">
+            <span class="mode-option-title"><strong>JSON</strong></span>
+            <small>带版本信息的完整备份，可以再次导入。</small>
+          </span>
+        </label>
+      </div>
+    </fieldset>
+
+    ${
+      total > KEY_IMPORT_MAX_ROWS
+        ? `<div class="notice notice-warning transfer-limit-notice" role="note">
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+            <p><strong>导出文件将超过本页导入上限。</strong>匹配记录超过 ${formatNumber(KEY_IMPORT_MAX_ROWS)} 条，导出的文件可以用于外部备份，但无法通过本页重新导入。</p>
+          </div>`
+        : ''
+    }
+    <div class="notice notice-warning transfer-warning" role="note">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <p><strong>文件包含完整 API Key。</strong>任何拿到文件的人都可以使用这些 Key，请保存到安全位置。JSON 还会保留已作废记录、上报时间和替换关系。导出的文件超过 5 MB 或 ${formatNumber(KEY_IMPORT_MAX_ROWS)} 条记录时仍可保存，但不能通过本页导入。</p>
+    </div>
+    <p id="key-export-error" class="form-error" role="alert" hidden></p>
+  </div>`;
+
+  const footer = `<span class="transfer-footer-note" id="key-export-note" aria-live="polite"></span>
+    <span class="transfer-footer-buttons">
+      <button type="button" class="btn btn-ghost" id="key-export-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="key-export-submit" ${total > 0 ? '' : 'disabled'}>导出 ${formatNumber(total)} 条</button>
+    </span>`;
+
+  openModal({
+    title: '导出 API Key',
+    body,
+    footer,
+    onClose: () => {
+      closed = true;
+      if (controller) controller.abort();
+    },
+  });
+
+  const dialogEl = $('#modal');
+  const errorEl = $('#key-export-error');
+  const submit = $('#key-export-submit');
+  const cancel = $('#key-export-cancel');
+  const note = $('#key-export-note');
+
+  function setError(message) {
+    errorEl.textContent = message || '';
+    errorEl.hidden = !message;
+  }
+
+  function resetSubmit() {
+    submit.disabled = false;
+    submit.classList.remove('is-busy');
+    submit.textContent = `导出 ${formatNumber(total)} 条`;
+    note.textContent = '';
+    $('#modal-body').removeAttribute('aria-busy');
+  }
+
+  $$('#modal-body input[name="key-export-format"]').forEach((input) => {
+    input.addEventListener('change', () => {
+      if (input.checked) format = input.value;
+    });
+  });
+  cancel.addEventListener('click', () => {
+    closed = true;
+    if (controller) controller.abort();
+    closeModal();
+  });
+  submit.addEventListener('click', async () => {
+    if (busy || closed || total <= 0) return;
+    busy = true;
+    controller = new AbortController();
+    setError('');
+    submit.disabled = true;
+    submit.classList.add('is-busy');
+    submit.textContent = '正在生成…';
+    note.textContent = '正在生成文件…';
+    $('#modal-body').setAttribute('aria-busy', 'true');
+
+    try {
+      const params = new URLSearchParams({ format, status });
+      if (q) params.set('q', q);
+      const response = await adminRawGet(`/keys/export?${params.toString()}`, {
+        signal: controller.signal,
+      });
+      if (closed || !dialogEl.open) return;
+      if (!response.ok) await parseApiResponse(response);
+      const blob = await response.blob();
+      if (closed || !dialogEl.open) return;
+      const filename =
+        filenameFromContentDisposition(response.headers.get('Content-Disposition')) ||
+        `newapi-keyhub-keys.${format}`;
+      saveBlob(blob, filename);
+      closed = true;
+      closeModal();
+      toast(`已导出 ${formatNumber(total)} 条 Key。`);
+    } catch (err) {
+      if (closed || !dialogEl.open || isAbortError(err)) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      busy = false;
+      resetSubmit();
+      setError(err.message || '导出失败，请重试。');
+      submit.focus();
+    } finally {
+      if (!closed) {
+        busy = false;
+        controller = null;
+      }
+    }
+  });
+}
+
+function openImportKeysModal() {
+  let closed = false;
+  let phase = 'choose';
+  let file = null;
+  let format = null;
+  let fileContent = null;
+  let preview = null;
+  let fileError = '';
+  let uploadError = '';
+  let conflictPolicy = 'skip';
+  let filter = 'all';
+  let page = 0;
+  let previewSeq = 0;
+  let previewController = null;
+  let compareLines = new Set();
+  let applying = false;
+  let locked = false;
+  let result = null;
+  let resultDiffers = false;
+  let shouldRefresh = false;
+
+  openModal({
+    title: '导入 API Key',
+    body: `<div class="transfer-modal" id="key-import-root">
+      <p id="key-import-announcer" class="sr-only" role="status" aria-live="polite"></p>
+      <p id="key-import-error" class="form-error transfer-inline-error" role="alert" hidden></p>
+      <div id="key-import-content"></div>
+      <input id="key-import-file" type="file" accept=".csv,.json,text/csv,application/json" hidden>
+    </div>`,
+    footer: '',
+    wide: true,
+    closeGuard: () => !locked,
+    onClose: cleanup,
+  });
+
+  const root = $('#key-import-root');
+  const content = $('#key-import-content');
+  const actions = $('#modal-actions');
+  const fileInput = $('#key-import-file');
+  const inlineError = $('#key-import-error');
+  const announcer = $('#key-import-announcer');
+  const dialog = $('#modal');
+
+  function cleanup() {
+    closed = true;
+    previewSeq += 1;
+    if (previewController) previewController.abort();
+    root.removeEventListener('click', onClick);
+    root.removeEventListener('change', onChange);
+    dialog.removeEventListener('dragover', onModalDragOver);
+    dialog.removeEventListener('dragleave', onModalDragLeave);
+    dialog.removeEventListener('drop', onModalDrop);
+    actions.removeEventListener('click', onFooterClick);
+    const closeButton = dialog.querySelector('[data-modal-close]');
+    if (closeButton) closeButton.disabled = false;
+    file = null;
+    fileContent = null;
+    preview = null;
+    result = null;
+    compareLines.clear();
+    if (shouldRefresh) {
+      shouldRefresh = false;
+      refreshKeysAfterImport();
+    }
+  }
+
+  function announce(message) {
+    announcer.textContent = message;
+  }
+
+  function setInlineError(message) {
+    inlineError.textContent = message || '';
+    inlineError.hidden = !message;
+  }
+
+  function setFooter(html) {
+    actions.innerHTML = html;
+  }
+
+  function focusStageHeading() {
+    const heading = $('#key-import-stage-title', content);
+    if (heading) heading.focus({ preventScroll: true });
+  }
+
+  function openFilePicker() {
+    if (applying) return;
+    fileInput.value = '';
+    fileInput.click();
+  }
+
+  function resetDragHighlight() {
+    $$('.transfer-dropzone.is-dragover', root).forEach((node) =>
+      node.classList.remove('is-dragover'),
+    );
+  }
+
+  function renderPhase({ focusHeading = false } = {}) {
+    content.removeAttribute('aria-busy');
+    content.inert = false;
+    clearInlineForPhase();
+    if (phase === 'choose') renderChoose();
+    else if (phase === 'loading') renderLoading();
+    else if (phase === 'file-error') renderFileError();
+    else if (phase === 'upload-error') renderUploadError();
+    else if (phase === 'preview') renderPreview({ freshFooter: true });
+    else if (phase === 'result') renderResult();
+    if (focusHeading) focusStageHeading();
+  }
+
+  function clearInlineForPhase() {
+    if (phase === 'upload-error') {
+      setInlineError(uploadError || '网络错误，无法校验文件。');
+    } else {
+      setInlineError('');
+    }
+  }
+
+  function renderChoose() {
+    content.innerHTML = `<section class="transfer-import">
+      <h3 id="key-import-stage-title" class="transfer-stage-title" tabindex="-1">选择 Key 文件</h3>
+      <div class="transfer-dropzone" data-transfer-dropzone>
+        <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
+        <p><strong>拖放 CSV 或 JSON 文件到这里</strong></p>
+        <p class="field-hint">单个文件不超过 5 MB、10,000 条记录。</p>
+        <button type="button" class="btn btn-secondary" data-transfer-choose>选择文件</button>
+      </div>
+      <div class="transfer-help">
+        <p>导入只写入 KeyHub 的 Key 记录，不会修改 NewAPI 渠道，也不会自动推送。</p>
+        <ul>
+          <li><strong>CSV</strong>：至少包含 <code>subscription</code>、<code>models</code>、<code>key</code> 三列；<code>models</code> 用逗号分隔，模型名中的逗号写成 <code>\\,</code>。没有模型的记录 Key 可将 <code>models</code> 留空，<code>status</code> 可省略。</li>
+          <li><strong>JSON</strong>：使用本页导出的 JSON 备份文件。</li>
+        </ul>
+      </div>
+    </section>`;
+    setFooter(`<span class="transfer-footer-note"></span>
+      <span class="transfer-footer-buttons">
+        <button type="button" class="btn btn-ghost" data-transfer-action="cancel">取消</button>
+      </span>`);
+    announce('请选择要导入的文件。');
+    const chooseButton = $('[data-transfer-choose]', content);
+    if (chooseButton) chooseButton.focus({ preventScroll: true });
+  }
+
+  function renderLoading() {
+    content.setAttribute('aria-busy', 'true');
+    content.innerHTML = `<section class="transfer-import">
+      <h3 id="key-import-stage-title" class="transfer-stage-title" tabindex="-1">正在校验文件</h3>
+      ${transferFileCard(file, format)}
+      <div class="transfer-loading" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>正在读取并校验文件内容，请稍候…</span>
+      </div>
+    </section>`;
+    setFooter(`<span class="transfer-footer-note">校验期间不会写入任何记录。</span>
+      <span class="transfer-footer-buttons">
+        <button type="button" class="btn btn-ghost" data-transfer-action="cancel">取消</button>
+      </span>`);
+  }
+
+  function renderFileError() {
+    content.innerHTML = `<section class="transfer-import">
+      <h3 id="key-import-stage-title" class="transfer-stage-title" tabindex="-1">无法导入此文件</h3>
+      ${transferFileCard(file, format)}
+      <div class="notice notice-warning transfer-error-notice" role="alert">
+        <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+        <div class="notice-lines"><strong>文件未通过检查</strong><span>${esc(fileError)}</span></div>
+      </div>
+    </section>`;
+    setFooter(`<span class="transfer-footer-note">请调整文件后重新选择。</span>
+      <span class="transfer-footer-buttons">
+        <button type="button" class="btn btn-primary" data-transfer-action="reselect">重新选择</button>
+      </span>`);
+    announce(`无法导入此文件：${fileError}`);
+  }
+
+  function renderUploadError() {
+    content.innerHTML = `<section class="transfer-import">
+      <h3 id="key-import-stage-title" class="transfer-stage-title" tabindex="-1">无法校验文件</h3>
+      ${transferFileCard(file, format)}
+      <p class="field-hint">文件没有写入。可以重试校验，或重新选择文件。</p>
+    </section>`;
+    setFooter(`<span class="transfer-footer-note">连接恢复后可重试。</span>
+      <span class="transfer-footer-buttons">
+        <button type="button" class="btn btn-ghost" data-transfer-action="reselect">重新选择</button>
+        <button type="button" class="btn btn-ghost" data-transfer-action="cancel">取消</button>
+        <button type="button" class="btn btn-primary" data-transfer-action="retry">重试校验</button>
+      </span>`);
+    announce('无法校验文件，请重试。');
+  }
+
+  function resetPreviewState() {
+    preview = null;
+    uploadError = '';
+    fileError = '';
+    conflictPolicy = 'skip';
+    filter = 'all';
+    page = 0;
+    compareLines.clear();
+    result = null;
+    resultDiffers = false;
+  }
+
+  async function handleFile(selected) {
+    if (applying) return;
+    previewController?.abort();
+    previewSeq += 1;
+    const seq = previewSeq;
+    const controller = new AbortController();
+    previewController = controller;
+    resetPreviewState();
+    file = selected;
+    format = null;
+    fileContent = null;
+    setInlineError('');
+
+    const name = selected.name.toLowerCase();
+    if (name.endsWith('.csv')) format = 'csv';
+    else if (name.endsWith('.json')) format = 'json';
+    else {
+      phase = 'file-error';
+      fileError = '仅支持 .csv 或 .json 文件。';
+      renderPhase({ focusHeading: true });
+      return;
+    }
+    if (selected.size > KEY_IMPORT_MAX_BYTES) {
+      phase = 'file-error';
+      fileError = '文件超过 5 MB 限制，请拆分后导入。';
+      renderPhase({ focusHeading: true });
+      return;
+    }
+
+    phase = 'loading';
+    renderPhase({ focusHeading: true });
+    announce('正在读取并校验文件。');
+    let text;
+    try {
+      text = await selected.text();
+    } catch {
+      if (seq !== previewSeq || closed || !dialog.open) return;
+      phase = 'file-error';
+      fileError = '无法读取文件，请重新选择。';
+      renderPhase({ focusHeading: true });
+      return;
+    }
+    if (seq !== previewSeq || closed || !dialog.open) return;
+    fileContent = text;
+    await requestPreview(seq, controller);
+  }
+
+  async function requestPreview(seq, controller) {
+    try {
+      const data = await adminApi('/keys/import/preview', {
+        method: 'POST',
+        body: { format, content: fileContent },
+        signal: controller.signal,
+      });
+      if (seq !== previewSeq || closed || !dialog.open) return;
+      preview = data;
+      conflictPolicy = 'skip';
+      filter = 'all';
+      page = 0;
+      compareLines.clear();
+      phase = 'preview';
+      renderPhase({ focusHeading: true });
+      announce(
+        `预览完成，共 ${formatNumber(data.total_rows)} 条记录，可导入 ${formatNumber(
+          data.counts.new + data.counts.update + data.counts.conflict,
+        )} 行，其中 ${formatNumber(data.counts.conflict)} 条冲突。`,
+      );
+    } catch (err) {
+      if (seq !== previewSeq || closed || !dialog.open || isAbortError(err)) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      if (err instanceof ApiError && KEY_IMPORT_FILE_ERROR_CODES.has(err.code)) {
+        fileContent = null;
+        preview = null;
+        phase = 'file-error';
+        fileError = err.message || '文件格式不受支持。';
+        renderPhase({ focusHeading: true });
+      } else {
+        uploadError = err.message || '网络错误，无法校验文件。';
+        phase = 'upload-error';
+        renderPhase({ focusHeading: true });
+      }
+    }
+  }
+
+  function retryPreview() {
+    if (applying || !fileContent || !format) return;
+    previewController?.abort();
+    previewSeq += 1;
+    const seq = previewSeq;
+    const controller = new AbortController();
+    previewController = controller;
+    uploadError = '';
+    setInlineError('');
+    phase = 'loading';
+    renderPhase({ focusHeading: true });
+    announce('正在重新校验文件。');
+    requestPreview(seq, controller);
+  }
+
+  function beginReselect() {
+    if (applying) return;
+    previewController?.abort();
+    previewSeq += 1;
+    previewController = null;
+    file = null;
+    format = null;
+    fileContent = null;
+    resetPreviewState();
+    setInlineError('');
+    phase = 'choose';
+    renderPhase({ focusHeading: false });
+    openFilePicker();
+  }
+
+  function previewRowHtml(row) {
+    const meta = KEY_IMPORT_RESULT_META[row.category] || KEY_IMPORT_RESULT_META.invalid;
+    const isOpen = row.category === 'conflict' && compareLines.has(row.line);
+    const reason =
+      row.category === 'invalid' && row.reason
+        ? `<p class="transfer-row-reason">${esc(row.reason)}</p>`
+        : '';
+    const compareButton =
+      row.category === 'conflict'
+        ? `<button type="button" class="transfer-compare-button" data-compare-line="${row.line}" aria-expanded="${isOpen}" aria-controls="transfer-compare-${row.line}">${isOpen ? '收起' : '对比'}</button>`
+        : '';
+    const compareRow = isOpen
+      ? `<tr class="transfer-compare-row" id="transfer-compare-${row.line}">
+          <td colspan="5">
+            <div class="transfer-compare-grid">
+              <div class="transfer-compare-item">
+                <span class="transfer-compare-label">现有有效 Key</span>
+                <code>${esc(row.current_key_hint || '—')}</code>
+                ${modelChips(row.current_models || [], '—')}
+              </div>
+              <div class="transfer-compare-item">
+                <span class="transfer-compare-label">文件中的 Key</span>
+                <code>${esc(row.key_hint || '—')}</code>
+                ${modelChips(row.models || [], '—')}
+              </div>
+            </div>
+          </td>
+        </tr>`
+      : '';
+    return `<tr>
+      <td data-label="记录" class="transfer-line">#${row.line}</td>
+      <td data-label="订阅">
+        <div class="transfer-sub-cell">${esc(row.subscription || '—')}${reason}</div>
+      </td>
+      <td data-label="模型">${modelChips(row.models || [], '—')}</td>
+      <td data-label="Key"><span class="mono">${esc(row.key_hint || '—')}</span></td>
+      <td data-label="结果">
+        <div class="transfer-result-cell">
+          <span class="badge ${meta.badge}">${meta.label}</span>
+          ${compareButton}
+        </div>
+      </td>
+    </tr>${compareRow}`;
+  }
+
+  function renderPreviewContent({ preserveScroll = false, focusSelector = null } = {}) {
+    if (!preview) return;
+    const counts = preview.counts;
+    const options = [['all', '全部', preview.total_rows]];
+    KEY_IMPORT_FILTER_ORDER.forEach((category) => {
+      if (counts[category] > 0) {
+        options.push([category, KEY_IMPORT_RESULT_META[category].label, counts[category]]);
+      }
+    });
+    const filtered =
+      filter === 'all'
+        ? preview.rows
+        : preview.rows.filter((row) => row.category === filter);
+    const pages = Math.max(1, Math.ceil(filtered.length / KEY_IMPORT_ROW_PAGE_SIZE));
+    page = Math.min(Math.max(0, page), pages - 1);
+    const start = page * KEY_IMPORT_ROW_PAGE_SIZE;
+    const pageRows = filtered.slice(start, start + KEY_IMPORT_ROW_PAGE_SIZE);
+    const rowsHtml = pageRows.length
+      ? pageRows.map(previewRowHtml).join('')
+      : `<tr><td colspan="5" class="transfer-table-empty">没有符合此筛选的记录。</td></tr>`;
+
+    const policyHtml =
+      counts.conflict > 0
+        ? `<fieldset class="mode-fieldset transfer-policy">
+            <legend>存在 ${formatNumber(counts.conflict)} 个冲突</legend>
+            <p class="field-hint">这些订阅已有有效 Key，且与文件中的 Key 不同。</p>
+            <div class="mode-options">
+              <label class="mode-option">
+                <input type="radio" name="key-import-policy" value="skip" data-transfer-policy ${conflictPolicy === 'skip' ? 'checked' : ''}>
+                <span class="mode-option-copy">
+                  <span class="mode-option-title"><strong>跳过冲突</strong>（保留现有 Key）</span>
+                  <small>现有有效 Key 保持不变，冲突行不导入。</small>
+                </span>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="key-import-policy" value="replace" data-transfer-policy ${conflictPolicy === 'replace' ? 'checked' : ''}>
+                <span class="mode-option-copy">
+                  <span class="mode-option-title"><strong>替换现有 Key</strong></span>
+                  <small>文件中的 Key 生效，${formatNumber(counts.conflict)} 个现有 Key 作废但保留记录，与正常上报替换一致。</small>
+                </span>
+              </label>
+            </div>
+          </fieldset>`
+        : '';
+
+    const filterLabel =
+      filter === 'all' ? '全部' : (KEY_IMPORT_RESULT_META[filter] || {}).label || '筛选';
+    const range = filtered.length
+      ? `，当前第 ${formatNumber(start + 1)}–${formatNumber(start + pageRows.length)} 条`
+      : '';
+    const html = `<section class="transfer-preview" aria-label="导入预览">
+      <h3 id="key-import-stage-title" class="transfer-stage-title" tabindex="-1">预览导入内容</h3>
+      <p class="field-hint transfer-lead">确认每行的处理结果；Key 只显示掩码。</p>
+      ${transferFileCard(file, format)}
+      <div class="transfer-counts" role="group" aria-label="按结果筛选">
+        ${options
+          .map(
+            ([key, label, count]) => `<button type="button" class="transfer-count" data-transfer-filter="${key}" aria-pressed="${filter === key}"><strong>${formatNumber(count)}</strong> ${esc(label)}</button>`,
+          )
+          .join('')}
+      </div>
+      <div class="transfer-table-wrap">
+        <table class="transfer-table">
+          <caption class="sr-only">导入记录预览</caption>
+          <thead><tr><th scope="col">记录</th><th scope="col">订阅</th><th scope="col">模型</th><th scope="col">Key</th><th scope="col">结果</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+      <div class="transfer-pager" tabindex="-1">
+        <span>${esc(filterLabel)}：共 ${formatNumber(filtered.length)} 条记录${range}</span>
+        <div class="transfer-pager-controls">
+          <button type="button" class="btn btn-icon btn-ghost btn-sm" data-transfer-page="prev" aria-label="上一页" ${page <= 0 ? 'disabled' : ''}><svg class="icon" aria-hidden="true"><use href="#i-chevron-left"></use></svg></button>
+          <span>第 ${formatNumber(page + 1)} / ${formatNumber(pages)} 页</span>
+          <button type="button" class="btn btn-icon btn-ghost btn-sm" data-transfer-page="next" aria-label="下一页" ${page >= pages - 1 ? 'disabled' : ''}><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"></use></svg></button>
+        </div>
+      </div>
+      ${policyHtml}
+    </section>`;
+
+    const bodyEl = $('#modal-body');
+    const scrollTop = preserveScroll ? bodyEl.scrollTop : 0;
+    content.innerHTML = html;
+    if (preserveScroll) bodyEl.scrollTop = scrollTop;
+    else bodyEl.scrollTop = 0;
+    if (focusSelector) {
+      const target = content.querySelector(focusSelector);
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+
+  function renderPreviewFooter() {
+    setFooter(`<span class="transfer-footer-note" id="key-import-note" aria-live="polite"></span>
+      <span class="transfer-footer-buttons">
+        <button type="button" class="btn btn-ghost" data-transfer-action="reselect">重新选择</button>
+        <button type="button" class="btn btn-ghost" data-transfer-action="cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="key-import-submit">导入</button>
+      </span>`);
+    updatePreviewFooter();
+  }
+
+  function updatePreviewFooter() {
+    if (!preview || applying) return;
+    const note = $('#key-import-note');
+    const submit = $('#key-import-submit');
+    if (!note || !submit) return;
+    const plan = keyImportPlan(preview, conflictPolicy);
+    note.textContent = plan.note;
+    submit.dataset.importable = String(plan.importable);
+    submit.textContent =
+      plan.importable > 0 ? `导入 ${formatNumber(plan.importable)} 条` : '没有可导入的记录';
+    submit.disabled = plan.importable === 0;
+  }
+
+  function renderPreview({ focusHeading = false, freshFooter = false } = {}) {
+    renderPreviewContent();
+    if (freshFooter) renderPreviewFooter();
+    if (focusHeading) focusStageHeading();
+  }
+
+  function setApplyingUi(active) {
+    content.inert = active;
+    content.classList.toggle('is-locked', active);
+    if (active) content.setAttribute('aria-busy', 'true');
+    else content.removeAttribute('aria-busy');
+    actions.querySelectorAll('button').forEach((button) => {
+      button.disabled = active;
+    });
+    const closeButton = dialog.querySelector('[data-modal-close]');
+    if (closeButton) closeButton.disabled = active;
+    const submit = $('#key-import-submit');
+    const note = $('#key-import-note');
+    if (active) {
+      if (submit) {
+        submit.classList.add('is-busy');
+        submit.textContent = '正在导入…';
+      }
+      if (note) {
+        const plan = preview ? keyImportPlan(preview, conflictPolicy) : { importable: 0 };
+        note.textContent = `正在写入 ${formatNumber(plan.importable)} 条记录…`;
+      }
+    } else if (submit) {
+      submit.classList.remove('is-busy');
+      updatePreviewFooter();
+    }
+  }
+
+  async function applyImport() {
+    if (applying || closed || !preview || !fileContent || !format) return;
+    const plan = keyImportPlan(preview, conflictPolicy);
+    if (plan.importable <= 0) return;
+    const applyingPolicy = conflictPolicy;
+    const expected = expectedImportCounts(preview, applyingPolicy);
+    const previewRows = preview.total_rows;
+    applying = true;
+    locked = true;
+    setInlineError('');
+    setApplyingUi(true);
+    announce(`正在导入 ${formatNumber(plan.importable)} 条记录。`);
+
+    try {
+      const data = await adminApi('/keys/import', {
+        method: 'POST',
+        body: { format, content: fileContent, conflict: applyingPolicy },
+      });
+      if (closed || !dialog.open) return;
+      applying = false;
+      locked = false;
+      resultDiffers =
+        data.total_rows !== previewRows || !sameImportCounts(data.counts, expected);
+      setApplyingUi(false);
+      result = data;
+      shouldRefresh = true;
+      fileContent = null;
+      phase = 'result';
+      $('#modal-title').textContent = '导入结果';
+      renderPhase({ focusHeading: true });
+      const imported = data.counts.new + data.counts.update + data.counts.replaced;
+      const skipped = data.counts.skipped_conflict + data.counts.skipped_invalidated;
+      announce(
+        `导入完成：写入 ${formatNumber(imported)} 条，跳过 ${formatNumber(skipped)} 条，失败 ${formatNumber(data.counts.invalid)} 条。`,
+      );
+    } catch (err) {
+      if (closed || !dialog.open) return;
+      if (err instanceof ApiError && err.status === 401) {
+        applying = false;
+        locked = false;
+        return;
+      }
+      applying = false;
+      locked = false;
+      shouldRefresh = true;
+      setApplyingUi(false);
+      if (isAbortError(err)) return;
+      const message =
+        err instanceof ApiError && err.code === 'network_error'
+          ? '导入未完成或无法确认结果：网络连接失败。可以重试，已经写入的相同 Key 不会重复创建。'
+          : `导入未完成：${err.message || '服务端未能完成导入。'} 请重试。`;
+      setInlineError(message);
+      const bodyEl = $('#modal-body');
+      bodyEl.scrollTop = 0;
+      const submit = $('#key-import-submit');
+      if (submit) {
+        submit.textContent = `重试导入 ${formatNumber(keyImportPlan(preview, conflictPolicy).importable)} 条`;
+        submit.focus({ preventScroll: true });
+      }
+      announce('导入未完成，请重试。');
+    }
+  }
+
+  function renderResult() {
+    if (!result) return;
+    const counts = result.counts;
+    const imported = counts.new + counts.update + counts.replaced;
+    const skipped = counts.skipped_conflict + counts.skipped_invalidated;
+    const failures = Array.isArray(result.failures) ? result.failures : [];
+    const failureItems = failures
+      .slice(0, 50)
+      .map(
+        (row) => `<li class="transfer-failure">
+          <div><strong>第 ${row.line} 条记录</strong><span class="mono">${esc(row.subscription || '未识别订阅')}</span></div>
+          <p>${esc(row.reason)}</p>
+        </li>`,
+      )
+      .join('');
+    const failureSection = failures.length
+      ? `<section class="transfer-failures" aria-labelledby="transfer-failed-title">
+          <h4 id="transfer-failed-title">未导入的记录（${formatNumber(counts.invalid)}）</h4>
+          <ul>${failureItems}</ul>
+          ${failures.length > 50 ? `<p class="field-hint">另有 ${formatNumber(failures.length - 50)} 条记录未显示。</p>` : ''}
+        </section>`
+      : '';
+    const skipDetailParts = [];
+    if (counts.skipped_conflict) skipDetailParts.push(`冲突 ${formatNumber(counts.skipped_conflict)}`);
+    if (counts.skipped_invalidated) {
+      skipDetailParts.push(`已作废 ${formatNumber(counts.skipped_invalidated)}`);
+    }
+    const skipDetail = skipDetailParts.length
+      ? `<small>${skipDetailParts.join(' · ')}</small>`
+      : '';
+    const stat = (label, value, extra = '') => `<div class="transfer-result-stat">
+        <span>${label}</span>
+        <strong>${formatNumber(value)}</strong>
+        ${extra}
+      </div>`;
+    const diffNotice = resultDiffers
+      ? `<div class="notice notice-warning transfer-result-notice" role="status">
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <p><strong>数据在预览后发生了变化。</strong>以下数字已按导入时的数据重新计算。</p>
+        </div>`
+      : '';
+
+    content.innerHTML = `<section class="transfer-result">
+      <h3 id="key-import-stage-title" class="transfer-stage-title" tabindex="-1">导入结果</h3>
+      <div class="transfer-result-hero ${imported ? '' : 'is-neutral'}">
+        <svg class="icon" aria-hidden="true"><use href="#${imported ? 'i-check' : 'i-info'}"></use></svg>
+        <div>
+          <strong>${imported ? `已写入 ${formatNumber(imported)} 条 Key` : '没有写入任何更改'}</strong>
+          <p>${imported ? '关闭本窗口后会刷新当前列表。' : '文件中的记录无需更改，或已全部跳过。'}</p>
+        </div>
+      </div>
+      ${diffNotice}
+      <div class="transfer-result-grid" role="group" aria-label="导入结果统计">
+        ${stat('新增', counts.new)}
+        ${stat('模型更新', counts.update)}
+        ${stat('替换', counts.replaced)}
+        ${stat('无变化', counts.unchanged)}
+        ${stat('跳过', skipped, skipDetail)}
+        ${stat('失败', counts.invalid)}
+      </div>
+      ${failureSection}
+      <p class="field-hint">导入不会自动推送渠道。</p>
+    </section>`;
+    setFooter(`<span class="transfer-footer-note">可关闭窗口查看列表。</span>
+      <span class="transfer-footer-buttons">
+        <button type="button" class="btn btn-primary" data-transfer-action="done">完成</button>
+      </span>`);
+    $('#modal-body').scrollTop = 0;
+  }
+
+  function onFooterClick(event) {
+    const button = event.target.closest('button');
+    if (!button || button.disabled) return;
+    const action = button.dataset.transferAction;
+    if (action === 'cancel' || action === 'done') {
+      closeModal();
+      return;
+    }
+    if (action === 'reselect') {
+      beginReselect();
+      return;
+    }
+    if (action === 'retry') {
+      retryPreview();
+      return;
+    }
+    if (button.id === 'key-import-submit') applyImport();
+  }
+
+  function onClick(event) {
+    if (applying) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (phase === 'choose' && target.closest('[data-transfer-choose], .transfer-dropzone')) {
+      openFilePicker();
+      return;
+    }
+    const filterButton = target.closest('[data-transfer-filter]');
+    if (filterButton && phase === 'preview') {
+      filter = filterButton.dataset.transferFilter;
+      page = 0;
+      renderPreviewContent({
+        preserveScroll: true,
+        focusSelector: `[data-transfer-filter="${filter}"]`,
+      });
+      announce(`已筛选${filter === 'all' ? '全部' : KEY_IMPORT_RESULT_META[filter].label}记录。`);
+      return;
+    }
+    const pageButton = target.closest('[data-transfer-page]');
+    if (pageButton && phase === 'preview' && !pageButton.disabled) {
+      const direction = pageButton.dataset.transferPage;
+      page = direction === 'prev' ? Math.max(0, page - 1) : page + 1;
+      renderPreviewContent({ preserveScroll: true });
+      const requested = content.querySelector(`[data-transfer-page="${direction}"]`);
+      const enabled = content.querySelector('[data-transfer-page]:not(:disabled)');
+      const fallback = content.querySelector('.transfer-pager');
+      const focusTarget = requested && !requested.disabled ? requested : enabled || fallback;
+      if (focusTarget) focusTarget.focus({ preventScroll: true });
+      return;
+    }
+    const compareButton = target.closest('[data-compare-line]');
+    if (compareButton && phase === 'preview') {
+      const line = Number(compareButton.dataset.compareLine);
+      if (!Number.isFinite(line)) return;
+      if (compareLines.has(line)) compareLines.delete(line);
+      else compareLines.add(line);
+      renderPreviewContent({
+        preserveScroll: true,
+        focusSelector: `[data-compare-line="${line}"]`,
+      });
+    }
+  }
+
+  function onChange(event) {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    if (input.id === 'key-import-file') {
+      const selected = input.files && input.files[0];
+      input.value = '';
+      if (selected) handleFile(selected);
+      return;
+    }
+    if (input.matches('input[data-transfer-policy]') && phase === 'preview' && !applying) {
+      conflictPolicy = input.value === 'replace' ? 'replace' : 'skip';
+      updatePreviewFooter();
+      announce(
+        conflictPolicy === 'replace'
+          ? '将替换冲突的现有 Key。'
+          : '将跳过冲突并保留现有 Key。',
+      );
+    }
+  }
+
+  function onModalDragOver(event) {
+    if (closed) return;
+    if (event.target instanceof Element && event.target.closest('#modal')) {
+      event.preventDefault();
+      const dropzone = phase === 'choose' ? event.target.closest('.transfer-dropzone') : null;
+      if (event.dataTransfer) event.dataTransfer.dropEffect = dropzone ? 'copy' : 'none';
+      $$('.transfer-dropzone', root).forEach((node) => {
+        node.classList.toggle('is-dragover', node === dropzone);
+      });
+    }
+  }
+
+  function onModalDragLeave(event) {
+    const dropzone = event.target instanceof Element ? event.target.closest('.transfer-dropzone') : null;
+    if (dropzone && event.relatedTarget instanceof Node && dropzone.contains(event.relatedTarget)) {
+      return;
+    }
+    resetDragHighlight();
+  }
+
+  function onModalDrop(event) {
+    if (closed) return;
+    event.preventDefault();
+    const dropzone =
+      event.target instanceof Element ? event.target.closest('.transfer-dropzone') : null;
+    resetDragHighlight();
+    if (phase !== 'choose' || !dropzone) return;
+    const dropped = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    if (dropped) handleFile(dropped);
+  }
+
+  root.addEventListener('click', onClick);
+  root.addEventListener('change', onChange);
+  actions.addEventListener('click', onFooterClick);
+  dialog.addEventListener('dragover', onModalDragOver);
+  dialog.addEventListener('dragleave', onModalDragLeave);
+  dialog.addEventListener('drop', onModalDrop);
+  renderPhase();
+}
+
+async function refreshKeysAfterImport() {
+  if (state.view !== 'keys') return;
+  try {
+    await loadKeys(state.viewSeq, true);
+    const pages = Math.max(1, Math.ceil(state.keys.total / state.keys.limit));
+    const lastOffset = (pages - 1) * state.keys.limit;
+    if (state.keys.offset > lastOffset) {
+      state.keys.offset = lastOffset;
+      await loadKeys(state.viewSeq, true);
+    }
+  } catch (err) {
+    if (!(err instanceof ApiError && err.status === 401)) {
+      toast(err.message || '刷新列表失败。', 'error');
+    }
+  } finally {
+    loadStatsQuietly();
+    loadAuthorizations().catch(() => {});
+  }
 }
 
 /* ---------- Rules ---------- */
@@ -4029,42 +5104,58 @@ function previewPush() {
 
 /* ---------- Modal, confirm, toast ---------- */
 
-function openModal({ title, body, actions = [], onClose = null }) {
+function openModal({
+  title,
+  body,
+  actions = [],
+  onClose = null,
+  footer = null,
+  wide = false,
+  closeGuard = null,
+}) {
   hideHelpTooltip();
   const dialog = $('#modal');
   state.modalOnClose = onClose;
+  state.modalCloseGuard = closeGuard;
   if (!dialog.open) {
     state.modalReturnFocus = document.activeElement;
   }
+  dialog.classList.toggle('modal-wide', wide);
   $('#modal-title').textContent = title;
   $('#modal-body').innerHTML = body;
-  const footer = $('#modal-actions');
-  footer.innerHTML = '';
+  $('#modal-body').removeAttribute('aria-busy');
+  const footerEl = $('#modal-actions');
+  footerEl.innerHTML = '';
+  footerEl.classList.toggle('modal-actions-split', footer !== null);
 
-  const list = actions.length ? actions : [{ label: '关闭', variant: 'secondary' }];
-  list.forEach((action) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = `btn btn-${action.variant || 'secondary'}`;
-    button.textContent = action.label;
-    if (action.disabled) button.disabled = true;
-    button.addEventListener('click', async () => {
-      if (action.onClick) {
-        setBusy(button, true);
-        try {
-          const result = await action.onClick();
-          if (result === false) return;
-        } catch (err) {
-          toast(err.message || '操作失败。', 'error');
-          return;
-        } finally {
-          setBusy(button, false);
+  if (footer !== null) {
+    footerEl.innerHTML = footer;
+  } else {
+    const list = actions.length ? actions : [{ label: '关闭', variant: 'secondary' }];
+    list.forEach((action) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `btn btn-${action.variant || 'secondary'}`;
+      button.textContent = action.label;
+      if (action.disabled) button.disabled = true;
+      button.addEventListener('click', async () => {
+        if (action.onClick) {
+          setBusy(button, true);
+          try {
+            const result = await action.onClick();
+            if (result === false) return;
+          } catch (err) {
+            toast(err.message || '操作失败。', 'error');
+            return;
+          } finally {
+            setBusy(button, false);
+          }
         }
-      }
-      closeModal();
+        closeModal();
+      });
+      footerEl.append(button);
     });
-    footer.append(button);
-  });
+  }
 
   if (!dialog.open) dialog.showModal();
   window.setTimeout(() => {
@@ -4076,13 +5167,18 @@ function openModal({ title, body, actions = [], onClose = null }) {
   }, 30);
 }
 
-function closeModal() {
+function closeModal({ force = false } = {}) {
+  if (!force && state.modalCloseGuard && !state.modalCloseGuard()) return;
   const dialog = $('#modal');
   if (dialog.open) dialog.close();
 }
 
 function onModalClosed() {
   hideHelpTooltip();
+  state.modalCloseGuard = null;
+  $('#modal').classList.remove('modal-wide');
+  $('#modal-actions').classList.remove('modal-actions-split');
+  $('#modal-body').removeAttribute('aria-busy');
   const resolve = state.modalOnClose;
   state.modalOnClose = null;
   if (resolve) resolve();
@@ -4429,6 +5525,8 @@ function bindStaticEvents() {
   );
 
   $('#keys-add-btn').addEventListener('click', openAddKeyModal);
+  $('#keys-import-btn').addEventListener('click', openImportKeysModal);
+  $('#keys-export-btn').addEventListener('click', openExportKeysModal);
   $('#keys-refresh').addEventListener('click', () =>
     runRefresh($('#keys-refresh'), () => loadKeys(state.viewSeq, true)),
   );
@@ -4558,6 +5656,9 @@ function bindStaticEvents() {
     if (Number.isFinite(channelId) && channelId > 0) {
       window.setTimeout(() => openChannelAuth(channelId), 0);
     }
+  });
+  $('#modal').addEventListener('cancel', (event) => {
+    if (state.modalCloseGuard && !state.modalCloseGuard()) event.preventDefault();
   });
   $('#modal').addEventListener('close', onModalClosed);
   $('#modal').addEventListener('click', (event) => {

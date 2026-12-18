@@ -5,7 +5,9 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -16,7 +18,8 @@ use serde_json::json;
 
 use crate::assets;
 use crate::credentials;
-use crate::model::{ApiKey, IngestOutcome, KeyMode, PushAttempt, PushRun};
+use crate::key_transfer::{self, FileError, TransferFormat};
+use crate::model::{ApiKey, IngestOutcome, KeyMode, KeyStatus, PushAttempt, PushRun};
 use crate::newapi::{ChannelInfo, NewApiClient, NewApiError};
 use crate::push::{self, PushPreview, PushSummary};
 use crate::schedule::ScheduleSpec;
@@ -87,12 +90,20 @@ async fn redirect_bare_prefix(
 }
 
 fn console_router(state: AppState) -> Router<AppState> {
+    let key_transfer_routes = Router::new()
+        .route("/keys/export", get(export_keys))
+        .route("/keys/import/preview", post(preview_key_import))
+        .route("/keys/import", post(import_keys))
+        .layer(DefaultBodyLimit::max(
+            key_transfer::IMPORT_REQUEST_BODY_LIMIT,
+        ));
     let admin = Router::new()
         .route("/me", get(me))
         .route("/stats", get(stats))
         .route("/keys", get(list_keys).post(create_key))
         .route("/keys/{id}", put(update_key))
         .route("/keys/{id}/invalidate", post(invalidate_key))
+        .merge(key_transfer_routes)
         .route("/rules", get(list_rules).post(create_rule))
         .route("/rules/batch", post(create_rules))
         .route("/rules/{id}/batch", put(update_rules))
@@ -434,17 +445,7 @@ async fn list_keys(
     State(state): State<AppState>,
     Query(query): Query<KeysQuery>,
 ) -> ApiResult<serde_json::Value> {
-    let status = match query.status.as_deref().unwrap_or("active") {
-        "active" => Some(crate::model::KeyStatus::Active),
-        "invalidated" => Some(crate::model::KeyStatus::Invalidated),
-        "all" => None,
-        other => {
-            return Err(ApiError::bad_request(format!(
-                "Unknown status {other:?}. Use active, invalidated, or all."
-            ))
-            .with_field("status"));
-        }
-    };
+    let status = key_status_filter(query.status.as_deref())?;
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
     let offset = query.offset.unwrap_or(0).max(0);
     let (items, total) = state
@@ -462,6 +463,158 @@ async fn list_keys(
         "limit": limit,
         "offset": offset,
     })))
+}
+
+fn key_status_filter(raw: Option<&str>) -> Result<Option<KeyStatus>, ApiError> {
+    match raw.unwrap_or("active") {
+        "active" => Ok(Some(KeyStatus::Active)),
+        "invalidated" => Ok(Some(KeyStatus::Invalidated)),
+        "all" => Ok(None),
+        other => Err(ApiError::bad_request(format!(
+            "Unknown status {other:?}. Use active, invalidated, or all."
+        ))
+        .with_field("status")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyExportQuery {
+    format: Option<String>,
+    status: Option<String>,
+    q: Option<String>,
+}
+
+fn transfer_format(value: Option<&str>) -> Result<TransferFormat, ApiError> {
+    value.and_then(TransferFormat::parse).ok_or_else(|| {
+        ApiError::bad_request("Unknown format. Use csv or json.").with_field("format")
+    })
+}
+
+fn transfer_file_error(error: FileError) -> ApiError {
+    let status = if error.too_large {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    ApiError::new(status, error.code, error.message)
+}
+
+async fn export_keys(
+    State(state): State<AppState>,
+    Query(query): Query<KeyExportQuery>,
+) -> Result<Response, ApiError> {
+    let format = transfer_format(query.format.as_deref())?;
+    let filter = KeyFilter {
+        status: key_status_filter(query.status.as_deref())?,
+        query: query.q,
+        limit: 0,
+        offset: 0,
+    };
+    let keys = state.db.export_keys(&filter).map_err(ApiError::internal)?;
+    let exported_at_ms = crate::now_ms();
+    let (body, content_type) = match format {
+        TransferFormat::Csv => (
+            key_transfer::encode_csv(&keys).map_err(ApiError::internal)?,
+            "text/csv; charset=utf-8",
+        ),
+        TransferFormat::Json => (
+            key_transfer::encode_json(&keys, exported_at_ms)
+                .map_err(ApiError::internal)?
+                .into_bytes(),
+            "application/json; charset=utf-8",
+        ),
+    };
+
+    let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(exported_at_ms)
+        .map(|time| time.format("%Y%m%d-%H%M%S").to_string())
+        .unwrap_or_else(|| "export".to_string());
+    let filename = format!("newapi-keyhub-keys-{timestamp}.{}", format.extension());
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition).map_err(ApiError::internal)?,
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyImportPreviewRequest {
+    format: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyImportApplyRequest {
+    format: String,
+    content: String,
+    conflict: String,
+}
+
+async fn preview_key_import(
+    State(state): State<AppState>,
+    body: Result<Json<KeyImportPreviewRequest>, JsonRejection>,
+) -> ApiResult<key_transfer::PreviewResponse> {
+    let request = json_body(body)?;
+    let format = transfer_format(Some(&request.format))?;
+    let parsed =
+        key_transfer::parse_import_file(format, &request.content).map_err(transfer_file_error)?;
+    let active = state.db.active_keys().map_err(ApiError::internal)?;
+    Ok(ok(key_transfer::preview_import(&parsed, &active)))
+}
+
+async fn import_keys(
+    State(state): State<AppState>,
+    body: Result<Json<KeyImportApplyRequest>, JsonRejection>,
+) -> ApiResult<key_transfer::ImportResult> {
+    let request = json_body(body)?;
+    let format = transfer_format(Some(&request.format))?;
+    let replace_conflicts = match request.conflict.as_str() {
+        "skip" => false,
+        "replace" => true,
+        _ => {
+            return Err(
+                ApiError::bad_request("conflict must be skip or replace.").with_field("conflict")
+            );
+        }
+    };
+    let parsed =
+        key_transfer::parse_import_file(format, &request.content).map_err(transfer_file_error)?;
+    let inputs: Vec<_> = parsed
+        .rows
+        .iter()
+        .filter_map(|row| match &row.outcome {
+            key_transfer::RowOutcome::Valid {
+                input,
+                invalidated: false,
+            } => Some(input),
+            _ => None,
+        })
+        .collect();
+    let kinds = if inputs.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .db
+            .import_keys(&inputs, replace_conflicts, crate::now_ms())
+            .map_err(ApiError::internal)?
+    };
+    let result = key_transfer::import_result(&parsed, &kinds);
+    tracing::info!(
+        total = result.total_rows,
+        new = result.counts.new,
+        update = result.counts.update,
+        replaced = result.counts.replaced,
+        unchanged = result.counts.unchanged,
+        skipped = result.counts.skipped_conflict + result.counts.skipped_invalidated,
+        invalid = result.counts.invalid,
+        "keys imported"
+    );
+    Ok(ok(result))
 }
 
 async fn invalidate_key(
@@ -1452,7 +1605,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{Method, Request};
+    use axum::http::{HeaderMap, Method, Request};
     use http_body_util::BodyExt;
     use serde_json::Value;
     use tower::ServiceExt;
@@ -1524,6 +1677,38 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, json)
+    }
+
+    async fn get_raw(
+        app: &Router,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method(Method::GET).uri(path);
+        if let Some(token) = token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, bytes.to_vec())
+    }
+
+    fn normalized_key(
+        key: &str,
+        subscription: &str,
+        models: &[&str],
+    ) -> crate::validation::NormalizedIngest {
+        crate::validation::NormalizedIngest {
+            key: key.into(),
+            subscription: subscription.into(),
+            models: models.iter().map(|model| (*model).to_string()).collect(),
+        }
     }
 
     fn key_body(key: &str, subscription: &str, model: &str) -> Value {
@@ -3611,5 +3796,362 @@ mod tests {
         assert_eq!(body["data"]["attempts_deleted"], 1);
         assert_eq!(db.count_push_runs().unwrap(), 0);
         assert_eq!(db.count_push_attempts().unwrap(), 0);
+    }
+    #[tokio::test]
+    async fn key_transfer_endpoints_require_admin_session() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let preview = json!({
+            "format": "csv",
+            "content": "subscription,models,key\nsub,model-a,key-one\n"
+        });
+        let apply = json!({
+            "format": "csv",
+            "content": "subscription,models,key\nsub,model-a,key-one\n",
+            "conflict": "skip"
+        });
+
+        for (method, path, token, body) in [
+            (Method::GET, "/api/admin/keys/export?format=csv", None, None),
+            (
+                Method::GET,
+                "/api/admin/keys/export?format=csv",
+                Some(INGEST),
+                None,
+            ),
+            (
+                Method::POST,
+                "/api/admin/keys/import/preview",
+                None,
+                Some(preview.clone()),
+            ),
+            (
+                Method::POST,
+                "/api/admin/keys/import/preview",
+                Some(INGEST),
+                Some(preview),
+            ),
+            (
+                Method::POST,
+                "/api/admin/keys/import",
+                None,
+                Some(apply.clone()),
+            ),
+            (
+                Method::POST,
+                "/api/admin/keys/import",
+                Some(INGEST),
+                Some(apply),
+            ),
+        ] {
+            let (status, _) = call(&app, method, path, token, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn key_export_honors_filters_and_sets_download_headers() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        db.ingest_key(
+            normalized_key("sk-alpha-secret", "alpha", &["model-a"]),
+            1_000,
+        )
+        .unwrap();
+        let retired = db
+            .ingest_key(
+                normalized_key("sk-retired-secret", "beta", &["model-a"]),
+                2_000,
+            )
+            .unwrap();
+        db.invalidate_key(retired.record.id, 3_000).unwrap();
+        let app = router(state);
+
+        let (status, headers, bytes) =
+            get_raw(&app, "/api/admin/keys/export?format=csv", Some(ADMIN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "text/csv; charset=utf-8"
+        );
+        let disposition = headers
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(disposition.starts_with("attachment; filename=\"newapi-keyhub-keys-"));
+        assert!(disposition.ends_with(".csv\""));
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        let csv = std::str::from_utf8(&bytes[3..]).unwrap();
+        assert!(csv.starts_with("subscription,models,key,status,reported_at\r\n"));
+        assert!(csv.contains("alpha"));
+        assert!(csv.contains("sk-alpha-secret"));
+        assert!(!csv.contains("beta"));
+        assert!(!csv.contains("sk-retired-secret"));
+
+        let (status, _, bytes) = get_raw(
+            &app,
+            "/api/admin/keys/export?format=json&status=all&q=beta",
+            Some(ADMIN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let document: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(document["format"], "newapi-keyhub.keys");
+        assert_eq!(document["version"], 1);
+        assert_eq!(document["keys"].as_array().unwrap().len(), 1);
+        assert_eq!(document["keys"][0]["subscription"], "beta");
+        assert_eq!(document["keys"][0]["status"], "invalidated");
+        assert_eq!(document["keys"][0]["key"], "sk-retired-secret");
+    }
+
+    #[tokio::test]
+    async fn key_import_preview_is_read_only_and_masks_keys() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        db.ingest_key(
+            normalized_key("sk-current-secret", "sub", &["model-a"]),
+            1_000,
+        )
+        .unwrap();
+        let app = router(state);
+        let content = "subscription,models,key,status\n\
+sub,model-a,sk-new-secret,active\n\
+fresh,model-a,sk-fresh-secret,active\n\
+bad,model-a,,active\n\
+old,model-a,sk-old-secret,invalidated\n";
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/keys/import/preview",
+            Some(ADMIN),
+            Some(json!({"format": "csv", "content": content})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let data = &body["data"];
+        assert_eq!(data["total_rows"], 4);
+        assert_eq!(data["counts"]["new"], 1);
+        assert_eq!(data["counts"]["conflict"], 1);
+        assert_eq!(data["counts"]["invalidated"], 1);
+        assert_eq!(data["counts"]["invalid"], 1);
+        assert_eq!(data["rows"][0]["category"], "conflict");
+        assert_eq!(data["rows"][0]["current_key_hint"], "…cret");
+        assert_eq!(data["rows"][0]["key_hint"], "…cret");
+        assert!(data["rows"][1].get("current_key_hint").is_none());
+        assert_eq!(data["rows"][2]["category"], "invalid");
+        assert!(data["rows"][2]["reason"].as_str().unwrap().contains("Key"));
+
+        let response_text = body.to_string();
+        for secret in [
+            "sk-current-secret",
+            "sk-new-secret",
+            "sk-fresh-secret",
+            "sk-old-secret",
+        ] {
+            assert!(!response_text.contains(secret), "preview leaked {secret}");
+        }
+        let active = db.active_keys().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].key, "sk-current-secret");
+    }
+
+    #[tokio::test]
+    async fn key_import_skip_keeps_existing_keys_and_imports_new_rows() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let current = db
+            .ingest_key(
+                normalized_key("sk-current-secret", "sub", &["model-a"]),
+                1_000,
+            )
+            .unwrap();
+        db.ingest_key(
+            normalized_key("sk-same-secret", "same", &["model-a"]),
+            1_000,
+        )
+        .unwrap();
+        let app = router(state);
+        let content = "subscription,models,key,status\n\
+sub,model-a,sk-new-secret,active\n\
+same,model-a,sk-same-secret,active\n\
+fresh,model-b,sk-fresh-secret,active\n\
+bad,model-a,,active\n";
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/keys/import",
+            Some(ADMIN),
+            Some(json!({"format": "csv", "content": content, "conflict": "skip"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let data = &body["data"];
+        assert_eq!(data["counts"]["new"], 1);
+        assert_eq!(data["counts"]["unchanged"], 1);
+        assert_eq!(data["counts"]["skipped_conflict"], 1);
+        assert_eq!(data["counts"]["invalid"], 1);
+        assert_eq!(data["counts"]["replaced"], 0);
+        assert_eq!(data["changed"], true);
+        assert_eq!(data["failures"].as_array().unwrap().len(), 1);
+        assert_eq!(data["failures"][0]["line"], 4);
+
+        let current_after = db.get_key(current.record.id).unwrap().unwrap();
+        assert_eq!(current_after.status, KeyStatus::Active);
+        assert_eq!(current_after.key, "sk-current-secret");
+        assert_eq!(current_after.replaced_by_id, None);
+        let active = db.active_keys().unwrap();
+        assert_eq!(active.len(), 3);
+        assert!(active.iter().any(|key| key.subscription == "fresh"
+            && key.key == "sk-fresh-secret"
+            && key.models == vec!["model-b".to_string()]));
+        assert!(!active.iter().any(|key| key.subscription == "bad"));
+    }
+
+    #[tokio::test]
+    async fn key_import_replace_uses_normal_invalidation_history() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let current = db
+            .ingest_key(
+                normalized_key("sk-current-secret", "sub", &["model-a"]),
+                1_000,
+            )
+            .unwrap();
+        let updated = db
+            .ingest_key(
+                normalized_key("sk-same-secret", "update", &["model-a"]),
+                1_000,
+            )
+            .unwrap();
+        let app = router(state);
+        let content = "subscription,models,key,status\n\
+sub,model-a,sk-new-secret,active\n\
+update,model-b,sk-same-secret,active\n\
+newsub,model-a,sk-newsub-secret,active\n";
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/keys/import",
+            Some(ADMIN),
+            Some(json!({"format": "csv", "content": content, "conflict": "replace"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let data = &body["data"];
+        assert_eq!(data["counts"]["new"], 1);
+        assert_eq!(data["counts"]["update"], 1);
+        assert_eq!(data["counts"]["replaced"], 1);
+        assert_eq!(data["counts"]["skipped_conflict"], 0);
+        assert_eq!(data["changed"], true);
+
+        let old = db.get_key(current.record.id).unwrap().unwrap();
+        assert_eq!(old.status, KeyStatus::Invalidated);
+        assert!(old.invalidated_at_ms.is_some());
+        let replacement_id = old.replaced_by_id.expect("replacement link");
+        let replacement = db.get_key(replacement_id).unwrap().unwrap();
+        assert_eq!(replacement.status, KeyStatus::Active);
+        assert_eq!(replacement.key, "sk-new-secret");
+
+        let updated_after = db.get_key(updated.record.id).unwrap().unwrap();
+        assert_eq!(updated_after.key, "sk-same-secret");
+        assert_eq!(updated_after.models, vec!["model-b".to_string()]);
+        assert_eq!(updated_after.status, KeyStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn key_import_restores_record_only_keys_and_escaped_model_names() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        let app = router(state);
+        let content = "subscription,models,key\n\
+record-only,,sk-record-secret\n\
+model-sub,\"vendor/model\\,beta\",sk-model-secret\n";
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/keys/import",
+            Some(ADMIN),
+            Some(json!({"format": "csv", "content": content, "conflict": "skip"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["counts"]["new"], 2);
+        let active = db.active_keys().unwrap();
+        assert_eq!(active.len(), 2);
+        let record_only = active
+            .iter()
+            .find(|key| key.subscription == "record-only")
+            .unwrap();
+        assert!(record_only.models.is_empty());
+        let escaped = active
+            .iter()
+            .find(|key| key.subscription == "model-sub")
+            .unwrap();
+        assert_eq!(escaped.models, vec!["vendor/model,beta".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn key_import_rejects_duplicate_subscriptions_without_writing() {
+        let mock = MockNewApi::start().await;
+        let state = test_state(&mock);
+        let db = state.db.clone();
+        db.ingest_key(
+            normalized_key("sk-keep-secret", "keep", &["model-a"]),
+            1_000,
+        )
+        .unwrap();
+        let app = router(state);
+        let content = "subscription,models,key\n\
+dup,model-a,sk-one-secret\n\
+dup,model-b,sk-two-secret\n";
+
+        for path in ["/api/admin/keys/import/preview", "/api/admin/keys/import"] {
+            let mut request = json!({"format": "csv", "content": content});
+            if path.ends_with("/import") {
+                request["conflict"] = json!("replace");
+            }
+            let (status, body) = call(&app, Method::POST, path, Some(ADMIN), Some(request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(body["error"]["code"], "duplicate_subscription");
+            assert!(!body.to_string().contains("sk-one-secret"));
+            assert!(!body.to_string().contains("sk-two-secret"));
+        }
+        let active = db.active_keys().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].subscription, "keep");
+    }
+
+    #[tokio::test]
+    async fn key_import_accepts_files_larger_than_the_default_request_limit() {
+        let mock = MockNewApi::start().await;
+        let app = router(test_state(&mock));
+        let mut content = String::from("subscription,models,key\n");
+        for index in 0..3_000 {
+            content.push_str(&format!("sub-{index},model-a,sk-key-{index}\n"));
+        }
+        assert!(content.len() > 64 * 1024);
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/admin/keys/import/preview",
+            Some(ADMIN),
+            Some(json!({"format": "csv", "content": content})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["total_rows"], 3_000);
+        assert_eq!(body["data"]["counts"]["new"], 3_000);
     }
 }

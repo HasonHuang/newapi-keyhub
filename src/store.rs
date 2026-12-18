@@ -427,6 +427,15 @@ pub struct KeyFilter {
     pub offset: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportWriteKind {
+    New,
+    Update,
+    Unchanged,
+    Replaced,
+    SkippedConflict,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewPushAttempt<'a> {
     pub run_id: i64,
@@ -680,36 +689,7 @@ impl Db {
 
     pub fn list_keys(&self, filter: &KeyFilter) -> Result<(Vec<ApiKey>, i64)> {
         let conn = self.lock();
-        let mut clauses = vec!["1 = 1".to_string()];
-        let mut values: Vec<rusqlite::types::Value> = Vec::new();
-
-        if let Some(status) = filter.status {
-            clauses.push("status = ?".to_string());
-            values.push(rusqlite::types::Value::Text(status.as_str().to_string()));
-        }
-        if let Some(query) = filter
-            .query
-            .as_deref()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-        {
-            let pattern = format!("%{}%", escape_like(query));
-            clauses.push(
-                "(subscription LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\'
-                  OR (models IS NOT NULL AND CASE WHEN json_valid(models)
-                      THEN json_type(models) = 'array' AND EXISTS (
-                          SELECT 1 FROM json_each(api_keys.models)
-                           WHERE json_each.value LIKE ? ESCAPE '\\'
-                      )
-                      ELSE 0 END))"
-                    .to_string(),
-            );
-            for _ in 0..4 {
-                values.push(rusqlite::types::Value::Text(pattern.clone()));
-            }
-        }
-
-        let where_sql = clauses.join(" AND ");
+        let (where_sql, values) = key_filter_clause(filter);
         let total: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM api_keys WHERE {where_sql}"),
             rusqlite::params_from_iter(values.iter()),
@@ -729,6 +709,67 @@ impl Db {
             .query_map(rusqlite::params_from_iter(item_values.iter()), map_key)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((items, total))
+    }
+
+    /// Return every key matching the filter, in the same order as the list.
+    pub fn export_keys(&self, filter: &KeyFilter) -> Result<Vec<ApiKey>> {
+        let conn = self.lock();
+        let (where_sql, values) = key_filter_clause(filter);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT * FROM api_keys WHERE {where_sql}
+             ORDER BY reported_at_ms DESC, id DESC"
+        ))?;
+        let items = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), map_key)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(items)
+    }
+
+    /// Apply validated import rows atomically and report each row's outcome.
+    ///
+    /// The caller guarantees one row per subscription. Classification and
+    /// writes happen under one immediate transaction, so the result reflects
+    /// the data at import time rather than at preview time.
+    pub fn import_keys(
+        &self,
+        inputs: &[&NormalizedIngest],
+        replace_conflicts: bool,
+        now_ms: i64,
+    ) -> Result<Vec<ImportWriteKind>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let existing = tx
+                .query_row(
+                    "SELECT * FROM api_keys WHERE subscription = ?1 AND status = 'active'",
+                    params![input.subscription],
+                    map_key,
+                )
+                .optional()?;
+            let kind = match existing {
+                None => {
+                    ingest_key_tx(&tx, (*input).clone(), now_ms)?;
+                    ImportWriteKind::New
+                }
+                Some(current) if current.key == input.key => {
+                    if same_model_set(&current.models, &input.models) {
+                        ImportWriteKind::Unchanged
+                    } else {
+                        ingest_key_tx(&tx, (*input).clone(), now_ms)?;
+                        ImportWriteKind::Update
+                    }
+                }
+                Some(_) if !replace_conflicts => ImportWriteKind::SkippedConflict,
+                Some(_) => {
+                    ingest_key_tx(&tx, (*input).clone(), now_ms)?;
+                    ImportWriteKind::Replaced
+                }
+            };
+            outcomes.push(kind);
+        }
+        tx.commit()?;
+        Ok(outcomes)
     }
 
     pub fn invalidate_key(&self, id: i64, now_ms: i64) -> Result<bool> {
@@ -2034,6 +2075,38 @@ fn decode_models(stored: Option<&str>, model: &str) -> Vec<String> {
     } else {
         vec![model.to_string()]
     }
+}
+
+fn key_filter_clause(filter: &KeyFilter) -> (String, Vec<rusqlite::types::Value>) {
+    let mut clauses = vec!["1 = 1".to_string()];
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(status) = filter.status {
+        clauses.push("status = ?".to_string());
+        values.push(rusqlite::types::Value::Text(status.as_str().to_string()));
+    }
+    if let Some(query) = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    {
+        let pattern = format!("%{}%", escape_like(query));
+        clauses.push(
+            "(subscription LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\'
+              OR (models IS NOT NULL AND CASE WHEN json_valid(models)
+                  THEN json_type(models) = 'array' AND EXISTS (
+                      SELECT 1 FROM json_each(api_keys.models)
+                       WHERE json_each.value LIKE ? ESCAPE '\\'
+                  )
+                  ELSE 0 END))"
+                .to_string(),
+        );
+        for _ in 0..4 {
+            values.push(rusqlite::types::Value::Text(pattern.clone()));
+        }
+    }
+    (clauses.join(" AND "), values)
 }
 
 fn same_model_set(left: &[String], right: &[String]) -> bool {
