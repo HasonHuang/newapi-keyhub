@@ -268,7 +268,7 @@
         <div class="notice notice-info">
           <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
           <p><strong>规则如何工作：</strong>订阅和模型都匹配时，Key 进入对应渠道。规则只决定写入方式，不授权渠道。
-            <button type="button" class="field-help" data-help="新增或编辑规则时可一次填写多个模型；保存后每条规则只包含一个模型，多出的模型会创建新规则。逗号或顿号只用于分隔输入，不会存入模型模式。* 可以与文本组合，例如 claude-* 匹配所有以 claude 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。模型只用于匹配 Key；渠道模型由 NewAPI 管理。通配规则会与具体规则同时生效。推送按渠道汇总：任一启用覆盖规则命中 Key 时，整个渠道按覆盖写入，追加命中的 Key 也写入；无覆盖命中时只追加。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。" aria-label="规则说明">?</button>
+            <button type="button" class="field-help" data-help="新增或编辑规则时可一次填写多个模型；输入模型后按 Enter 添加；粘贴多行文本时每行一个模型。保存后每条规则只包含一个模型，多出的模型会创建新规则。逗号和顿号可以作为模型名的一部分。* 可以与文本组合，例如 claude-* 匹配所有以 claude 开头的模型。Key 上报多个模型时，任意一个模型匹配即推送。模型只用于匹配 Key；渠道模型由 NewAPI 管理。通配规则会与具体规则同时生效。推送按渠道汇总：任一启用覆盖规则命中 Key 时，整个渠道按覆盖写入，追加命中的 Key 也写入；无覆盖命中时只追加。渠道的授权状态显示在规则行；授权在“渠道授权”页完成。保存规则不会授权渠道。" aria-label="规则说明">?</button>
           </p>
         </div>
         <div class="toolbar">

@@ -446,8 +446,10 @@ function collectBoolBadge(value, trueLabel, falseLabel) {
   );
 }
 
-function collectJoin(values, separator = ', ') {
-  return Array.isArray(values) && values.length ? values.join(separator) : '—';
+function collectJoin(values, separator = '、') {
+  return Array.isArray(values) && values.length
+    ? values.map((value) => `「${value}」`).join(separator)
+    : '';
 }
 
 function collectMillisAsSeconds(value) {
@@ -811,6 +813,7 @@ function collectCreateDialog(onCreated = null) {
     placeholder: '输入订阅名称，Enter 添加',
     maxItems: 32,
     maxLen: 97,
+    validate: collectValidateSubscriptionName,
   });
   if (host) host.append(subscriptionsChip.field);
 }
@@ -1130,6 +1133,20 @@ function collectClientEditForm(client) {
   return { node: form, submit };
 }
 
+function collectValidateSubscriptionName(value) {
+  const parts = value.split('/');
+  if (parts.length !== 2) return '订阅名称必须符合 `客户端标识/订阅标识`。';
+  const [slug, local] = parts;
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug)) {
+    return '客户端标识必须匹配 ^[a-z0-9][a-z0-9_-]{0,31}$。';
+  }
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(local) || local.includes('..')) {
+    return '订阅标识只能包含字母、数字、点、下划线和连字符，且不能包含 `..`。';
+  }
+  if (value.length > 97) return '订阅名称不能超过 97 个字符。';
+  return '';
+}
+
 function collectChipField({
   id,
   label,
@@ -1161,142 +1178,24 @@ function collectChipField({
   errorEl.hidden = true;
   field.append(labelEl, box, hintEl, errorEl);
 
-  let items = [];
-  values.forEach((value) => {
-    const text = String(value).trim();
-    if (text && !items.includes(text)) items.push(text);
+  const controller = bindChipInput({
+    box,
+    list,
+    input,
+    errorEl,
+    values,
+    maxItems,
+    maxLen,
+    validate,
   });
 
-  function setError(message) {
-    errorEl.textContent = message || '';
-    errorEl.hidden = !message;
-    box.classList.toggle('is-invalid', Boolean(message));
-    if (message) input.setAttribute('aria-invalid', 'true');
-    else input.removeAttribute('aria-invalid');
-  }
-
-  function render() {
-    list.replaceChildren();
-    items.forEach((value, index) => {
-      const chip = collectEl('span', 'chip');
-      chip.setAttribute('role', 'listitem');
-      chip.append(collectEl('span', 'chip-label', value));
-      const remove = collectEl('button', 'chip-remove', '×');
-      remove.type = 'button';
-      remove.dataset.index = String(index);
-      remove.setAttribute('aria-label', `移除 ${value}`);
-      chip.append(remove);
-      list.append(chip);
-    });
-  }
-
-  function commit() {
-    const raw = input.value;
-    if (!raw.trim()) {
-      setError('');
-      return true;
-    }
-    const parts = raw
-      .split(/[,，、\r\n]+/)
-      .map((value) => value.trim())
-      .filter((value) => value.length > 0);
-    const additions = [];
-    let message = '';
-    for (const value of parts) {
-      if (value.length > maxLen) {
-        message = `每项不能超过 ${maxLen} 个字符。`;
-        continue;
-      }
-      if (/[\u0000-\u001f\u007f]/.test(value)) {
-        message = '内容不能包含控制字符。';
-        continue;
-      }
-      if (validate) {
-        const invalid = validate(value);
-        if (invalid) {
-          message = invalid;
-          continue;
-        }
-      }
-      if (items.includes(value) || additions.includes(value)) continue;
-      if (items.length + additions.length >= maxItems) {
-        message = `最多添加 ${maxItems} 项。`;
-        continue;
-      }
-      additions.push(value);
-    }
-    if (message) {
-      setError(message);
-      return false;
-    }
-    items.push(...additions);
-    input.value = '';
-    setError('');
-    render();
-    return true;
-  }
-
-  list.addEventListener('mousedown', (event) => {
-    if (event.target.closest('button[data-index]')) event.preventDefault();
-  });
-  list.addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-index]');
-    if (!button) return;
-    const index = Number(button.dataset.index);
-    if (!Number.isInteger(index)) return;
-    items.splice(index, 1);
-    setError('');
-    render();
-    input.focus();
-  });
-  box.addEventListener('click', (event) => {
-    if (event.target === box || event.target === list) input.focus();
-  });
-  input.addEventListener('keydown', (event) => {
-    if (event.isComposing || event.keyCode === 229) return;
-    if (['Enter', ',', '，', '、'].includes(event.key)) {
-      event.preventDefault();
-      commit();
-    } else if (event.key === 'Backspace' && !input.value && items.length) {
-      event.preventDefault();
-      items.pop();
-      setError('');
-      render();
-    }
-  });
-  input.addEventListener('blur', (event) => {
-    const next = event.relatedTarget;
-    if (next && next.nodeType === 1 && box.contains(next)) return;
-    commit();
-  });
-  input.addEventListener('input', () => {
-    if (!input.value.trim()) setError('');
-  });
-  input.addEventListener('paste', (event) => {
-    const text = event.clipboardData ? event.clipboardData.getData('text') : '';
-    if (!text || !/[,，、\n]/.test(text)) return;
-    event.preventDefault();
-    input.value = input.value + text.replace(/\r?\n+/g, '，');
-    commit();
-  });
-
-  render();
   return {
     field,
     input,
-    values: () => [...items],
-    setValues(next = []) {
-      items = [];
-      next.forEach((value) => {
-        const text = String(value).trim();
-        if (text && !items.includes(text)) items.push(text);
-      });
-      input.value = '';
-      setError('');
-      render();
-    },
-    commit,
-    focus: () => input.focus(),
+    values: controller.values,
+    setValues: controller.setValues,
+    commit: controller.commit,
+    focus: controller.focus,
   };
 }
 
@@ -1702,6 +1601,7 @@ async function mountBatches(root) {
     placeholder: '输入订阅名称，Enter 添加',
     maxItems: 32,
     maxLen: 97,
+    validate: collectValidateSubscriptionName,
   });
 
   scheduleGrid.append(scheduleLabelField, scheduleExpressionField, scheduleSubscriptionField.field);
@@ -1791,6 +1691,7 @@ async function mountBatches(root) {
     placeholder: '输入订阅名称，Enter 添加',
     maxItems: 32,
     maxLen: 97,
+    validate: collectValidateSubscriptionName,
   });
 
   grid.append(labelField, subscriptionField.field);

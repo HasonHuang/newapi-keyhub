@@ -4049,17 +4049,6 @@ textarea:disabled {
   white-space: nowrap;
 }
 
-.rule-model-warning {
-  display: inline-flex;
-  align-items: center;
-  color: var(--warning);
-}
-
-.rule-model-warning .icon {
-  width: 15px;
-  height: 15px;
-}
-
 .auth-status-button {
   border: 0;
   font: inherit;

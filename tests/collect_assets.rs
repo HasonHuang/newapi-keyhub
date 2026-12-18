@@ -83,6 +83,27 @@ fn collect_js_navigates_to_retry_batch() {
 fn collect_js_has_no_inner_html_assignment() {
     assert!(!assets::COLLECT_JS.contains(".innerHTML ="));
     assert!(!assets::COLLECT_JS.contains(".innerHTML="));
+    let start = assets::APP_JS
+        .find("function bindChipInput")
+        .expect("shared chip input helper");
+    let rest = &assets::APP_JS[start..];
+    let end = rest
+        .find("function ruleChip")
+        .expect("end of chip input helper");
+    let helper = &rest[..end];
+    assert!(helper.contains("list.replaceChildren()"));
+    assert!(!helper.contains("innerHTML"));
+}
+
+#[test]
+fn collect_subscription_chip_fields_validate_subscription_names() {
+    assert!(assets::COLLECT_JS.contains("function collectValidateSubscriptionName"));
+    assert_eq!(
+        assets::COLLECT_JS
+            .matches("validate: collectValidateSubscriptionName")
+            .count(),
+        3
+    );
 }
 
 #[test]
@@ -362,10 +383,31 @@ fn collect_js_supports_add_and_delete() {
 #[test]
 fn collect_js_uses_chip_inputs_for_models_and_subscription_names() {
     assert!(assets::COLLECT_JS.contains("function collectChipField"));
+    assert!(assets::COLLECT_JS.contains("bindChipInput({"));
     assert!(assets::COLLECT_JS.contains("输入模型，Enter 添加"));
     assert!(assets::COLLECT_JS.contains("输入订阅名称，Enter 添加"));
     assert!(assets::COLLECT_JS.contains("chip-input"));
     assert!(assets::STYLE_CSS.contains(".chip-input"));
+}
+
+#[test]
+fn add_key_modal_uses_enter_chip_input() {
+    assert!(assets::APP_JS.contains("add-key-model-chips-box"));
+    assert!(assets::APP_JS.contains("输入模型，Enter 添加"));
+    assert!(assets::APP_JS.contains("输入模型后按 Enter 添加"));
+    assert!(assets::APP_JS.contains("请至少添加一个模型。"));
+    assert!(!assets::APP_JS.contains("可填多个模型，用逗号分隔"));
+    assert!(!assets::APP_JS.contains(".split(',')"));
+}
+
+#[test]
+fn rule_model_uses_enter_chip_input_without_delimiter_warning() {
+    assert!(assets::APP_JS.contains("editing && rule.model ? [rule.model] : []"));
+    assert!(assets::APP_JS.contains("按 Enter 添加"));
+    assert!(!assets::APP_JS.contains("用逗号、顿号或 Enter 分隔"));
+    assert!(!assets::APP_JS.contains("hasModelDelimiter"));
+    assert!(!assets::APP_JS.contains("rule-model-warning"));
+    assert!(!assets::STYLE_CSS.contains(".rule-model-warning"));
 }
 
 #[test]
@@ -421,11 +463,15 @@ fn collect_batches_page_uses_pagination_and_quiet_row_actions() {
 }
 
 #[test]
-fn collect_chip_input_accepts_newlines_and_commits_atomically() {
-    assert!(assets::COLLECT_JS.contains(".split(/[,，、\\r\\n]+/)"));
-    assert!(assets::COLLECT_JS.contains("text.replace(/\\r?\\n+/g, '，')"));
-    assert!(assets::COLLECT_JS.contains("const additions = [];"));
-    assert!(assets::COLLECT_JS.contains("items.push(...additions);"));
+fn chip_input_splits_only_on_newlines_and_commits_atomically() {
+    assert!(assets::APP_JS.contains("function splitChipLines(text)"));
+    assert!(assets::APP_JS.contains(".split(/\\r\\n|\\r|\\n/)"));
+    assert!(assets::APP_JS.contains("function bindChipInput({"));
+    assert!(assets::APP_JS.contains("const additions = [];"));
+    assert!(assets::APP_JS.contains("items.push(...additions);"));
+    assert!(!assets::APP_JS.contains("/[\\n\\r,，、]/"));
+    assert!(!assets::COLLECT_JS.contains(".split(/[,，、\\r\\n]+/)"));
+    assert!(!assets::COLLECT_JS.contains("text.replace(/\\r?\\n+/g, '，')"));
 }
 
 #[test]

@@ -959,6 +959,11 @@ function modelChips(models, fallback) {
   return `<span class="model-list">${list.map((model) => `<span class="mono">${esc(model)}</span>`).join('')}</span>`;
 }
 
+function formatModelList(models, fallback = '') {
+  const list = Array.isArray(models) && models.length ? models : fallback ? [fallback] : [];
+  return list.map((model) => `「${model}」`).join('、');
+}
+
 function handleKeysTableClick(event) {
   const button = event.target.closest('button[data-action]');
   if (!button) return;
@@ -1102,9 +1107,13 @@ function openAddKeyModal() {
         <p class="field-hint">订阅是 Key 的身份。格式：供应商标识/订阅标识。区分大小写。同一订阅只保留最新 Key。</p>
       </div>
       <div class="field">
-        <label for="add-key-model">模型 <span class="required">*</span></label>
-        <input id="add-key-model" name="model" autocomplete="off" placeholder="例如 claude-sonnet-4-5, claude-opus-4-5" required>
-        <p class="field-hint">可填多个模型，用逗号分隔。任意一个模型匹配规则即可推送。</p>
+        <label for="add-key-model-input">模型 <span class="required">*</span></label>
+        <div class="chip-input" id="add-key-model-chips-box">
+          <div class="chip-list" id="add-key-model-chips" role="list"></div>
+          <input id="add-key-model-input" autocomplete="off" spellcheck="false" placeholder="输入模型，Enter 添加" required aria-required="true" aria-describedby="add-key-model-hint add-key-model-error">
+        </div>
+        <p id="add-key-model-hint" class="field-hint">输入模型后按 Enter 添加。可添加多个模型；任意一个模型匹配规则即可推送。</p>
+        <p id="add-key-model-error" class="field-error" role="alert" hidden></p>
       </div>
     </div>
     <p id="add-key-error" class="form-error" role="alert" hidden></p>
@@ -1113,6 +1122,8 @@ function openAddKeyModal() {
       <p>同一订阅上报新 Key 时，旧 Key 立即作废。请确认订阅名正确。</p>
     </div>
   </form>`;
+
+  let modelChip = null;
 
   openModal({
     title: '添加 API Key',
@@ -1124,18 +1135,24 @@ function openAddKeyModal() {
         variant: 'primary',
         onClick: async () => {
           const form = $('#add-key-form');
-          const models = form.model.value
-            .split(',')
-            .map((value) => value.trim())
-            .filter(Boolean)
-            .filter((value, index, list) => list.indexOf(value) === index);
+          const chip = modelChip;
+          const error = $('#add-key-error');
+          error.hidden = true;
+          if (!chip.commit()) {
+            chip.focus();
+            return false;
+          }
+          const models = chip.values();
+          if (!models.length) {
+            chip.setError('请至少添加一个模型。');
+            chip.focus();
+            return false;
+          }
           const payload = {
             key: form.key.value,
             subscription: form.subscription.value,
             model: models.length === 1 ? models[0] : models,
           };
-          const error = $('#add-key-error');
-          error.hidden = true;
           try {
             const outcome = await adminApi('/keys', { method: 'POST', body: payload });
             let message = 'Key 已保存。';
@@ -1150,15 +1167,34 @@ function openAddKeyModal() {
             loadAuthorizations().catch(() => {});
             return true;
           } catch (err) {
-            error.textContent = err.message;
-            error.hidden = false;
             const field = err.field;
-            if (field && form[field]) form[field].focus();
+            if (field === 'model' || field === 'models') {
+              chip.setError(err.message);
+              chip.focus();
+            } else {
+              error.textContent = err.message;
+              error.hidden = false;
+              if (field && form[field]) form[field].focus();
+            }
             return false;
           }
         },
       },
     ],
+  });
+
+  modelChip = bindChipInput({
+    box: $('#add-key-model-chips-box'),
+    list: $('#add-key-model-chips'),
+    input: $('#add-key-model-input'),
+    errorEl: $('#add-key-model-error'),
+    maxItems: MODEL_MAX_COUNT,
+    maxLen: MODEL_MAX_LEN,
+    maxLenMessage: `模型不能超过 ${MODEL_MAX_LEN} 个字符。`,
+    controlMessage: '模型不能包含控制字符。',
+    maxItemsMessage: `最多添加 ${MODEL_MAX_COUNT} 个模型。`,
+    removeLabel: (value) => `移除模型 ${value}`,
+    removeTitle: '移除模型',
   });
 }
 
@@ -1178,7 +1214,7 @@ function openEditKeyModal(item) {
       </div>
       <div class="field">
         <label for="edit-key-models">模型</label>
-        <input id="edit-key-models" value="${escAttr(models.join(', '))}" readonly>
+        <input id="edit-key-models" value="${escAttr(formatModelList(models))}" readonly>
       </div>
     </div>
     <p class="field-hint">仅 Key 值可修改。订阅、模型、状态和上报时间保持不变。</p>
@@ -2306,7 +2342,7 @@ function renderRules() {
         ? channelLedgerText(state.channelAuth.get(rule.channel_id), true)
         : '';
       return `<tr>
-        <td><div class="row-primary"><div class="rule-mapping">${ruleChip(rule.subscription)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model, true)}</div><small>规则 #${rule.id}</small></div></td>
+        <td><div class="row-primary"><div class="rule-mapping">${ruleChip(rule.subscription)}<span class="rule-mapping-arrow" aria-hidden="true">→</span>${ruleChip(rule.model)}</div><small>规则 #${rule.id}</small></div></td>
         <td><div class="row-primary"><span class="nowrap">${channelLabel(rule.channel_id)}</span>${ledger ? `<small>${esc(ledger)}</small>` : ''}</div></td>
         <td>${keyModeChip(rule.key_mode)}</td>
         <td>${ruleAuthStatus(rule.channel_id)}</td>
@@ -2331,28 +2367,203 @@ function renderRules() {
     .join('');
 }
 
-const MODEL_TOKEN_DELIMITER = /[\n\r,，、]/;
+// Keep these limits in sync with MAX_MODELS and MAX_MODEL_LEN in validation.rs.
+const MODEL_MAX_COUNT = 32;
+const MODEL_MAX_LEN = 256;
 
-function splitModelTokens(value) {
-  return value
-    .split(MODEL_TOKEN_DELIMITER)
+function splitChipLines(text) {
+  return String(text)
+    .split(/\r\n|\r|\n/)
     .map((part) => part.trim())
     .filter(Boolean);
 }
 
-function hasModelDelimiter(value) {
-  return /[,，、]/.test(value);
+function bindChipInput({
+  box,
+  list,
+  input,
+  errorEl,
+  values = [],
+  maxItems = MODEL_MAX_COUNT,
+  maxLen = MODEL_MAX_LEN,
+  validate = null,
+  maxItemsMessage = `最多添加 ${maxItems} 项。`,
+  maxLenMessage = `每项不能超过 ${maxLen} 个字符。`,
+  controlMessage = '内容不能包含控制字符。',
+  removeLabel = (value) => `移除 ${value}`,
+  removeTitle = '',
+  onChange = null,
+  onInput = null,
+}) {
+  let items = [];
+  const normalize = (next) => {
+    const result = [];
+    next.forEach((value) => {
+      const text = String(value).trim();
+      if (text && !result.includes(text)) result.push(text);
+    });
+    return result;
+  };
+  items = normalize(values);
+
+  function messageText(message, value) {
+    return typeof message === 'function' ? message(value) : message;
+  }
+
+  function setError(message) {
+    if (!errorEl) return;
+    errorEl.textContent = message || '';
+    errorEl.hidden = !message;
+    box.classList.toggle('is-invalid', Boolean(message));
+    if (message) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
+
+  function clearError() {
+    setError('');
+  }
+
+  function render() {
+    list.replaceChildren();
+    items.forEach((value, index) => {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.setAttribute('role', 'listitem');
+      const label = document.createElement('span');
+      label.className = 'chip-label';
+      label.textContent = value;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'chip-remove';
+      remove.dataset.index = String(index);
+      const removeText = removeLabel(value);
+      const title = removeTitle || removeText;
+      remove.setAttribute('aria-label', removeText);
+      remove.setAttribute('title', title);
+      remove.textContent = '×';
+      chip.append(label, remove);
+      list.append(chip);
+    });
+    if (onChange) onChange([...items]);
+  }
+
+  function commitText(raw) {
+    if (!raw || !raw.trim()) {
+      clearError();
+      return true;
+    }
+    const parts = splitChipLines(raw);
+    if (!parts.length) {
+      clearError();
+      return true;
+    }
+    const additions = [];
+    let message = '';
+    for (let index = 0; index < parts.length; index += 1) {
+      const value = parts[index];
+      let problem = '';
+      if ([...value].length > maxLen) problem = messageText(maxLenMessage, value);
+      else if (/\p{Cc}/u.test(value)) {
+        problem = messageText(controlMessage, value);
+      } else if (validate) {
+        problem = validate(value) || '';
+      }
+      if (problem) {
+        message = parts.length > 1 ? `第 ${index + 1} 行：${problem}` : problem;
+        break;
+      }
+      if (items.includes(value) || additions.includes(value)) continue;
+      if (items.length + additions.length >= maxItems) {
+        const limit = messageText(maxItemsMessage, value);
+        message = parts.length > 1 ? `第 ${index + 1} 行：${limit}` : limit;
+        break;
+      }
+      additions.push(value);
+    }
+    if (message) {
+      setError(message);
+      return false;
+    }
+    items.push(...additions);
+    input.value = '';
+    clearError();
+    render();
+    return true;
+  }
+
+  function commit() {
+    return commitText(input.value);
+  }
+
+  list.addEventListener('mousedown', (event) => {
+    if (event.target.closest('button[data-index]')) event.preventDefault();
+  });
+  list.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-index]');
+    if (!button) return;
+    const index = Number(button.dataset.index);
+    if (!Number.isInteger(index)) return;
+    items.splice(index, 1);
+    clearError();
+    render();
+    input.focus();
+  });
+  box.addEventListener('click', (event) => {
+    if (event.target === box || event.target === list) input.focus();
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commit();
+    } else if (event.key === 'Backspace' && !input.value && items.length) {
+      event.preventDefault();
+      items.pop();
+      clearError();
+      render();
+    }
+  });
+  input.addEventListener('blur', (event) => {
+    const next = event.relatedTarget;
+    if (next && next.nodeType === 1 && box.contains(next)) return;
+    commit();
+  });
+  input.addEventListener('input', () => {
+    if (!input.value.trim()) clearError();
+    if (onInput) onInput([...items]);
+  });
+  input.addEventListener('paste', (event) => {
+    const text = event.clipboardData ? event.clipboardData.getData('text') : '';
+    if (!text || !/[\r\n]/.test(text)) return;
+    event.preventDefault();
+    const start =
+      typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
+    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : input.value.length;
+    const merged = input.value.slice(0, start) + text + input.value.slice(end);
+    if (!commitText(merged)) input.value = merged;
+  });
+
+  render();
+  return {
+    values: () => [...items],
+    setValues(next = []) {
+      items = normalize(next);
+      input.value = '';
+      clearError();
+      render();
+    },
+    commit,
+    setError,
+    clearError,
+    focus: () => input.focus(),
+  };
 }
 
-function ruleChip(value, warnComma = false) {
+function ruleChip(value) {
   if (value === '*') {
     return '<span class="badge badge-info">任意 *</span>';
   }
-  const warning =
-    warnComma && hasModelDelimiter(value)
-      ? `<span class="rule-model-warning" role="img" aria-label="模型包含分隔符，可能不是预期写法" title="模型包含逗号或顿号。请编辑这条规则，把模型分开填写。"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span>`
-      : '';
-  return `<span class="mono">${esc(value)}</span>${warning}`;
+  return `<span class="mono">${esc(value)}</span>`;
 }
 
 function channelLabel(channelId) {
@@ -2508,8 +2719,8 @@ function openRuleModal(rule = null) {
     : '';
   const subscriptionHint = '* 匹配任意字符。可与文本组合，例如 anthropic/*。';
   const modelHint = editing
-    ? '可添加 1 个或多个模型。保存后每条规则只包含一个模型；新增的模型会创建新规则。* 可与文本组合，例如 claude-*。Key 有多个模型时，任意一个匹配即可。模型只用于匹配 Key；渠道模型由 NewAPI 管理。'
-    : '可添加 1 个或多个模型；用逗号、顿号或 Enter 分隔。* 可与文本组合，例如 claude-*。Key 有多个模型时，任意一个匹配即可。模型只用于匹配 Key；渠道模型由 NewAPI 管理。';
+    ? '可添加 1 个或多个模型。按 Enter 添加。保存后每条规则只包含一个模型；新增的模型会创建新规则。* 可与文本组合，例如 claude-*。Key 有多个模型时，任意一个匹配即可。模型只用于匹配 Key；渠道模型由 NewAPI 管理。'
+    : '可添加 1 个或多个模型；按 Enter 添加。逗号和顿号可以作为模型名的一部分；粘贴多行文本时每行一个模型。* 可与文本组合，例如 claude-*。Key 有多个模型时，任意一个匹配即可。模型只用于匹配 Key；渠道模型由 NewAPI 管理。';
   const channelHint = metadataFresh
     ? '从 NewAPI 列表选择渠道，或手动输入渠道 ID。'
     : state.channelMetaStale
@@ -2649,18 +2860,19 @@ function openRuleModal(rule = null) {
           const enabled = $('#rule-enabled').checked;
 
           modelFieldError('');
-          if (!commitModelInput()) {
+          if (!modelChip.commit()) {
             modelInputEl.focus();
             return false;
           }
-          if (!modelValues.length) {
+          const models = modelChip.values();
+          if (!models.length) {
             modelFieldError('请至少添加一个模型。');
             modelInputEl.focus();
             return false;
           }
           if (subscription) {
             if (editing) {
-              const first = modelValues[0];
+              const first = models[0];
               const conflict = state.rules.some(
                 (item) =>
                   item.id !== rule.id &&
@@ -2674,7 +2886,7 @@ function openRuleModal(rule = null) {
                 return false;
               }
             } else {
-              const duplicates = modelValues.filter((model) =>
+              const duplicates = models.filter((model) =>
                 state.rules.some(
                   (item) =>
                     item.subscription === subscription &&
@@ -2691,7 +2903,7 @@ function openRuleModal(rule = null) {
           }
           const payload = {
             subscription,
-            models: [...modelValues],
+            models: [...models],
             channel_id: channelId,
             enabled,
             key_mode: keyMode,
@@ -2768,153 +2980,64 @@ function openRuleModal(rule = null) {
   const modelErrorEl = $('#rule-model-error');
   const modelSummaryEl = $('#rule-model-summary');
   const modelAnnounceEl = $('#rule-model-announce');
-  // Keep these limits in sync with MAX_MODELS and MAX_MODEL_LEN in validation.rs.
-  const MAX_RULE_MODELS = 32;
-  const MAX_RULE_MODEL_LEN = 256;
-  let modelValues = editing ? splitModelTokens(rule.model) : [];
   let announcedModelCount = null;
 
+  const modelChip = bindChipInput({
+    box: modelChipsBox,
+    list: modelChipsEl,
+    input: modelInputEl,
+    errorEl: modelErrorEl,
+    values: editing && rule.model ? [rule.model] : [],
+    maxItems: MODEL_MAX_COUNT,
+    maxLen: MODEL_MAX_LEN,
+    maxLenMessage: `模型不能超过 ${MODEL_MAX_LEN} 个字符。`,
+    controlMessage: '模型不能包含控制字符。',
+    maxItemsMessage: `最多添加 ${MODEL_MAX_COUNT} 个模型。`,
+    removeLabel: (value) => `移除模型 ${value}`,
+    removeTitle: '移除模型',
+    onChange: updateModelSummary,
+    onInput: updateModelSummary,
+  });
+
   function modelFieldError(message) {
-    if (!modelErrorEl) return;
-    modelErrorEl.textContent = message || '';
-    modelErrorEl.hidden = !message;
-    if (modelChipsBox) modelChipsBox.classList.toggle('is-invalid', Boolean(message));
-    if (message) modelInputEl.setAttribute('aria-invalid', 'true');
-    else modelInputEl.removeAttribute('aria-invalid');
+    modelChip.setError(message);
   }
 
   function clearModelErrorIfIdle() {
-    if (!modelInputEl.value.trim()) modelFieldError('');
+    if (!modelInputEl.value.trim()) modelChip.clearError();
   }
 
-  function updateModelSummary() {
+  function updateModelSummary(currentValues) {
     if (!modelSummaryEl) return;
+    const values = currentValues || modelChip.values();
     const subscription = form.subscription.value.trim() || '*';
     const channelId = Number(channelInput.value);
     const mode = checkedMode() === 'append' ? '追加' : '覆盖';
-    const preview = [...modelValues];
-    for (const value of splitModelTokens(modelInputEl.value)) {
-      if (!preview.includes(value)) preview.push(value);
-    }
+    const preview = [...values];
+    const pending = modelInputEl.value.trim();
+    if (pending && !preview.includes(pending)) preview.push(pending);
     if (!preview.length) {
       modelSummaryEl.textContent = '请至少添加一个模型。';
     } else {
       const channel =
         Number.isInteger(channelId) && channelId > 0 ? `渠道 #${channelId}` : '渠道（未填写）';
+      const previewText = preview.map((value) => `「${value}」`).join('、');
       modelSummaryEl.textContent = editing
-        ? `保存后：${subscription} + ${preview.join('、')} → ${channel}（${mode}）；新增模型会创建新规则。`
-        : `将创建 ${formatNumber(preview.length)} 条规则：${subscription} + ${preview.join('、')} → ${channel}（${mode}）。`;
+        ? `保存后：${subscription} + ${previewText} → ${channel}（${mode}）；新增模型会创建新规则。`
+        : `将创建 ${formatNumber(preview.length)} 条规则：${subscription} + ${previewText} → ${channel}（${mode}）。`;
     }
-    if (announcedModelCount !== null && announcedModelCount !== modelValues.length) {
-      modelAnnounceEl.textContent = modelValues.length
-        ? `当前有 ${formatNumber(modelValues.length)} 个模型。`
+    if (announcedModelCount !== null && announcedModelCount !== values.length) {
+      modelAnnounceEl.textContent = values.length
+        ? `当前有 ${formatNumber(values.length)} 个模型。`
         : '当前没有模型。';
     }
-    announcedModelCount = modelValues.length;
+    announcedModelCount = values.length;
   }
 
-  function renderModelChips() {
-    if (!modelChipsEl) return;
-    modelChipsEl.innerHTML = modelValues
-      .map(
-        (value, index) =>
-          `<span class="chip" role="listitem">
-            <span class="chip-label">${esc(value)}</span>
-            <button type="button" class="chip-remove" data-index="${index}" aria-label="移除模型 ${escAttr(value)}" title="移除模型">×</button>
-          </span>`,
-      )
-      .join('');
-    updateModelSummary();
-  }
-
-  function commitModelInput() {
-    if (!modelInputEl) return true;
-    const raw = modelInputEl.value;
-    if (!raw.trim()) return true;
-    const parts = splitModelTokens(raw);
-    const rejected = [];
-    let hadError = false;
-
-    for (const value of parts) {
-      if (value.length > MAX_RULE_MODEL_LEN) {
-        modelFieldError(`模型不能超过 ${MAX_RULE_MODEL_LEN} 个字符。`);
-        rejected.push(value);
-        hadError = true;
-        continue;
-      }
-      if (/[\u0000-\u001f\u007f]/.test(value)) {
-        modelFieldError('模型不能包含控制字符。');
-        rejected.push(value);
-        hadError = true;
-        continue;
-      }
-      if (modelValues.includes(value)) continue;
-      if (modelValues.length >= MAX_RULE_MODELS) {
-        modelFieldError(`最多添加 ${MAX_RULE_MODELS} 个模型。`);
-        rejected.push(value);
-        hadError = true;
-        continue;
-      }
-      modelValues.push(value);
-    }
-
-    if (hadError) {
-      modelInputEl.value = rejected.join('，');
-      renderModelChips();
-      return false;
-    }
-    modelInputEl.value = '';
-    modelFieldError('');
-    renderModelChips();
-    return true;
-  }
-
-  modelChipsEl.addEventListener('mousedown', (event) => {
-    if (event.target.closest('button[data-index]')) event.preventDefault();
-  });
-  modelChipsEl.addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-index]');
-    if (!button) return;
-    const index = Number(button.dataset.index);
-    if (!Number.isInteger(index)) return;
-    modelValues.splice(index, 1);
-    renderModelChips();
-    clearModelErrorIfIdle();
-    modelInputEl.focus();
-  });
-  modelChipsBox.addEventListener('click', (event) => {
-    if (event.target === modelChipsBox || event.target === modelChipsEl) modelInputEl.focus();
-  });
-  modelInputEl.addEventListener('keydown', (event) => {
-    if (event.isComposing || event.keyCode === 229) return;
-    if (['Enter', ',', '，', '、'].includes(event.key)) {
-      event.preventDefault();
-      commitModelInput();
-    } else if (event.key === 'Backspace' && !modelInputEl.value && modelValues.length) {
-      event.preventDefault();
-      modelValues.pop();
-      renderModelChips();
-      clearModelErrorIfIdle();
-    }
-  });
-  modelInputEl.addEventListener('blur', (event) => {
-    const next = event.relatedTarget;
-    if (next && next.nodeType === 1 && modelChipsBox.contains(next)) return;
-    commitModelInput();
-  });
-  modelInputEl.addEventListener('paste', (event) => {
-    const text = event.clipboardData ? event.clipboardData.getData('text') : '';
-    if (!text || !MODEL_TOKEN_DELIMITER.test(text)) return;
-    event.preventDefault();
-    modelInputEl.value = modelInputEl.value + text;
-    commitModelInput();
-  });
-  modelInputEl.addEventListener('input', updateModelSummary);
   form.subscription.addEventListener('input', () => {
     clearModelErrorIfIdle();
     updateModelSummary();
   });
-  renderModelChips();
 
   function checkedMode() {
     const checked = form.querySelector('input[name="key_mode"]:checked');
@@ -4524,7 +4647,7 @@ async function openChannelAuth(channelId, editApproval = false) {
   const keyItems = visible
     .map(
       (key) =>
-        `<li><span class="mono">${esc(key.subscription)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`,
+        `<li><span class="mono">${esc(key.subscription)} / ${esc(formatModelList(key.models, key.model))}</span><code>${esc(maskKey(key.key))}</code></li>`,
     )
     .join('');
 
@@ -4732,7 +4855,7 @@ function previewTotals(channels) {
 }
 
 function previewKeyItem(key) {
-  return `<li><span class="mono">${esc(key.subscription)} / ${esc((key.models && key.models.length ? key.models : [key.model]).join(', '))}</span><code>${esc(maskKey(key.key))}</code></li>`;
+  return `<li><span class="mono">${esc(key.subscription)} / ${esc(formatModelList(key.models, key.model))}</span><code>${esc(maskKey(key.key))}</code></li>`;
 }
 
 function wildcardMatch(pattern, value) {
