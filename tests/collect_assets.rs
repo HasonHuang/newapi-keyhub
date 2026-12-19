@@ -401,6 +401,16 @@ fn add_key_modal_uses_enter_chip_input() {
 }
 
 #[test]
+fn edit_key_modal_masks_original_key_and_uses_readonly_chips() {
+    assert!(assets::APP_JS.contains("原 Key 不回显"));
+    assert!(assets::APP_JS.contains("请输入新的 API Key。"));
+    assert!(assets::APP_JS.contains("chip-input is-readonly"));
+    assert!(assets::STYLE_CSS.contains("input[readonly]"));
+    assert!(assets::STYLE_CSS.contains(".chip-input.is-readonly"));
+    assert!(!assets::APP_JS.contains("escAttr(item.key)"));
+}
+
+#[test]
 fn rule_model_uses_enter_chip_input_without_delimiter_warning() {
     assert!(assets::APP_JS.contains("editing && rule.model ? [rule.model] : []"));
     assert!(assets::APP_JS.contains("按 Enter 添加"));

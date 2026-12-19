@@ -1204,8 +1204,8 @@ function openEditKeyModal(item) {
   const body = `<form id="edit-key-form" class="modal-form" novalidate>
     <div class="field">
       <label for="edit-key-value">API Key <span class="required">*</span></label>
-      <input id="edit-key-value" name="key" autocomplete="off" spellcheck="false" value="${escAttr(item.key)}" required>
-      <p class="field-hint">不能包含换行或控制字符。保存时会去除首尾空白。</p>
+      <input id="edit-key-value" name="key" autocomplete="off" spellcheck="false" placeholder="当前 ${escAttr(maskKey(item.key))}，输入新 Key 替换" required>
+      <p class="field-hint">原 Key 不回显。输入新 Key 后保存会替换原 Key。不能包含换行或控制字符。</p>
     </div>
     <div class="form-row">
       <div class="field">
@@ -1213,8 +1213,15 @@ function openEditKeyModal(item) {
         <input id="edit-key-subscription" value="${escAttr(item.subscription)}" readonly>
       </div>
       <div class="field">
-        <label for="edit-key-models">模型</label>
-        <input id="edit-key-models" value="${escAttr(formatModelList(models))}" readonly>
+        <span class="field-label" id="edit-key-models-label">模型</span>
+        <div class="chip-input is-readonly" role="list" aria-labelledby="edit-key-models-label">
+          ${models
+            .map(
+              (model) =>
+                `<span class="chip" role="listitem"><span class="chip-label">${esc(model)}</span></span>`,
+            )
+            .join('')}
+        </div>
       </div>
     </div>
     <p class="field-hint">仅 Key 值可修改。订阅、模型、状态和上报时间保持不变。</p>
@@ -1233,6 +1240,12 @@ function openEditKeyModal(item) {
           const form = $('#edit-key-form');
           const error = $('#edit-key-error');
           error.hidden = true;
+          if (!form.key.value.trim()) {
+            error.textContent = '请输入新的 API Key。';
+            error.hidden = false;
+            form.key.focus();
+            return false;
+          }
           try {
             await adminApi(`/keys/${item.id}`, {
               method: 'PUT',
@@ -1244,6 +1257,7 @@ function openEditKeyModal(item) {
             if (err.field && form[err.field]) form[err.field].focus();
             return false;
           }
+          state.keys.revealed.delete(item.id);
           toast('Key 已更新。');
           loadKeys(state.viewSeq).catch((err) => toast(err.message, 'error'));
           return true;

@@ -670,6 +670,18 @@ a {
   border-color: var(--danger);
 }
 
+.chip-input.is-readonly {
+  border-color: var(--border);
+  background: var(--surface-2);
+  cursor: default;
+}
+
+.chip-input.is-readonly .chip {
+  padding-right: 8px;
+  background: var(--surface);
+  color: var(--text-subtle);
+}
+
 .chip-input .chip-list {
   display: flex;
   flex-wrap: wrap;
@@ -836,6 +848,14 @@ textarea:disabled {
   background: var(--surface-2);
   color: var(--text-subtle);
   cursor: not-allowed;
+}
+
+input[readonly],
+select[readonly],
+textarea[readonly] {
+  background: var(--surface-2);
+  color: var(--text-subtle);
+  cursor: default;
 }
 
 .input-group {
