@@ -1,24 +1,35 @@
 services:
   newapi-keyhub:
-    build: .
-    image: newapi-keyhub:local
+    image: hason666/newapi-keyhub:latest
     container_name: newapi-keyhub
+    restart: unless-stopped
     environment:
-      BIND_ADDR: 0.0.0.0:8080
       # 首次启动的管理员令牌。至少 6 个字符。只在数据库还没有管理员令牌时使用。
       # 留空时，服务端在数据卷中生成初始凭据文件。
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
-      # Serve under a URL prefix, for example /keyhub. Empty means the root path.
+      # URL 前缀，例如 /keyhub。留空表示根路径。
       BASE_PATH: ""
-      # Change this for your deployment if needed.
+      # 时区
       TZ: Asia/Shanghai
     ports:
       - "8080:8080"
     volumes:
       - newapi-keyhub-data:/data
+    # 容器内的 localhost 指向容器自身。容器访问宿主机时使用 host.docker.internal
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    restart: unless-stopped
+    healthcheck:
+      # 用容器内 shell 展开 BASE_PATH。健康检查路径受 BASE_PATH 影响。
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080$${BASE_PATH}/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   newapi-keyhub-data:
