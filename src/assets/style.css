@@ -3723,16 +3723,14 @@ textarea[readonly] {
   border-top: 1px solid var(--hairline);
 }
 
-.preview-more > summary,
-.preview-unmatched > summary {
+.preview-more > summary {
   padding: 9px 12px;
   color: var(--text-muted);
   font-size: 12px;
   cursor: pointer;
 }
 
-.preview-more > summary:hover,
-.preview-unmatched > summary:hover {
+.preview-more > summary:hover {
   color: var(--text);
 }
 
@@ -3741,17 +3739,29 @@ textarea[readonly] {
 }
 
 .preview-unmatched {
-  margin-top: 14px;
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   overflow: hidden;
 }
 
-.preview-unmatched .preview-channel {
-  border: 0;
-  border-top: 1px solid var(--hairline);
-  border-radius: 0;
+.preview-unmatched-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.preview-unmatched-head strong {
+  font-size: 12px;
+}
+
+.preview-unmatched-head span {
+  color: var(--text-subtle);
+  font-size: 11px;
 }
 
 .preview-unmatched .preview-keys {
@@ -3805,6 +3815,7 @@ textarea[readonly] {
 }
 
 .preview-keys code {
+  flex: none;
   color: var(--text-subtle);
   font-size: 11.5px;
   white-space: nowrap;
@@ -3815,6 +3826,36 @@ textarea[readonly] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.preview-key-ident {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.preview-key-ident strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.preview-key-models {
+  gap: 4px;
+  min-width: 0;
+}
+
+.preview-key-models .mono {
+  max-width: 100%;
+  padding: 1px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 /* ---------- Push preview: decision, matched rules, skipped ---------- */
@@ -4038,14 +4079,10 @@ textarea[readonly] {
   font-size: 11.5px;
 }
 
-.preview-skipped-body .preview-unmatched {
-  margin-top: 0;
-}
-
-.preview-footnote {
-  margin: 0;
-  color: var(--text-subtle);
-  font-size: 11px;
+.preview-skipped-body > .preview-keys {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-xs);
+  background: var(--surface);
 }
 
 /* ---------- Rule write modes and grouped preview ---------- */

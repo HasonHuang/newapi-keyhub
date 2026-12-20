@@ -959,11 +959,6 @@ function modelChips(models, fallback) {
   return `<span class="model-list">${list.map((model) => `<span class="mono">${esc(model)}</span>`).join('')}</span>`;
 }
 
-function formatModelList(models, fallback = '') {
-  const list = Array.isArray(models) && models.length ? models : fallback ? [fallback] : [];
-  return list.map((model) => `「${model}」`).join('、');
-}
-
 function handleKeysTableClick(event) {
   const button = event.target.closest('button[data-action]');
   if (!button) return;
@@ -4658,12 +4653,7 @@ async function openChannelAuth(channelId, editApproval = false) {
   const keys = previewChannel ? previewChannel.keys || [] : [];
   const visible = keys.slice(0, 5);
   const more = keys.length - visible.length;
-  const keyItems = visible
-    .map(
-      (key) =>
-        `<li><span class="mono">${esc(key.subscription)} / ${esc(formatModelList(key.models, key.model))}</span><code>${esc(maskKey(key.key))}</code></li>`,
-    )
-    .join('');
+  const keyItems = visible.map(previewKeyItem).join('');
 
   const body = `<div class="notice notice-info">
       <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
@@ -4869,7 +4859,20 @@ function previewTotals(channels) {
 }
 
 function previewKeyItem(key) {
-  return `<li><span class="mono">${esc(key.subscription)} / ${esc(formatModelList(key.models, key.model))}</span><code>${esc(maskKey(key.key))}</code></li>`;
+  const models =
+    Array.isArray(key.models) && key.models.length ? key.models : key.model ? [key.model] : [];
+  const modelList = models.length
+    ? `<span class="model-list preview-key-models">${models
+        .map((model) => `<span class="mono">${esc(model)}</span>`)
+        .join('')}</span>`
+    : '';
+  return `<li class="preview-key-item">
+    <span class="preview-key-ident">
+      <strong>${esc(key.subscription || '—')}</strong>
+      ${modelList}
+    </span>
+    <code class="preview-key-mask">${esc(maskKey(key.key))}</code>
+  </li>`;
 }
 
 function wildcardMatch(pattern, value) {
@@ -5014,8 +5017,6 @@ function previewSkippedSection({
   reauthChannels,
   unpushableChannels,
   unmatched,
-  totalActive,
-  totalChannels,
   open,
 }) {
   const parts = [];
@@ -5024,34 +5025,38 @@ function previewSkippedSection({
   if (unpushableChannels.length) parts.push(`不可推送 ${formatNumber(unpushableChannels.length)}`);
   if (unmatched.length) parts.push(`未匹配 ${formatNumber(unmatched.length)}`);
   if (!parts.length) return '';
-  const hasSkippedChannels =
-    skipChannels.length + reauthChannels.length + unpushableChannels.length > 0;
-  const summaryText = hasSkippedChannels
-    ? unmatched.length
-      ? `未推送与未匹配（${parts.join(' · ')}）`
-      : `未推送渠道（${parts.join(' · ')}）`
-    : `未匹配 Key（${formatNumber(unmatched.length)} 个），不会写入`;
-  const rows = [
+  const skippedRows = [
     ...skipChannels.map((channel) => previewSkipRow(channel, '待授权', '去授权')),
     ...reauthChannels.map((channel) => previewSkipRow(channel, '需重新授权', '重新授权')),
     ...unpushableChannels.map((channel) =>
       previewSkipRow(channel, previewChannelPushability(channel).reason),
     ),
   ].join('');
-  const unmatchedBlock = unmatched.length
-    ? `<details class="preview-unmatched">
-        <summary>未匹配 Key（${formatNumber(unmatched.length)} 个），不会写入</summary>
-        <div class="preview-channel">
-          <ul class="preview-keys">${unmatched.map(previewKeyItem).join('')}</ul>
-        </div>
-      </details>`
+  const hasUnmatched = unmatched.length > 0;
+  const summaryText = skippedRows
+    ? hasUnmatched
+      ? `未推送与未匹配（${parts.join(' · ')}）`
+      : `未推送渠道（${parts.join(' · ')}）`
+    : `未匹配 Key（${formatNumber(unmatched.length)} 个），不会写入`;
+  const unmatchedList = hasUnmatched
+    ? `<ul class="preview-keys">${unmatched.map(previewKeyItem).join('')}</ul>`
+    : '';
+  const unmatchedBlock = hasUnmatched
+    ? skippedRows
+      ? `<section class="preview-unmatched" aria-label="未匹配 Key">
+          <div class="preview-unmatched-head">
+            <strong>未匹配 Key（${formatNumber(unmatched.length)} 个）</strong>
+            <span>没有规则命中，不会写入</span>
+          </div>
+          ${unmatchedList}
+        </section>`
+      : unmatchedList
     : '';
   return `<details class="preview-skipped"${open ? ' open' : ''}>
     <summary>${summaryText}</summary>
     <div class="preview-skipped-body">
-      ${rows ? `<div class="preview-skip-list">${rows}</div>` : ''}
+      ${skippedRows ? `<div class="preview-skip-list">${skippedRows}</div>` : ''}
       ${unmatchedBlock}
-      <p class="preview-footnote">有效 Key ${formatNumber(totalActive)} · 涉及渠道 ${formatNumber(totalChannels)}</p>
     </div>
   </details>`;
 }
@@ -5159,6 +5164,8 @@ async function openPushPreview({ allowPush = true } = {}) {
       }</p>
     </div>
     <div class="preview-decision-meta">
+      <span>有效 Key ${formatNumber(preview.total_active_keys)}</span>
+      <span>涉及渠道 ${formatNumber(channels.length)}</span>
       ${pushTotals.replace ? `<span>覆盖 ${formatNumber(pushTotals.replace)}</span>` : ''}
       ${pushTotals.append ? `<span>追加 ${formatNumber(pushTotals.append)}</span>` : ''}
       ${pushTotals.duplicate ? `<span>去重 ${formatNumber(pushTotals.duplicate)}</span>` : ''}
@@ -5190,8 +5197,6 @@ async function openPushPreview({ allowPush = true } = {}) {
       reauthChannels,
       unpushableChannels,
       unmatched,
-      totalActive: preview.total_active_keys,
-      totalChannels: channels.length,
       open: pushChannels.length === 0,
     })}`;
 
